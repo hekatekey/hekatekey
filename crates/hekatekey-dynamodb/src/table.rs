@@ -93,15 +93,16 @@ impl Table {
     }
 
     pub async fn get(&self, key: Key) -> Result<Option<Item>, Error> {
-        let found = self
-            .client
-            .get_item()
-            .table_name(&self.name)
-            .set_key(Some(key_attributes(key)))
-            .consistent_read(true)
-            .send()
-            .await
-            .map_err(|e| sdk_error("GetItem", e))?;
+        let found = Box::pin(
+            self.client
+                .get_item()
+                .table_name(&self.name)
+                .set_key(Some(key_attributes(key)))
+                .consistent_read(true)
+                .send(),
+        )
+        .await
+        .map_err(|e| sdk_error("GetItem", e))?;
         Ok(found.item.map(Item::from_attributes))
     }
 
@@ -122,13 +123,14 @@ impl Table {
             let mut pending = Some(HashMap::from([(self.name.clone(), request)]));
             let mut attempt = 0;
             while let Some(request) = pending.take() {
-                let output = self
-                    .client
-                    .batch_get_item()
-                    .set_request_items(Some(request))
-                    .send()
-                    .await
-                    .map_err(|e| sdk_error("BatchGetItem", e))?;
+                let output = Box::pin(
+                    self.client
+                        .batch_get_item()
+                        .set_request_items(Some(request))
+                        .send(),
+                )
+                .await
+                .map_err(|e| sdk_error("BatchGetItem", e))?;
                 for item in output.responses.into_iter().flatten().flat_map(|(_, i)| i) {
                     let item = Item::from_attributes(item);
                     found.insert(item.key()?, item);
@@ -164,7 +166,7 @@ impl Table {
         };
         let mut pages = request.into_paginator().items().send();
         let mut items = Vec::new();
-        while let Some(item) = pages.next().await {
+        while let Some(item) = Box::pin(pages.next()).await {
             items.push(Item::from_attributes(
                 item.map_err(|e| sdk_error("Query", e))?,
             ));
@@ -183,20 +185,21 @@ impl Table {
         limit: i32,
     ) -> Result<Vec<Key>, Error> {
         let (pk, sk) = index.attributes();
-        let output = self
-            .client
-            .query()
-            .table_name(&self.name)
-            .index_name(index.name())
-            .key_condition_expression("#pk = :pk AND #sk <= :until")
-            .expression_attribute_names("#pk", pk)
-            .expression_attribute_names("#sk", sk)
-            .expression_attribute_values(":pk", AttributeValue::S(partition.to_string()))
-            .expression_attribute_values(":until", AttributeValue::S(until.to_string()))
-            .limit(limit)
-            .send()
-            .await
-            .map_err(|e| sdk_error("Query", e))?;
+        let output = Box::pin(
+            self.client
+                .query()
+                .table_name(&self.name)
+                .index_name(index.name())
+                .key_condition_expression("#pk = :pk AND #sk <= :until")
+                .expression_attribute_names("#pk", pk)
+                .expression_attribute_names("#sk", sk)
+                .expression_attribute_values(":pk", AttributeValue::S(partition.to_string()))
+                .expression_attribute_values(":until", AttributeValue::S(until.to_string()))
+                .limit(limit)
+                .send(),
+        )
+        .await
+        .map_err(|e| sdk_error("Query", e))?;
         output
             .items
             .unwrap_or_default()
@@ -221,24 +224,25 @@ impl Table {
             Some(index) => index.attributes(),
             None => ("pk", "sk"),
         };
-        let output = self
-            .client
-            .query()
-            .table_name(&self.name)
-            .set_index_name(range.index.map(|i| i.name().to_string()))
-            .consistent_read(range.index.is_none())
-            .key_condition_expression("#pk = :pk AND #sk BETWEEN :from AND :to")
-            .expression_attribute_names("#pk", pk)
-            .expression_attribute_names("#sk", sk)
-            .expression_attribute_values(":pk", AttributeValue::S(range.partition.to_string()))
-            .expression_attribute_values(":from", AttributeValue::S(range.from.to_string()))
-            .expression_attribute_values(":to", AttributeValue::S(range.to.to_string()))
-            .scan_index_forward(!range.newest_first)
-            .limit(range.page)
-            .set_exclusive_start_key(start.map(|s| s.0))
-            .send()
-            .await
-            .map_err(|e| sdk_error("Query", e))?;
+        let output = Box::pin(
+            self.client
+                .query()
+                .table_name(&self.name)
+                .set_index_name(range.index.map(|i| i.name().to_string()))
+                .consistent_read(range.index.is_none())
+                .key_condition_expression("#pk = :pk AND #sk BETWEEN :from AND :to")
+                .expression_attribute_names("#pk", pk)
+                .expression_attribute_names("#sk", sk)
+                .expression_attribute_values(":pk", AttributeValue::S(range.partition.to_string()))
+                .expression_attribute_values(":from", AttributeValue::S(range.from.to_string()))
+                .expression_attribute_values(":to", AttributeValue::S(range.to.to_string()))
+                .scan_index_forward(!range.newest_first)
+                .limit(range.page)
+                .set_exclusive_start_key(start.map(|s| s.0))
+                .send(),
+        )
+        .await
+        .map_err(|e| sdk_error("Query", e))?;
         let items = output.items.unwrap_or_default();
         Ok((
             items.into_iter().map(Item::from_attributes).collect(),
@@ -258,7 +262,7 @@ impl Table {
             .set_expression_attribute_names((!c.names.is_empty()).then_some(c.names))
             .set_expression_attribute_values((!c.values.is_empty()).then_some(c.values));
         for attempt in 0..MAX_ATTEMPTS {
-            match request.clone().send().await {
+            match Box::pin(request.clone().send()).await {
                 Ok(_) => return Ok(true),
                 Err(e) => match refused(&e) {
                     Some(Refused::Condition) => return Ok(false),
@@ -291,7 +295,7 @@ impl Table {
             .set_expression_attribute_values(values)
             .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew);
         for attempt in 0..MAX_ATTEMPTS {
-            match request.clone().send().await {
+            match Box::pin(request.clone().send()).await {
                 Ok(output) => {
                     return Ok(Some(Item::from_attributes(
                         output.attributes.unwrap_or_default(),
@@ -328,13 +332,14 @@ impl Table {
             let mut pending = Some(HashMap::from([(self.name.clone(), deletes)]));
             let mut attempt = 0;
             while let Some(request) = pending.take() {
-                let output = self
-                    .client
-                    .batch_write_item()
-                    .set_request_items(Some(request))
-                    .send()
-                    .await
-                    .map_err(|e| sdk_error("BatchWriteItem", e))?;
+                let output = Box::pin(
+                    self.client
+                        .batch_write_item()
+                        .set_request_items(Some(request))
+                        .send(),
+                )
+                .await
+                .map_err(|e| sdk_error("BatchWriteItem", e))?;
                 pending = output.unprocessed_items.filter(|i| !i.is_empty());
                 if pending.is_some() {
                     attempt += 1;

@@ -248,7 +248,7 @@ pub(crate) async fn oauth_client_grant(
         .as_deref()
         .ok_or_else(|| OAuthError::invalid_request("grant_type is required"))?;
     let credentials = credentials.clone().with_client_context(client_ctx.clone());
-    let client = authenticate(state, &credentials, AuthEndpoint::Token)
+    let client = Box::pin(authenticate(state, &credentials, AuthEndpoint::Token))
         .await
         .map_err(client_auth_error)?;
     let device = hekatekey_identity::device::GRANT_DEVICE_CODE;
@@ -284,44 +284,54 @@ pub(crate) async fn oauth_client_grant(
     require_sender_constraint(&client, proof)?;
     let agent = crate::auth::agent_routes::agent_for_client(state, &client.client).await?;
     if grant_type == device {
-        return crate::oauth::device::device_code_grant(state, client_ctx, &client, request, proof)
-            .await;
+        return Box::pin(crate::oauth::device::device_code_grant(
+            state, client_ctx, &client, request, proof,
+        ))
+        .await;
     }
     if grant_type == ciba {
-        return crate::oauth::ciba::ciba_grant(state, client_ctx, &client, request, proof).await;
+        return Box::pin(crate::oauth::ciba::ciba_grant(
+            state, client_ctx, &client, request, proof,
+        ))
+        .await;
     }
     match (grant_type, agent) {
         (GRANT_CLIENT_CREDENTIALS, Some(agent)) => {
-            crate::auth::agent_routes::agent_client_credentials(
+            Box::pin(crate::auth::agent_routes::agent_client_credentials(
                 state, &agent, &client, request, proof,
-            )
+            ))
             .await
         }
         (GRANT_CLIENT_CREDENTIALS, None) => {
-            client_credentials(state, client_ctx, &client, request, proof).await
+            Box::pin(client_credentials(
+                state, client_ctx, &client, request, proof,
+            ))
+            .await
         }
         (GRANT_PASSWORD, None) => {
-            crate::oauth::password_grant::password_grant(state, client_ctx, &client, request, proof)
-                .await
+            Box::pin(crate::oauth::password_grant::password_grant(
+                state, client_ctx, &client, request, proof,
+            ))
+            .await
         }
         // The authorization-code grant and refresh tokens bound to this
         // client belong to the OpenID Provider (`crate::oauth::code_grant`).
         (GRANT_AUTHORIZATION_CODE, None) => {
-            crate::oauth::code_grant::authorization_code_grant(
+            Box::pin(crate::oauth::code_grant::authorization_code_grant(
                 state, client_ctx, &client, request, proof,
-            )
+            ))
             .await
         }
         (GRANT_REFRESH_TOKEN, None) => {
-            crate::oauth::code_grant::oauth_client_refresh(
+            Box::pin(crate::oauth::code_grant::oauth_client_refresh(
                 state, client_ctx, &client, request, proof,
-            )
+            ))
             .await
         }
         (_, Some(_)) => Err(unauthorized_client(
             "an agent obtains tokens with client_credentials and token exchange only",
         )),
-        (_, None) => jwt_bearer(state, client_ctx, &client, request, proof).await,
+        (_, None) => Box::pin(jwt_bearer(state, client_ctx, &client, request, proof)).await,
     }
 }
 
