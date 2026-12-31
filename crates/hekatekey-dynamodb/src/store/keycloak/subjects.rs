@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::super::oauth_client::client_key;
 use super::super::{
-    in_live_org, live, member_key, org_key, org_pk, query_org, user_key, MAX_RACES,
+    in_live_org, live, member_key, opt_from_json, org_key, org_pk, query_org, user_key, MAX_RACES,
 };
 use super::DynamoKeycloakStore;
 use crate::item::{Item, REVISION};
@@ -20,6 +20,10 @@ const PERSISTENT_NAME_ID: &str = "saml.persistent.name.id.for.";
 
 fn user_attributes_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("KC#USER_ATTR#{user_id}"))
+}
+
+fn scim_user_key(org_id: Uuid, user_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("SCIMUSER#{user_id}"))
 }
 
 fn object_attributes(item: &Item) -> Result<Map<String, Value>, Error> {
@@ -325,16 +329,52 @@ impl DynamoKeycloakStore {
                     .transpose()?
                     .map(into_object)
                     .unwrap_or_default();
+                let scim = self.table.get(scim_user_key(org_id, user_id)).await?;
+                let scim_user_name = scim
+                    .as_ref()
+                    .map(|item| item.opt_str("user_name"))
+                    .transpose()?
+                    .flatten()
+                    .map(str::to_string);
+                let scim_doc = scim
+                    .as_ref()
+                    .map(|item| item.opt_json("document"))
+                    .transpose()?
+                    .flatten();
+                let scim_given = scim_doc
+                    .as_ref()
+                    .and_then(|doc| doc.pointer("/name/givenName"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let scim_family = scim_doc
+                    .as_ref()
+                    .and_then(|doc| doc.pointer("/name/familyName"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let email = user.opt_str("email")?.map(str::to_string);
+                let email_verified = user.opt_bool("email_verified")?.unwrap_or(false);
+                let updated_at = user.opt_time("updated_at")?;
+                let mut profile: UserProfile = opt_from_json(&user, "profile")?.unwrap_or_default();
+                profile.name = user.opt_str("display_name")?.map(str::to_string);
+                profile.email_verified = email.is_some().then_some(email_verified);
+                profile.email = email.clone();
+                if updated_at.is_some() {
+                    profile.updated_at = updated_at;
+                }
+                let username = scim_user_name.or(email);
+                if profile.preferred_username.is_none() {
+                    profile.preferred_username = username.clone();
+                }
+                if scim_given.is_some() {
+                    profile.given_name = scim_given;
+                }
+                if scim_family.is_some() {
+                    profile.family_name = scim_family;
+                }
                 (
                     Subject {
-                        username: email.clone(),
-                        profile: UserProfile {
-                            name: user.opt_str("display_name")?.map(str::to_string),
-                            preferred_username: email.clone(),
-                            email,
-                            ..UserProfile::default()
-                        },
+                        username,
+                        profile,
                         created_at: Some(user.time("created_at")?.timestamp_millis()),
                         attributes,
                         ..Subject::default()

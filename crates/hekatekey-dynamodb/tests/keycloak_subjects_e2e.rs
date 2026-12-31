@@ -204,3 +204,67 @@ async fn subjects_have_attributes_groups_and_expanded_roles() {
 
     support::drop_table(table).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_subject_includes_default_roles_and_profile_and_scim_fields() {
+    let Some(table) = support::test_table().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(table.clone());
+    let store = DynamoKeycloakStore::new(table.clone());
+    let acme = orgs.create_organization("Acme").await.unwrap().org_id;
+    store.seed_default_roles(acme).await.unwrap();
+
+    let ada = orgs
+        .upsert_user(Uuid::now_v7(), Some("ada@acme.test"), Some("Ada Lovelace"))
+        .await
+        .unwrap()
+        .user_id;
+    orgs.add_member(acme, ada, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+
+    // Seed stored profile + email_verified on the user item and a SCIM user item.
+    let mut user_item = table
+        .get(hekatekey_dynamodb::Key::meta(format!("USER#{ada}")))
+        .await
+        .unwrap()
+        .unwrap();
+    user_item = user_item.with("email_verified", true).with(
+        "profile",
+        &json!({ "locale": "pt-BR", "given_name": "Ada", "family_name": "Byron" }),
+    );
+    table.put(user_item, None).await.unwrap();
+    let scim_item = hekatekey_dynamodb::Item::new(
+        hekatekey_dynamodb::Key::new(format!("ORG#{acme}"), format!("SCIMUSER#{ada}")),
+        "scim_user",
+    )
+    .with("user_name", "adalovelace")
+    .with(
+        "document",
+        &json!({ "name": { "givenName": "Augusta", "familyName": "King" } }),
+    );
+    table.put(scim_item, None).await.unwrap();
+
+    let (subject, claims) = store.token_subject(acme, ada).await.unwrap().unwrap();
+    assert_eq!(subject.username.as_deref(), Some("adalovelace"));
+    assert_eq!(
+        subject.profile.preferred_username.as_deref(),
+        Some("adalovelace")
+    );
+    assert_eq!(subject.profile.given_name.as_deref(), Some("Augusta"));
+    assert_eq!(subject.profile.family_name.as_deref(), Some("King"));
+    assert_eq!(subject.profile.locale.as_deref(), Some("pt-BR"));
+    assert_eq!(subject.profile.email_verified, Some(true));
+    assert!(claims
+        .realm
+        .iter()
+        .any(|r| r.starts_with("default-roles-acme")));
+    assert!(claims.realm.contains(&"offline_access".to_string()));
+    assert!(claims.realm.contains(&"uma_authorization".to_string()));
+
+    let effective = store.effective_roles(acme, ada).await.unwrap();
+    assert!(effective.contains(&hekatekey_identity::keycloak_default_roles::default_role_id(acme)));
+
+    support::drop_table(table).await;
+}
