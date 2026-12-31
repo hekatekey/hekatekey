@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/hekatekey/hekatekey/compare/v0.2.2...v0.2.3) - 2026-12-31
+
+### Added
+
+- *(lambda,dynamodb,pqc)* add native AWS Lambda Web Functions, full DynamoDB storage, and ML-KEM-768 sealing ([#483](https://github.com/hekatekey/hekatekey/pull/483))
+- *(mongodb)* add Firestore Enterprise IAM and live contract harness ([#316](https://github.com/hekatekey/hekatekey/pull/316))
+
+### Fixed
+
+- *(server,dynamodb,cli)* box token grant and DynamoDB SDK futures with 8 MiB worker stacks ([#486](https://github.com/hekatekey/hekatekey/pull/486))
+- propagate auth storage errors, complete DynamoDB token fields, and fix doc drift
+
 ## [0.2.2](https://github.com/hekatekey/hekatekey/compare/v0.2.1...v0.2.2) - 2026-12-28
 
 ### Added
