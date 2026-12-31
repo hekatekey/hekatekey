@@ -567,7 +567,7 @@ async fn default_security_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let mut response = next.run(req).await;
+    let mut response = Box::pin(next.run(req)).await;
     response
         .headers_mut()
         .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)

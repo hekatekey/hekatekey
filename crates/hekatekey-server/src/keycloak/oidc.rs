@@ -142,7 +142,7 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
     let path = request.uri().path().to_string();
     let rest = match path.strip_prefix("/realms/") {
         Some(rest) if !rest.is_empty() => rest,
-        _ => return next.run(request).await,
+        _ => return Box::pin(next.run(request)).await,
     };
     let (name, tail) = match rest.split_once('/') {
         Some((name, tail)) => (name, format!("/{tail}")),
@@ -177,7 +177,7 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
         Err(e) => return refused(e.into_response()),
     };
     let headers = realm.security_headers.everywhere();
-    let mut response = serve(&realms, realm, issuer, tail, request).await;
+    let mut response = Box::pin(serve(&realms, realm, issuer, tail, request)).await;
     for (name, value) in headers {
         if let Ok(value) = HeaderValue::from_str(&value) {
             let name = HeaderName::from_static(name);
