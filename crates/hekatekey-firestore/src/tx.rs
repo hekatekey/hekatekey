@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bson::{doc, Bson, Document};
+use firestore::gcloud_sdk::prost_types::Timestamp as ProtoTimestamp;
 use firestore::{
     FirestoreConsistencySelector, FirestoreTransactionOps, FirestoreWritePrecondition,
 };
@@ -12,12 +13,18 @@ use rand_core::{OsRng, RngCore};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::db::{build_write, document_id, plan_native_query, Db, NativeQueryPlan, CATALOG};
-use crate::error::{db_error, invalid, is_contention, is_duplicate, DbError};
+use crate::db::{
+    build_catalog_increment_write, build_delete_raw_precondition, build_write,
+    build_write_raw_precondition, catalog_state_from_raw, document_id, plan_native_query,
+    precondition_exists, precondition_update_time, Db, NativeQueryPlan, CATALOG,
+};
+use crate::error::{
+    db_error, invalid, is_contention, is_duplicate, is_precondition_conflict, DbError,
+};
 use crate::plan::Plan;
 use crate::value::{uuids, IN};
 
-pub(crate) const MAX_ATTEMPTS: u32 = 32;
+pub(crate) const MAX_ATTEMPTS: u32 = 48;
 pub(crate) const LOCKS: &str = "locks";
 
 /// Maximum number of document mutations in a single Firestore transaction
@@ -115,17 +122,26 @@ impl From<DbError> for TxError {
 #[derive(Clone, Debug)]
 struct Versioned {
     base: Option<Document>,
+    base_update_time: Option<ProtoTimestamp>,
     current: Option<Document>,
 }
 
 #[derive(Debug, Default)]
 struct CollectionState {
-    documents: HashMap<String, Versioned>,
+    documents: BTreeMap<String, Versioned>,
+    /// Collection revision observed before the first non-point query on this
+    /// collection inside an explicit transaction, verified at commit to detect
+    /// phantom writes.
+    scanned_catalog_rev: Option<i64>,
+    /// Raw Firestore `update_time` of `_hekate_collection_revisions/<collection>`
+    /// at scan time (`Some(None)` if absent, `Some(Some(ts))` if present).
+    scanned_catalog_update_time: Option<Option<ProtoTimestamp>>,
 }
 
 #[derive(Debug, Default)]
 struct SessionState {
-    collections: HashMap<String, CollectionState>,
+    in_transaction: bool,
+    collections: BTreeMap<String, CollectionState>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +159,10 @@ impl ClientSession {
     }
 
     pub async fn start_transaction(&mut self) -> Result<(), DbError> {
-        *self.state.lock().await = SessionState::default();
+        *self.state.lock().await = SessionState {
+            in_transaction: true,
+            collections: BTreeMap::new(),
+        };
         Ok(())
     }
 
@@ -240,14 +259,16 @@ impl ClientSession {
                         inserted = false;
                         break;
                     }
-                    let base = coll
+                    let (base, base_update_time) = coll
                         .documents
                         .get(&key)
-                        .and_then(|versioned| versioned.base.clone());
+                        .map(|v| (v.base.clone(), v.base_update_time))
+                        .unwrap_or((None, None));
                     coll.documents.insert(
                         key,
                         Versioned {
                             base,
+                            base_update_time,
                             current: Some(document),
                         },
                     );
@@ -407,11 +428,15 @@ async fn load_by_id(
     if entry.documents.contains_key(&key) {
         return Ok(key);
     }
-    let found = db.get_native(collection, id).await?;
+    let (found, update_time) = match db.get_native_versioned(collection, id).await? {
+        Some((doc, ts)) => (Some(doc), ts),
+        None => (None, None),
+    };
     entry.documents.insert(
         key.clone(),
         Versioned {
             base: found.clone(),
+            base_update_time: update_time,
             current: found,
         },
     );
@@ -427,15 +452,20 @@ async fn load_for_filter(
 ) -> Result<(), DbError> {
     let native_collection = db.native_collection(collection);
     let plan = plan_native_query(&native_collection, filter, pushdown_limit);
+    let in_transaction = state.in_transaction;
     let coll = state.collections.entry(collection.to_string()).or_default();
     match plan {
         NativeQueryPlan::Empty => Ok(()),
         NativeQueryPlan::GetOne { id } => {
             let key = document_id(&id)?;
-            if let std::collections::hash_map::Entry::Vacant(entry) = coll.documents.entry(key) {
-                let found = db.get_native(collection, &id).await?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = coll.documents.entry(key) {
+                let (found, update_time) = match db.get_native_versioned(collection, &id).await? {
+                    Some((doc, ts)) => (Some(doc), ts),
+                    None => (None, None),
+                };
                 entry.insert(Versioned {
                     base: found.clone(),
+                    base_update_time: update_time,
                     current: found,
                 });
             }
@@ -452,14 +482,15 @@ async fn load_for_filter(
             if missing.is_empty() {
                 return Ok(());
             }
-            let fetched = db.get_many_native(collection, &missing).await?;
-            for document in fetched {
+            let fetched = db.get_many_native_versioned(collection, &missing).await?;
+            for (document, update_time) in fetched {
                 let id = document
                     .get("_id")
                     .ok_or_else(|| invalid("a stored document has no _id"))?;
                 let key = document_id(id)?;
                 coll.documents.entry(key).or_insert_with(|| Versioned {
                     base: Some(document.clone()),
+                    base_update_time: update_time,
                     current: Some(document),
                 });
             }
@@ -467,20 +498,31 @@ async fn load_for_filter(
                 let key = document_id(&id)?;
                 coll.documents.entry(key).or_insert(Versioned {
                     base: None,
+                    base_update_time: None,
                     current: None,
                 });
             }
             Ok(())
         }
         NativeQueryPlan::Structured { .. } => {
-            let documents = db.query_native(collection, filter, pushdown_limit).await?;
-            for document in documents {
+            if in_transaction && coll.scanned_catalog_rev.is_none() {
+                let catalog_id = Bson::String(collection.to_string());
+                let raw = db.get_native_raw(CATALOG, &catalog_id).await?;
+                let (rev, update_time) = catalog_state_from_raw(raw.as_ref());
+                coll.scanned_catalog_rev = Some(rev);
+                coll.scanned_catalog_update_time = Some(update_time);
+            }
+            let documents = db
+                .query_native_versioned(collection, filter, pushdown_limit)
+                .await?;
+            for (document, update_time) in documents {
                 let id = document
                     .get("_id")
                     .ok_or_else(|| invalid("a stored document has no _id"))?;
                 let key = document_id(id)?;
                 coll.documents.entry(key).or_insert_with(|| Versioned {
                     base: Some(document.clone()),
+                    base_update_time: update_time,
                     current: Some(document),
                 });
             }
@@ -516,6 +558,20 @@ fn matching_keys(
     Ok(keys)
 }
 
+fn bson_type_rank(value: &Bson) -> u8 {
+    match value {
+        Bson::Null => 0,
+        Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) => 1,
+        Bson::String(_) => 2,
+        Bson::Document(_) => 3,
+        Bson::Array(_) => 4,
+        Bson::Binary(_) => 5,
+        Bson::Boolean(_) => 6,
+        Bson::DateTime(_) => 7,
+        _ => 8,
+    }
+}
+
 fn sort_documents(
     documents: &mut [(String, Document)],
     sort: Option<&Document>,
@@ -528,11 +584,10 @@ fn sort_documents(
                 Bson::Int64(direction) => *direction,
                 _ => 1,
             };
-            let ordering = crate::plan::order(
-                crate::plan::field(&left.1, field).unwrap_or(&Bson::Null),
-                crate::plan::field(&right.1, field).unwrap_or(&Bson::Null),
-            )
-            .unwrap_or(Ordering::Equal);
+            let left_val = crate::plan::field(&left.1, field).unwrap_or(&Bson::Null);
+            let right_val = crate::plan::field(&right.1, field).unwrap_or(&Bson::Null);
+            let ordering = crate::plan::order(left_val, right_val)
+                .unwrap_or_else(|| bson_type_rank(left_val).cmp(&bson_type_rank(right_val)));
             if ordering != Ordering::Equal {
                 return if direction < 0 {
                     ordering.reverse()
@@ -656,14 +711,16 @@ fn insert_versioned(
     {
         return Err(DbError::Duplicate);
     }
-    let base = collection
+    let (base, base_update_time) = collection
         .documents
         .get(&key)
-        .and_then(|versioned| versioned.base.clone());
+        .map(|v| (v.base.clone(), v.base_update_time))
+        .unwrap_or((None, None));
     collection.documents.insert(
         key,
         Versioned {
             base,
+            base_update_time,
             current: Some(next),
         },
     );
@@ -700,27 +757,19 @@ fn upsert_seed(filter: &Document) -> Result<Document, DbError> {
 
 async fn bump_catalog_revision(
     transaction: &mut firestore::FirestoreTransaction<'_>,
-    transaction_db: &Db,
+    _transaction_db: &Db,
     db: &Db,
     collection: &str,
 ) -> Result<(), DbError> {
     let native_catalog = db.native_collection(CATALOG);
     let catalog_id = Bson::String(collection.to_string());
-    let catalog = transaction_db.get_native(CATALOG, &catalog_id).await?;
-    let revision = catalog
-        .as_ref()
-        .and_then(|document| document.get_i64("revision").ok())
-        .unwrap_or(0)
-        .saturating_add(1);
-    let catalog = doc! { "_id": collection, "revision": revision };
     let documents_path = transaction.get_documents_path().clone();
-    let write = build_write(
+    let write = build_catalog_increment_write(
         &documents_path,
         native_catalog.as_str(),
         &document_id(&catalog_id)?,
-        &catalog,
         None,
-    )?;
+    );
     transaction.add(write)?;
     Ok(())
 }
@@ -735,69 +784,208 @@ async fn commit(db: &Db, state: SessionState) -> Result<(), DbError> {
     if !changed {
         return Ok(());
     }
+
+    // Fast optimistic lock-free commit path: when no collection was scanned
+    // read-only and every mutated existing document has a known `update_time`,
+    // send all writes in one atomic Firestore Commit with `UpdateTime` /
+    // `Exists(false)` preconditions and atomic `Increment(1)` catalog bumps —
+    // zero reads inside the transaction, eliminating read-to-write lock-upgrade
+    // deadlocks under high contention.
+    let can_commit_optimistically = state.collections.values().all(|coll| {
+        let coll_changed = coll.documents.values().any(|v| v.base != v.current);
+        let read_only_scan = coll.scanned_catalog_rev.is_some() && !coll_changed;
+        let all_have_update_time = coll
+            .documents
+            .values()
+            .filter(|v| v.base != v.current)
+            .all(|v| v.base.is_none() || v.base_update_time.is_some());
+        !read_only_scan && all_have_update_time
+    });
+
     let mut transaction = db.native().begin_transaction().await?;
+    let documents_path = transaction.get_documents_path().clone();
+    let native_catalog = db.native_collection(CATALOG);
+
+    if can_commit_optimistically {
+        let prep: Result<(), DbError> = (|| {
+            let mut catalog_bumps = Vec::new();
+            for (collection, documents) in &state.collections {
+                let mut collection_changed = false;
+                let native_collection = db.native_collection(collection);
+                for versioned in documents.documents.values() {
+                    if versioned.base == versioned.current {
+                        continue;
+                    }
+                    collection_changed = true;
+                    let id = versioned
+                        .current
+                        .as_ref()
+                        .or(versioned.base.as_ref())
+                        .and_then(|document| document.get("_id"))
+                        .cloned()
+                        .ok_or_else(|| invalid("a changed document has no _id"))?;
+                    let doc_id = document_id(&id)?;
+                    let precondition = match versioned.base_update_time {
+                        Some(ts) if versioned.base.is_some() => precondition_update_time(ts),
+                        _ => precondition_exists(false),
+                    };
+                    match &versioned.current {
+                        Some(next) => {
+                            let write = build_write_raw_precondition(
+                                &documents_path,
+                                native_collection.as_str(),
+                                &doc_id,
+                                next,
+                                Some(precondition),
+                            )?;
+                            transaction.add(write)?;
+                        }
+                        None => {
+                            let write = build_delete_raw_precondition(
+                                &documents_path,
+                                native_collection.as_str(),
+                                &doc_id,
+                                Some(precondition),
+                            );
+                            transaction.add(write)?;
+                        }
+                    }
+                }
+                if collection_changed {
+                    let catalog_precondition =
+                        documents
+                            .scanned_catalog_update_time
+                            .map(|opt_ts| match opt_ts {
+                                Some(ts) => precondition_update_time(ts),
+                                None => precondition_exists(false),
+                            });
+                    catalog_bumps.push((collection.as_str(), catalog_precondition));
+                }
+            }
+            for (collection, precondition) in catalog_bumps {
+                let catalog_id = Bson::String(collection.to_string());
+                let write = build_catalog_increment_write(
+                    &documents_path,
+                    native_catalog.as_str(),
+                    &document_id(&catalog_id)?,
+                    precondition,
+                );
+                transaction.add(write)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = prep {
+            transaction.rollback().await.ok();
+            return Err(error);
+        }
+        return match transaction.commit().await {
+            Ok(_) => Ok(()),
+            Err(error) if is_precondition_conflict(&error) => Err(DbError::Contention),
+            Err(error) => Err(error.into()),
+        };
+    }
+
     let transaction_db =
         db.native()
             .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
                 transaction.transaction_id().clone(),
             ));
     let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
-    let documents_path = transaction.get_documents_path().clone();
 
-    for (collection, documents) in &state.collections {
-        let native_collection = db.native_collection(collection);
-        bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
-
-        for versioned in documents.documents.values() {
-            if versioned.base == versioned.current {
-                continue;
+    // Fallback path when a transaction scanned read-only collections: verify
+    // changed documents and scanned collection revisions inside the transaction,
+    // rolling back immediately on any error so no lock leaks.
+    let prep: Result<(), DbError> = async {
+        let mut catalog_checks: Vec<(&str, Option<i64>, bool)> = Vec::new();
+        for (collection, documents) in &state.collections {
+            let mut collection_changed = false;
+            let native_collection = db.native_collection(collection);
+            for versioned in documents.documents.values() {
+                if versioned.base == versioned.current {
+                    continue;
+                }
+                collection_changed = true;
+                let id = versioned
+                    .current
+                    .as_ref()
+                    .or(versioned.base.as_ref())
+                    .and_then(|document| document.get("_id"))
+                    .cloned()
+                    .ok_or_else(|| invalid("a changed document has no _id"))?;
+                let current = transaction_db.get_native(collection, &id).await?;
+                if current != versioned.base {
+                    return Err(DbError::Contention);
+                }
+                let doc_id = document_id(&id)?;
+                match &versioned.current {
+                    Some(next) if versioned.base.is_none() => {
+                        let write = build_write(
+                            &documents_path,
+                            native_collection.as_str(),
+                            &doc_id,
+                            next,
+                            Some(FirestoreWritePrecondition::Exists(false)),
+                        )?;
+                        transaction.add(write)?;
+                    }
+                    Some(next) => {
+                        let write = build_write(
+                            &documents_path,
+                            native_collection.as_str(),
+                            &doc_id,
+                            next,
+                            Some(FirestoreWritePrecondition::Exists(true)),
+                        )?;
+                        transaction.add(write)?;
+                    }
+                    None => {
+                        transaction.delete_by_id(
+                            native_collection.as_str(),
+                            doc_id,
+                            Some(FirestoreWritePrecondition::Exists(true)),
+                        )?;
+                    }
+                }
             }
-            let id = versioned
-                .current
-                .as_ref()
-                .or(versioned.base.as_ref())
-                .and_then(|document| document.get("_id"))
-                .cloned()
-                .ok_or_else(|| invalid("a changed document has no _id"))?;
-            let current = transaction_db.get_native(collection, &id).await?;
-            if current != versioned.base {
-                transaction.rollback().await.ok();
-                return Err(DbError::Contention);
-            }
-            let doc_id = document_id(&id)?;
-            match &versioned.current {
-                Some(next) if versioned.base.is_none() => {
-                    let write = build_write(
-                        &documents_path,
-                        native_collection.as_str(),
-                        &doc_id,
-                        next,
-                        Some(FirestoreWritePrecondition::Exists(false)),
-                    )?;
-                    transaction.add(write)?;
-                }
-                Some(next) => {
-                    let write = build_write(
-                        &documents_path,
-                        native_collection.as_str(),
-                        &doc_id,
-                        next,
-                        Some(FirestoreWritePrecondition::Exists(true)),
-                    )?;
-                    transaction.add(write)?;
-                }
-                None => {
-                    transaction.delete_by_id(
-                        native_collection.as_str(),
-                        doc_id,
-                        Some(FirestoreWritePrecondition::Exists(true)),
-                    )?;
-                }
+            if collection_changed || documents.scanned_catalog_rev.is_some() {
+                catalog_checks.push((
+                    collection.as_str(),
+                    documents.scanned_catalog_rev,
+                    collection_changed,
+                ));
             }
         }
+        for (collection, expected_rev, collection_changed) in catalog_checks {
+            let catalog_id = Bson::String(collection.to_string());
+            let raw = transaction_db.get_native_raw(CATALOG, &catalog_id).await?;
+            let (actual_rev, _) = catalog_state_from_raw(raw.as_ref());
+            if let Some(expected) = expected_rev {
+                if actual_rev != expected {
+                    return Err(DbError::Contention);
+                }
+            }
+            if collection_changed {
+                let write = build_catalog_increment_write(
+                    &documents_path,
+                    native_catalog.as_str(),
+                    &document_id(&catalog_id)?,
+                    None,
+                );
+                transaction.add(write)?;
+            }
+        }
+        Ok(())
     }
-    transaction.commit().await?;
-    Ok(())
+    .await;
+    if let Err(error) = prep {
+        transaction.rollback().await.ok();
+        return Err(error);
+    }
+    match transaction.commit().await {
+        Ok(_) => Ok(()),
+        Err(error) if is_precondition_conflict(&error) => Err(DbError::Contention),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Partition `ids` into bounded write batches strictly below Firestore's
@@ -862,7 +1050,7 @@ async fn delete_chunk(
     chunk: &[Bson],
 ) -> Result<u64, DbError> {
     let native_collection = db.native_collection(collection);
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 1..=MAX_ATTEMPTS {
         let mut transaction = db.native().begin_transaction().await?;
         let transaction_db =
             db.native()
@@ -871,30 +1059,48 @@ async fn delete_chunk(
                 ));
         let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
 
-        let docs = transaction_db.get_many_native(collection, chunk).await?;
-        let mut deleted = 0_u64;
-        for doc in docs {
-            if crate::plan::matches(&doc, filter).map_err(|error| invalid(error.to_string()))? {
-                if let Some(id) = doc.get("_id") {
-                    transaction.delete_by_id(
-                        native_collection.as_str(),
-                        document_id(id)?,
-                        Some(FirestoreWritePrecondition::Exists(true)),
-                    )?;
-                    deleted += 1;
+        let prep: Result<u64, DbError> = async {
+            let docs = transaction_db.get_many_native(collection, chunk).await?;
+            let mut deleted = 0_u64;
+            for doc in docs {
+                if crate::plan::matches(&doc, filter).map_err(|error| invalid(error.to_string()))? {
+                    if let Some(id) = doc.get("_id") {
+                        transaction.delete_by_id(
+                            native_collection.as_str(),
+                            document_id(id)?,
+                            Some(FirestoreWritePrecondition::Exists(true)),
+                        )?;
+                        deleted += 1;
+                    }
                 }
             }
+            if deleted > 0 {
+                bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
+            }
+            Ok(deleted)
         }
-        if deleted == 0 {
-            transaction.rollback().await.ok();
-            return Ok(0);
-        }
-        bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
+        .await;
+        let deleted = match prep {
+            Ok(0) => {
+                transaction.rollback().await.ok();
+                return Ok(0);
+            }
+            Ok(deleted) => deleted,
+            Err(error) => {
+                transaction.rollback().await.ok();
+                if is_contention(&error) {
+                    backoff(attempt).await;
+                    continue;
+                }
+                return Err(error);
+            }
+        };
         match transaction.commit().await {
             Ok(_) => return Ok(deleted),
             Err(error) => {
                 let error: DbError = error.into();
                 if is_contention(&error) {
+                    backoff(attempt).await;
                     continue;
                 }
                 return Err(error);
@@ -960,7 +1166,7 @@ async fn update_chunk(
     chunk: &[Bson],
 ) -> Result<UpdateResult, DbError> {
     let native_collection = db.native_collection(collection);
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 1..=MAX_ATTEMPTS {
         let mut transaction = db.native().begin_transaction().await?;
         let transaction_db =
             db.native()
@@ -970,40 +1176,59 @@ async fn update_chunk(
         let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
         let documents_path = transaction.get_documents_path().clone();
 
-        let docs = transaction_db.get_many_native(collection, chunk).await?;
-        let mut matched_count = 0_u64;
-        let mut modified_count = 0_u64;
-        for doc in docs {
-            if !crate::plan::matches(&doc, filter).map_err(|error| invalid(error.to_string()))? {
-                continue;
+        let prep: Result<(u64, u64), DbError> = async {
+            let docs = transaction_db.get_many_native(collection, chunk).await?;
+            let mut matched_count = 0_u64;
+            let mut modified_count = 0_u64;
+            for doc in docs {
+                if !crate::plan::matches(&doc, filter)
+                    .map_err(|error| invalid(error.to_string()))?
+                {
+                    continue;
+                }
+                matched_count += 1;
+                let mut next = doc.clone();
+                crate::plan::change_with_insert(&mut next, update, false)
+                    .map_err(|error| invalid(error.to_string()))?;
+                if next != doc {
+                    let id = next
+                        .get("_id")
+                        .ok_or_else(|| invalid("an updated document has no _id"))?;
+                    let write = build_write(
+                        &documents_path,
+                        native_collection.as_str(),
+                        &document_id(id)?,
+                        &next,
+                        Some(FirestoreWritePrecondition::Exists(true)),
+                    )?;
+                    transaction.add(write)?;
+                    modified_count += 1;
+                }
             }
-            matched_count += 1;
-            let mut next = doc.clone();
-            crate::plan::change_with_insert(&mut next, update, false)
-                .map_err(|error| invalid(error.to_string()))?;
-            if next != doc {
-                let id = next
-                    .get("_id")
-                    .ok_or_else(|| invalid("an updated document has no _id"))?;
-                let write = build_write(
-                    &documents_path,
-                    native_collection.as_str(),
-                    &document_id(id)?,
-                    &next,
-                    Some(FirestoreWritePrecondition::Exists(true)),
-                )?;
-                transaction.add(write)?;
-                modified_count += 1;
+            if modified_count > 0 {
+                bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
             }
+            Ok((matched_count, modified_count))
         }
-        if modified_count == 0 {
-            transaction.rollback().await.ok();
-            return Ok(UpdateResult {
-                matched_count,
-                modified_count: 0,
-            });
-        }
-        bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
+        .await;
+        let (matched_count, modified_count) = match prep {
+            Ok((matched_count, 0)) => {
+                transaction.rollback().await.ok();
+                return Ok(UpdateResult {
+                    matched_count,
+                    modified_count: 0,
+                });
+            }
+            Ok(counts) => counts,
+            Err(error) => {
+                transaction.rollback().await.ok();
+                if is_contention(&error) {
+                    backoff(attempt).await;
+                    continue;
+                }
+                return Err(error);
+            }
+        };
         match transaction.commit().await {
             Ok(_) => {
                 return Ok(UpdateResult {
@@ -1014,6 +1239,7 @@ async fn update_chunk(
             Err(error) => {
                 let error: DbError = error.into();
                 if is_contention(&error) {
+                    backoff(attempt).await;
                     continue;
                 }
                 return Err(error);
@@ -1024,7 +1250,7 @@ async fn update_chunk(
 }
 
 async fn run_single_write(db: &Db, operation: WriteOp) -> Result<WriteOutcome, DbError> {
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 1..=MAX_ATTEMPTS {
         let mut session = ClientSession::new(db.clone());
         session.start_transaction().await?;
         match session.write(operation.clone()).await {
@@ -1032,11 +1258,17 @@ async fn run_single_write(db: &Db, operation: WriteOp) -> Result<WriteOutcome, D
             Ok(outcome) => match session.commit_transaction().await {
                 Ok(()) => return Ok(outcome),
                 Err(error) if is_duplicate(&error) => return Err(error),
-                Err(error) if is_contention(&error) => continue,
+                Err(error) if is_contention(&error) => {
+                    backoff(attempt).await;
+                    continue;
+                }
                 Err(error) => return Err(error),
             },
             Err(error) if is_duplicate(&error) => return Err(error),
-            Err(error) if is_contention(&error) => continue,
+            Err(error) if is_contention(&error) => {
+                backoff(attempt).await;
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1596,11 +1828,14 @@ mod tests {
                     crate::db::document_id(&id).unwrap(),
                     Versioned {
                         base: Some(before.clone()),
+                        base_update_time: None,
                         current: None,
                     },
                 )]
                 .into_iter()
                 .collect(),
+                scanned_catalog_rev: None,
+                scanned_catalog_update_time: None,
             },
         );
         insert_versioned(&mut state, "unique", &id, after.clone()).unwrap();
@@ -1625,11 +1860,14 @@ mod tests {
                     crate::db::document_id(&id).unwrap(),
                     Versioned {
                         base: Some(live.clone()),
+                        base_update_time: None,
                         current: Some(live.clone()),
                     },
                 )]
                 .into_iter()
                 .collect(),
+                scanned_catalog_rev: None,
+                scanned_catalog_update_time: None,
             },
         );
         let error = insert_versioned(
@@ -1729,5 +1967,71 @@ mod tests {
         // Oversized caller-requested chunk size is still clamped to MAX_WRITE_BATCH.
         let clamped = chunk_ids(&ids, 999);
         assert!(clamped.iter().all(|c| c.len() <= MAX_WRITE_BATCH));
+    }
+
+    #[test]
+    fn sort_documents_orders_binary_uuids_and_groups_duplicates() {
+        use std::cmp::Ordering;
+
+        use crate::value::uuid as bson_uuid;
+        use bson::Bson;
+        use uuid::Uuid;
+
+        let s1 = Uuid::from_u128(1);
+        let s2 = Uuid::from_u128(2);
+        let s3 = Uuid::from_u128(3);
+
+        // Interleave two documents for s1 around s2 and s3 with arbitrary doc keys.
+        let mut rows = vec![
+            (
+                "doc_a".to_string(),
+                doc! { "client_id": "app-a", "session_id": bson_uuid(s1) },
+            ),
+            (
+                "doc_b".to_string(),
+                doc! { "client_id": "app-a", "session_id": bson_uuid(s3) },
+            ),
+            (
+                "doc_c".to_string(),
+                doc! { "client_id": "app-a", "session_id": bson_uuid(s2) },
+            ),
+            (
+                "doc_d".to_string(),
+                doc! { "client_id": "app-a", "session_id": bson_uuid(s1) },
+            ),
+        ];
+
+        sort_documents(&mut rows, Some(&doc! { "client_id": 1, "session_id": 1 })).unwrap();
+
+        let ordered: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|(_, d)| match d.get("session_id").unwrap() {
+                Bson::Binary(bin) => bin.bytes.clone(),
+                other => panic!("unexpected bson: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                s1.as_bytes().to_vec(),
+                s1.as_bytes().to_vec(),
+                s2.as_bytes().to_vec(),
+                s3.as_bytes().to_vec(),
+            ]
+        );
+
+        // Also verify $gt / $lt on Bson::Binary works cleanly.
+        assert_eq!(
+            crate::plan::order(&bson_uuid(s1), &bson_uuid(s2)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            crate::plan::order(&bson_uuid(s2), &bson_uuid(s2)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            crate::plan::order(&bson_uuid(s3), &bson_uuid(s2)),
+            Some(Ordering::Greater)
+        );
     }
 }

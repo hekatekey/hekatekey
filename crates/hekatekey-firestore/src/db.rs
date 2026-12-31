@@ -6,9 +6,14 @@ use bson::spec::BinarySubtype;
 use bson::{doc, Bson, Document};
 use chrono::{DateTime, Utc};
 use firestore::errors::FirestoreError;
+use firestore::gcloud_sdk::google::firestore::v1::document_transform::{
+    field_transform, FieldTransform,
+};
+use firestore::gcloud_sdk::google::firestore::v1::precondition::ConditionType;
 use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
 use firestore::gcloud_sdk::google::firestore::v1::{
-    write, ArrayValue, Document as ProtoDocument, Value as ProtoValue, Write as ProtoWrite,
+    write, ArrayValue, Document as ProtoDocument, DocumentMask, Precondition as ProtoPrecondition,
+    Value as ProtoValue, Write as ProtoWrite,
 };
 use firestore::gcloud_sdk::prost_types::Timestamp as ProtoTimestamp;
 use firestore::{
@@ -135,10 +140,18 @@ impl Database {
         collections.push(CATALOG);
         futures_util::stream::iter(collections)
             .map(|collection| async {
-                let documents = self.db.list_native(collection).await?;
-                for document in documents {
-                    if let Some(id) = document.get("_id") {
-                        self.db.delete_native(collection, id).await?;
+                let raw_docs = self.db.list_raw_native(collection).await?;
+                let native_collection = self.db.native_collection(collection);
+                for raw in raw_docs {
+                    if let Some(doc_id) = raw.name.rsplit('/').next() {
+                        self.db
+                            .native
+                            .fluent()
+                            .delete()
+                            .from(native_collection.as_str())
+                            .document_id(doc_id)
+                            .execute()
+                            .await?;
                     }
                 }
                 Ok::<_, DbError>(())
@@ -331,6 +344,18 @@ impl Db {
         Ok(stored)
     }
 
+    pub(crate) async fn get_native_versioned(
+        &self,
+        collection: &str,
+        id: &Bson,
+    ) -> Result<Option<(Document, Option<ProtoTimestamp>)>, DbError> {
+        let Some(raw) = self.get_native_raw(collection, id).await? else {
+            return Ok(None);
+        };
+        let doc = decode_native_document(&raw)?;
+        Ok(Some((doc, raw.update_time)))
+    }
+
     pub(crate) async fn get_native(
         &self,
         collection: &str,
@@ -343,11 +368,11 @@ impl Db {
             .transpose()
     }
 
-    pub(crate) async fn get_many_native(
+    pub(crate) async fn get_many_native_versioned(
         &self,
         collection: &str,
         ids: &[Bson],
-    ) -> Result<Vec<Document>, DbError> {
+    ) -> Result<Vec<(Document, Option<ProtoTimestamp>)>, DbError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -371,11 +396,67 @@ impl Db {
                 .await?;
             while let Some(item) = stream.try_next().await? {
                 if let (_, Some(raw)) = item {
-                    results.push(decode_native_document(&raw)?);
+                    let doc = decode_native_document(&raw)?;
+                    results.push((doc, raw.update_time));
                 }
             }
         }
         Ok(results)
+    }
+
+    pub(crate) async fn get_many_native(
+        &self,
+        collection: &str,
+        ids: &[Bson],
+    ) -> Result<Vec<Document>, DbError> {
+        Ok(self
+            .get_many_native_versioned(collection, ids)
+            .await?
+            .into_iter()
+            .map(|(doc, _)| doc)
+            .collect())
+    }
+
+    pub(crate) async fn query_native_versioned(
+        &self,
+        collection: &str,
+        filter: &Document,
+        pushdown_limit: Option<usize>,
+    ) -> Result<Vec<(Document, Option<ProtoTimestamp>)>, DbError> {
+        let native_collection = self.native_collection(collection);
+        match plan_native_query(&native_collection, filter, pushdown_limit) {
+            NativeQueryPlan::Empty => Ok(Vec::new()),
+            NativeQueryPlan::GetOne { id } => Ok(self
+                .get_native_versioned(collection, &id)
+                .await?
+                .into_iter()
+                .collect()),
+            NativeQueryPlan::GetMany { ids } => {
+                self.get_many_native_versioned(collection, &ids).await
+            }
+            NativeQueryPlan::Structured { queries, .. } => {
+                if queries.len() == 1 {
+                    let params = queries.into_iter().next().expect("single query");
+                    let raw_docs = run_query_params(&self.native, params).await?;
+                    return raw_docs
+                        .into_iter()
+                        .map(|raw| Ok((decode_native_document(&raw)?, raw.update_time)))
+                        .collect();
+                }
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for params in queries {
+                    let raw_docs = run_query_params(&self.native, params).await?;
+                    for raw in raw_docs {
+                        if seen.insert(raw.name.clone()) {
+                            let doc = decode_native_document(&raw)?;
+                            out.push((doc, raw.update_time));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Fetch candidate documents for `filter` using point reads or single-field
@@ -387,34 +468,12 @@ impl Db {
         filter: &Document,
         pushdown_limit: Option<usize>,
     ) -> Result<Vec<Document>, DbError> {
-        let native_collection = self.native_collection(collection);
-        match plan_native_query(&native_collection, filter, pushdown_limit) {
-            NativeQueryPlan::Empty => Ok(Vec::new()),
-            NativeQueryPlan::GetOne { id } => Ok(self
-                .get_native(collection, &id)
-                .await?
-                .into_iter()
-                .collect()),
-            NativeQueryPlan::GetMany { ids } => self.get_many_native(collection, &ids).await,
-            NativeQueryPlan::Structured { queries, .. } => {
-                if queries.len() == 1 {
-                    let params = queries.into_iter().next().expect("single query");
-                    let raw_docs = run_query_params(&self.native, params).await?;
-                    return raw_docs.iter().map(decode_native_document).collect();
-                }
-                let mut seen = HashSet::new();
-                let mut out = Vec::new();
-                for params in queries {
-                    let raw_docs = run_query_params(&self.native, params).await?;
-                    for raw in &raw_docs {
-                        if seen.insert(raw.name.clone()) {
-                            out.push(decode_native_document(raw)?);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-        }
+        Ok(self
+            .query_native_versioned(collection, filter, pushdown_limit)
+            .await?
+            .into_iter()
+            .map(|(doc, _)| doc)
+            .collect())
     }
 
     pub(crate) async fn list_raw_native(
@@ -425,22 +484,6 @@ impl Db {
             self.native_collection(collection),
         ));
         run_query_params(&self.native, params).await
-    }
-
-    pub(crate) async fn list_native(&self, collection: &str) -> Result<Vec<Document>, DbError> {
-        let raw_docs = self.list_raw_native(collection).await?;
-        raw_docs.iter().map(decode_native_document).collect()
-    }
-
-    pub(crate) async fn delete_native(&self, collection: &str, id: &Bson) -> Result<(), DbError> {
-        self.native
-            .fluent()
-            .delete()
-            .from(self.native_collection(collection).as_str())
-            .document_id(document_id(id)?)
-            .execute()
-            .await?;
-        Ok(())
     }
 }
 
@@ -596,12 +639,29 @@ pub(crate) fn build_write(
     document: &Document,
     precondition: Option<FirestoreWritePrecondition>,
 ) -> Result<RawWrite, DbError> {
+    let current_document = precondition.map(TryInto::try_into).transpose()?;
+    build_write_raw_precondition(
+        documents_path,
+        native_collection,
+        doc_id,
+        document,
+        current_document,
+    )
+}
+
+pub(crate) fn build_write_raw_precondition(
+    documents_path: &str,
+    native_collection: &str,
+    doc_id: &str,
+    document: &Document,
+    precondition: Option<ProtoPrecondition>,
+) -> Result<RawWrite, DbError> {
     let fields = encode_native_fields(document)?;
     let name = format!("{documents_path}/{native_collection}/{doc_id}");
     Ok(RawWrite(ProtoWrite {
         update_mask: None,
         update_transforms: Vec::new(),
-        current_document: precondition.map(TryInto::try_into).transpose()?,
+        current_document: precondition,
         operation: Some(write::Operation::Update(ProtoDocument {
             name,
             fields,
@@ -609,6 +669,82 @@ pub(crate) fn build_write(
             update_time: None,
         })),
     }))
+}
+
+pub(crate) fn build_delete_raw_precondition(
+    documents_path: &str,
+    native_collection: &str,
+    doc_id: &str,
+    precondition: Option<ProtoPrecondition>,
+) -> RawWrite {
+    let name = format!("{documents_path}/{native_collection}/{doc_id}");
+    RawWrite(ProtoWrite {
+        update_mask: None,
+        update_transforms: Vec::new(),
+        current_document: precondition,
+        operation: Some(write::Operation::Delete(name)),
+    })
+}
+
+pub(crate) fn build_catalog_increment_write(
+    documents_path: &str,
+    native_catalog: &str,
+    catalog_doc_id: &str,
+    precondition: Option<ProtoPrecondition>,
+) -> RawWrite {
+    let name = format!("{documents_path}/{native_catalog}/{catalog_doc_id}");
+    RawWrite(ProtoWrite {
+        update_mask: Some(DocumentMask {
+            field_paths: Vec::new(),
+        }),
+        update_transforms: vec![FieldTransform {
+            field_path: "revision".to_string(),
+            transform_type: Some(field_transform::TransformType::Increment(ProtoValue {
+                value_type: Some(ValueType::IntegerValue(1)),
+            })),
+        }],
+        current_document: precondition,
+        operation: Some(write::Operation::Update(ProtoDocument {
+            name,
+            fields: HashMap::new(),
+            create_time: None,
+            update_time: None,
+        })),
+    })
+}
+
+pub(crate) fn precondition_exists(exists: bool) -> ProtoPrecondition {
+    ProtoPrecondition {
+        condition_type: Some(ConditionType::Exists(exists)),
+    }
+}
+
+pub(crate) fn precondition_update_time(ts: ProtoTimestamp) -> ProtoPrecondition {
+    ProtoPrecondition {
+        condition_type: Some(ConditionType::UpdateTime(ts)),
+    }
+}
+
+/// Read a collection's catalog `(revision, update_time)` directly from its raw
+/// Firestore fields without requiring a BSON `payload`.
+pub(crate) fn catalog_state_from_raw(
+    raw: Option<&FirestoreDocument>,
+) -> (i64, Option<ProtoTimestamp>) {
+    let Some(raw) = raw else {
+        return (0, None);
+    };
+    let rev = match raw
+        .fields
+        .get("revision")
+        .and_then(|v| v.value_type.as_ref())
+    {
+        Some(ValueType::IntegerValue(n)) => *n,
+        _ => decode_native_document(raw)
+            .ok()
+            .and_then(|d| d.get_i64("revision").ok())
+            .unwrap_or(0),
+    };
+    (rev, raw.update_time)
 }
 
 /// Decode a stored Firestore document from its authoritative `payload` field.

@@ -138,21 +138,36 @@ impl Installer for FirestoreInstaller {
             };
             tx.insert_missing(INSTALLATION, marker).await?;
 
-            create_account(tx, operator_id, &install.operator).await?;
-            create_org(tx, org_id, install.organization_name).await?;
-            create_member(tx, org_id, operator_id, Role::Owner, MemberStatus::Active).await?;
-            let admin = doc! { "_id": uuid(operator_id), "granted_at": micros(now()) };
-            tx.insert_missing(PLATFORM_ADMINS, admin).await?;
+            let body: Result<(), TxError> = async {
+                create_account(tx, operator_id, &install.operator).await?;
+                create_org(tx, org_id, install.organization_name).await?;
+                create_member(tx, org_id, operator_id, Role::Owner, MemberStatus::Active).await?;
+                let admin = doc! { "_id": uuid(operator_id), "granted_at": micros(now()) };
+                tx.insert_missing(PLATFORM_ADMINS, admin).await?;
 
-            let mut users = HashMap::from([(install.operator.email, operator_id)]);
-            for (account, id) in accounts.iter().zip(&account_ids) {
-                create_account(tx, *id, account).await?;
-                users.insert(account.email, *id);
+                let mut users = HashMap::from([(install.operator.email, operator_id)]);
+                for (account, id) in accounts.iter().zip(&account_ids) {
+                    create_account(tx, *id, account).await?;
+                    users.insert(account.email, *id);
+                }
+                provision(tx, &install.provisioning, &users).await?;
+                settings::put(tx, SettingsScope::Global, &install.settings, None).await?;
+                tx.insert_missing(SEAL, sealed_document(&install.seal)?)
+                    .await?;
+                Ok(())
             }
-            provision(tx, &install.provisioning, &users).await?;
-            settings::put(tx, SettingsScope::Global, &install.settings, None).await?;
-            tx.insert_missing(SEAL, sealed_document(&install.seal)?)
-                .await?;
+            .await;
+            if let Err(err) = body {
+                // Under concurrent `initialize` calls without snapshot reads, a
+                // competing installer may have committed after our initial check
+                // and caused a unique-claim conflict on the operator's email or
+                // organization slug. Re-check the installation marker before
+                // surfacing a validation error.
+                if matches!(err, TxError::Answer(_)) && self.is_initialized().await? {
+                    return Err(TxError::Raced);
+                }
+                return Err(err);
+            }
             Ok(InitOutcome::Initialized {
                 operator_id,
                 org_id,

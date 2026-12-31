@@ -956,6 +956,13 @@ pub(crate) fn order(a: &Bson, b: &Bson) -> Option<Ordering> {
         (Bson::String(a), Bson::String(b)) => Some(a.cmp(b)),
         (Bson::Boolean(a), Bson::Boolean(b)) => Some(a.cmp(b)),
         (Bson::DateTime(a), Bson::DateTime(b)) => Some(a.cmp(b)),
+        (Bson::Binary(a), Bson::Binary(b)) => Some(
+            a.bytes
+                .len()
+                .cmp(&b.bytes.len())
+                .then_with(|| u8::from(a.subtype).cmp(&u8::from(b.subtype)))
+                .then_with(|| a.bytes.cmp(&b.bytes)),
+        ),
         (a, b) => Some(integer(a)?.cmp(&integer(b)?)),
     }
 }

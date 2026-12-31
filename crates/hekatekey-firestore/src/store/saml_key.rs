@@ -177,6 +177,17 @@ impl SamlSigningKeyStore for FirestoreSamlStore {
             tx.lock(LOCK).await?;
             let next = held(tx, NEXT).await?.filter(|(next, _)| next == kid);
             let Some((_, sealed)) = next else {
+                // Under concurrent activation without snapshot reads, another
+                // writer may have promoted `kid` and deleted `NEXT` between our
+                // read of `SAML_SIGNING_KEYS` and `SIGNING_KEY_SECRETS`.
+                let fresh = self.db.read(SAML_SIGNING_KEYS, doc! { "_id": kid }).await?;
+                if fresh
+                    .as_ref()
+                    .and_then(|doc| key_from(doc).ok())
+                    .is_some_and(|current| current.state != SigningKeyState::Next)
+                {
+                    return Err(TxError::Raced);
+                }
                 return Err(Error::Database("the next SAML key is incomplete".into()).into());
             };
             if let Some((previous, _)) = held(tx, ACTIVE).await? {
