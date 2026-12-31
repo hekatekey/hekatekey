@@ -795,6 +795,35 @@ pub(super) async fn get_settings(
     .await
 }
 
+/// Export the Authorization Services settings of `client` as JSON, or `None`
+/// when Authorization Services is not enabled on that client.
+pub(super) async fn export_settings(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    client_id: &str,
+) -> KcResult<Option<Value>> {
+    if !is_enabled(state, client_id).await? {
+        return Ok(None);
+    }
+    let id = client_uuid(client_id).to_string();
+    let moment = Moment::default();
+    let (mut server, resources) = consistently(|| async {
+        let server = load_to_work(state, admin, &realm.name, &id, &moment).await?;
+        let instead = "an export holds no more";
+        let all = server.bounded(state, ResourceQuery::default(), instead);
+        let resources = all.await?;
+        Ok((server, resources))
+    })
+    .await?;
+    let mut users = users_of_policies(&server.settings);
+    users.extend(owners(&resources));
+    server.know(state, users).await?;
+    let exported = serde_json::to_value(export(&server.settings, &resources, &server.directory))
+        .map_err(|e| KcError::internal("exporting authorization settings", e))?;
+    Ok(Some(exported))
+}
+
 pub(super) async fn import(
     State(state): State<HekatekeyState>,
     admin: Admin,

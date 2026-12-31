@@ -180,6 +180,24 @@ async fn write(
             written(summary, ResourceType::User, &made.username, made.user_id);
         }
     }
+    for client in &plan.clients {
+        let written_id = clients.get(client.keycloak_client_id.as_str());
+        if let (Some(client_id), Some(exported)) = (written_id, &client.authorization) {
+            let refused =
+                authorization_services_import::import(tx, org_id, client_id, exported).await?;
+            if let Some(why) = refused {
+                finding(
+                    summary,
+                    Severity::Error,
+                    format!("client:{}", client.keycloak_client_id),
+                    format!(
+                        "none of its authorization settings are imported, so that no decision is \
+                         made on part of them: {why}"
+                    ),
+                );
+            }
+        }
+    }
     Ok(())
 }
 

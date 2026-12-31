@@ -54,11 +54,50 @@ pub(super) async fn import(
     admin.check_everything()?;
     contents::totp_seeds(&state)?;
     let body = object(realms::whole_realm(&state, request).await?)?;
+    // Adding or replacing identity providers changes who vouches for the
+    // realm's owners and admins; check before preparing any provider metadata.
+    let touches_providers = body
+        .get("identityProviders")
+        .and_then(Value::as_array)
+        .is_some_and(|providers| !providers.is_empty());
+    let touches_federated_links =
+        body.get("users")
+            .and_then(Value::as_array)
+            .is_some_and(|users| {
+                users.iter().any(|u| {
+                    u.get("federatedIdentities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|links| !links.is_empty())
+                })
+            });
+    if touches_providers || touches_federated_links {
+        admin.check_vouching()?;
+    }
+    if touches_federated_links {
+        if let crate::Principal::User { session_id, .. } = &admin.principal {
+            if crate::auth::federated::is_federated_session(&state, *session_id).await? {
+                return Err(KcError::new(
+                    axum::http::StatusCode::FORBIDDEN,
+                    "changing federated identities requires a direct sign-in",
+                ));
+            }
+        }
+    }
     let settings = state.org_settings(realm.org_id).await?;
     let known = known(&state, &realm).await?;
     let place = (realm.org_id, realm.name.as_str());
     let read = contents::partial_plan(&state, &admin, place, &settings, &body, &known).await?;
-    check_vouching_providers(&admin, &read.0, &read.1.replaced.providers)?;
+    if !read.0.identity_providers.is_empty()
+        || !read.0.saml_identity_providers.is_empty()
+        || !read.1.replaced.providers.is_empty()
+        || read
+            .0
+            .users
+            .iter()
+            .any(|u| !u.federated_identities.is_empty())
+    {
+        admin.check_vouching()?;
+    }
     check_replaced_clients(&state, &admin, &realm, &read.1.replaced.clients).await?;
     // Once begun it goes on, told and all, when the caller does not wait.
     let written = tokio::spawn(write(state, admin, realm, settings, known, read));
@@ -66,29 +105,6 @@ pub(super) async fn import(
         .await
         .map_err(|e| KcError::internal("importing into a realm", e))??;
     Ok(Json(answer))
-}
-
-/// Refuse to create a provider that links accounts by email (`trustEmail`),
-/// or to replace any existing identity provider, unless the caller holds
-/// full organization administration (`Admin::check_vouching`).
-fn check_vouching_providers(
-    admin: &Admin,
-    plan: &ImportPlan,
-    replaced_providers: &[Uuid],
-) -> KcResult<()> {
-    let vouches = !replaced_providers.is_empty()
-        || plan
-            .identity_providers
-            .iter()
-            .any(|p| p.link_by_verified_email)
-        || plan
-            .saml_identity_providers
-            .iter()
-            .any(|p| p.settings.link_by_email);
-    if vouches {
-        admin.check_vouching()?;
-    }
-    Ok(())
 }
 
 /// Refuse to overwrite a client the caller could not change on its own:
@@ -558,22 +574,24 @@ impl Holders {
     /// The groups at the top, with those under them.
     async fn groups(&self, state: &HekatekeyState) -> KcResult<Value> {
         let attributes = state.keycloak().group_attributes(self.org_id).await?;
+        let descriptions = state.keycloak().group_descriptions(self.org_id).await?;
         let mut shown: BTreeMap<&str, Value> = BTreeMap::new();
         for (path, group) in &self.groups {
             let (realm, clients) = self.held(state, RoleHolder::Group(group.group_id)).await?;
             let own = attributes.get(&group.group_id).cloned();
-            shown.insert(
-                path,
-                json!({
-                    "id": group.group_id,
-                    "name": group.name,
-                    "path": path,
-                    "attributes": own.unwrap_or_else(|| json!({})),
-                    "realmRoles": realm,
-                    "clientRoles": clients,
-                    "subGroups": [],
-                }),
-            );
+            let mut entry = json!({
+                "id": group.group_id,
+                "name": group.name,
+                "path": path,
+                "attributes": own.unwrap_or_else(|| json!({})),
+                "realmRoles": realm,
+                "clientRoles": clients,
+                "subGroups": [],
+            });
+            if let Some(description) = descriptions.get(&group.group_id) {
+                entry["description"] = json!(description);
+            }
+            shown.insert(path, entry);
         }
         // The deepest first: each has all of its own by then.
         let mut top = Vec::new();

@@ -312,6 +312,7 @@ impl Reader<'_> {
         let subject = format!("groups {path}");
         let known = [
             "name",
+            "description",
             "path",
             "parentId",
             "subGroupCount",
@@ -322,10 +323,14 @@ impl Reader<'_> {
             "access",
         ];
         let class = "GroupRepresentation";
-        let dropped = ["id", "description"];
+        let dropped = ["id"];
         self.fields(Of::Group, class, &subject, body, &known, &dropped);
         let attributes = match group::attributes(body) {
             Ok(attributes) => attributes.unwrap_or_else(|| json!({})),
+            Err(refusal) => return self.refused.refusal(&subject, &refusal),
+        };
+        let description = match group::description(body) {
+            Ok(description) => description.flatten(),
             Err(refusal) => return self.refused.refusal(&subject, &refusal),
         };
         if !self.groups.insert(path.clone()) {
@@ -338,6 +343,7 @@ impl Reader<'_> {
             path: path.clone(),
             name,
             parent_path: parent.map(str::to_string),
+            description,
             attributes: users::lists(&attributes),
             realm_roles: mapped.realm,
             client_roles: mapped.client,
