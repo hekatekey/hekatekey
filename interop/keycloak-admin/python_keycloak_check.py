@@ -145,7 +145,7 @@ step("delete_realm_roles_of_user", lambda: admin.delete_realm_roles_of_user(user
 step("delete_client_roles_of_user", lambda: admin.delete_client_roles_of_user(user_id, client_uuid, [admin.get_client_role(client_uuid, "svc-reader")]))
 # realm representation, client scopes, attack detection, credentials,
 # keys, events, user profile
-step("update_realm keeps unmapped fields", lambda: admin.update_realm(realm, {"loginTheme": "py-interop", "smtpServer": {"host": "smtp.example.test"}}))
+step("update_realm keeps unmapped fields", lambda: admin.update_realm(realm, {"loginTheme": "py-interop", "smtpServer": {"host": "smtp.example.test", "from": "no-reply@example.test"}}))
 step("get_realm reads them back", lambda: must(admin.get_realm(realm).get("loginTheme") == "py-interop" and admin.get_realm(realm)["smtpServer"]["host"] == "smtp.example.test"))
 step("set_events", lambda: admin.set_events({"eventsEnabled": True, "adminEventsEnabled": True}))
 step("get_client_scopes has the built-ins", lambda: must({"profile", "email", "roles"} <= {s["name"] for s in admin.get_client_scopes()}))
