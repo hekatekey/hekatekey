@@ -204,6 +204,17 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ViewIdentityProviders, ManageIdentityProviders]],
             &[&[ManageIdentityProviders]],
         ),
+        // Organizations live on the realm. No organizations role exists
+        // here, so only a full administrator may read or change them.
+        "/organizations"
+        | "/organizations/count"
+        | "/organizations/members/{id}/organizations"
+        | "/organizations/{id}"
+        | "/organizations/{id}/members"
+        | "/organizations/{id}/members/count"
+        | "/organizations/{id}/members/{member}"
+        | "/organizations/{id}/identity-providers"
+        | "/organizations/{id}/identity-providers/{alias}" => Need::Full,
         // LDAP directories; the handlers ask for a full administrator
         // where one is added or changed.
         "/components" | "/components/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),

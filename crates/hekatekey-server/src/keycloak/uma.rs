@@ -2,15 +2,14 @@
 //! `urn:ietf:params:oauth:grant-type:uma-ticket` grant.
 //!
 //! A permission ticket is a short-lived JWT signed by this deployment
-//! (`typ: uma-ticket`). Its `jti` is remembered on the realm document under
-//! `_hkUmaTickets` and accepted once. The grant evaluates the resource
+//! (`typ: uma-ticket`). Its `jti` and exact expiry are recorded in the
+//! replay store and accepted once. The grant evaluates the resource
 //! server's policies with the same [`Evaluator`] the Admin API uses.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::to_bytes;
-use axum::extract::Request;
+use axum::extract::{FromRequestParts, Request};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -40,6 +39,7 @@ use uuid::Uuid;
 
 use super::admin::authorization_directory;
 use super::{client_ids, Realm};
+use crate::auth::login_hardening::{enforce_oauth_rate_limit, ClientContext};
 use crate::auth::token_routes::{
     member_in_good_standing, org_config, principal_from_presented_token, token_response,
     token_type_of, ClaimExtras, OAuthError, TokenRequest, TokenResponse,
@@ -53,7 +53,6 @@ pub const GRANT: &str = "urn:ietf:params:oauth:grant-type:uma-ticket";
 
 const PROTECTION_ROLE: &str = "uma_protection";
 const TICKET_TYP: &str = "uma-ticket";
-const TICKETS: &str = "_hkUmaTickets";
 /// How long a permission ticket stays acceptable, in seconds.
 const TICKET_TTL: i64 = 300;
 const MAX_BODY: usize = 1024 * 1024;
@@ -277,6 +276,15 @@ async fn protection(
     rest: &str,
     request: Request,
 ) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let ctx = match ClientContext::from_request_parts(&mut parts, state).await {
+        Ok(ctx) => ctx,
+        Err(error) => return error.into_response(),
+    };
+    if let Some(refused) = enforce_oauth_rate_limit(state, "uma-protection", &ctx).await {
+        return refused;
+    }
+    let request = Request::from_parts(parts, body);
     let outcome = protection_inner(state, realm, issuer, rest, request).await;
     outcome.unwrap_or_else(IntoResponse::into_response)
 }
@@ -644,24 +652,25 @@ async fn remember_ticket(
     jti: &str,
     exp: i64,
 ) -> Result<(), HttpError> {
-    state
-        .keycloak()
-        .update_realm_document(org_id, &|doc| {
-            with_tickets(doc, |tickets| {
-                let now = Utc::now().timestamp();
-                tickets
-                    .retain(|ticket| ticket.get("exp").and_then(Value::as_i64).unwrap_or(0) > now);
-                let known = tickets
-                    .iter()
-                    .any(|ticket| ticket.get("jti").and_then(Value::as_str) == Some(jti));
-                if !known {
-                    tickets.push(json!({ "jti": jti, "exp": exp }));
-                }
-            });
-            Ok(())
-        })
+    let expires_at = chrono::DateTime::from_timestamp(exp, 0)
+        .ok_or_else(|| HttpError::internal("the ticket expiry is not a time"))?;
+    let first = state
+        .storage
+        .jwt_replay
+        .record(
+            &format!("uma-ticket:{org_id}"),
+            &format!("{jti}:{exp}"),
+            expires_at,
+        )
         .await
-        .map_err(|e| HttpError::internal(e.to_string()))
+        .map_err(|e| HttpError::internal(e.to_string()))?;
+    if first {
+        Ok(())
+    } else {
+        Err(HttpError::internal(
+            "the permission ticket id was already recorded",
+        ))
+    }
 }
 
 async fn accept_ticket(
@@ -703,42 +712,49 @@ async fn accept_ticket(
             "the permission ticket was issued for another resource server",
         ));
     }
+    if payload.exp.saturating_sub(payload.iat) != TICKET_TTL {
+        return Err(OAuthError::invalid_grant(
+            "the permission ticket was not issued for 300 seconds",
+        ));
+    }
     let now = Utc::now().timestamp();
     if payload.exp <= now {
         return Err(OAuthError::invalid_grant(
             "the permission ticket has expired",
         ));
     }
-    let jti = payload.jti.clone();
-    let exp = payload.exp;
-    let accepted = AtomicBool::new(false);
-    state
-        .keycloak()
-        .update_realm_document(realm.org_id, &|doc| {
-            let mut ok = false;
-            with_tickets(doc, |tickets| {
-                let mut kept = Vec::with_capacity(tickets.len());
-                for ticket in tickets.drain(..) {
-                    let stored = ticket.get("exp").and_then(Value::as_i64).unwrap_or(0);
-                    if stored <= now {
-                        continue;
-                    }
-                    if ticket.get("jti").and_then(Value::as_str) == Some(jti.as_str()) {
-                        ok = exp <= stored;
-                        if ok {
-                            continue;
-                        }
-                    }
-                    kept.push(ticket);
-                }
-                tickets.extend(kept);
-            });
-            accepted.store(ok, Ordering::SeqCst);
-            Ok(())
-        })
+    let expires_at = chrono::DateTime::from_timestamp(payload.exp, 0)
+        .ok_or_else(|| OAuthError::invalid_grant("the permission ticket has expired"))?;
+    // `true` means this exact id and expiry were not recorded at issue.
+    let fresh = state
+        .storage
+        .jwt_replay
+        .record(
+            &format!("uma-ticket:{}", realm.org_id),
+            &format!("{}:{}", payload.jti, payload.exp),
+            expires_at,
+        )
+        .await
+        .map_err(|e| OAuthError::server("recording the permission ticket", e))?;
+    let used = format!("uma-ticket-used:{}", realm.org_id);
+    if fresh {
+        state
+            .storage
+            .jwt_replay
+            .record(&used, &payload.jti, expires_at)
+            .await
+            .map_err(|e| OAuthError::server("recording the permission ticket", e))?;
+        return Err(OAuthError::invalid_grant(
+            "the permission ticket was already used or was not issued here",
+        ));
+    }
+    let first = state
+        .storage
+        .jwt_replay
+        .record(&used, &payload.jti, expires_at)
         .await
         .map_err(|e| OAuthError::server("accepting the permission ticket", e))?;
-    if !accepted.load(Ordering::SeqCst) {
+    if !first {
         return Err(OAuthError::invalid_grant(
             "the permission ticket was already used or was not issued here",
         ));
@@ -764,6 +780,7 @@ struct TicketPayload {
     aud: Audience,
     azp: Option<String>,
     exp: i64,
+    iat: i64,
     jti: String,
     org_id: Uuid,
     permissions: Vec<TicketPermission>,
@@ -1041,6 +1058,15 @@ async fn subject_of(
             "subject_token belongs to another realm",
         ));
     }
+    if resolved.claims.act.is_some()
+        || resolved.claims.agent_id.is_some()
+        || resolved.claims.may_act.is_some()
+        || resolved.claims.extra.contains_key("authorization")
+    {
+        return Err(OAuthError::invalid_grant(
+            "subject_token must be a user or a client, not a delegation or a requesting party token",
+        ));
+    }
     let id = resolved
         .claims
         .subject_uuid()
@@ -1304,7 +1330,7 @@ struct Pat {
 }
 
 async fn pat(state: &HekatekeyState, realm: &Realm, headers: &HeaderMap) -> Result<Pat, HttpError> {
-    let Some(token) = bearer(headers) else {
+    let Some(token) = bearer(headers)? else {
         return Err(HttpError::unauthorized(
             "a protection API token is required",
         ));
@@ -1376,13 +1402,22 @@ fn require_remote(pat: &Pat) -> Result<(), HttpError> {
     }
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
+fn bearer(headers: &HeaderMap) -> Result<Option<&str>, HttpError> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(HttpError::bad(
+            "multiple Authorization headers are not allowed",
+        ));
+    }
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    Ok(value.to_str().ok().and_then(|value| {
+        value
+            .strip_prefix("Bearer ")
+            .or_else(|| value.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    }))
 }
 
 struct ListFilter {
@@ -1600,22 +1635,6 @@ async fn protection_role(
         .find(|role| role.name == PROTECTION_ROLE)
         .map(|role| role.role_id)
         .ok_or_else(|| Error::Internal("uma_protection could not be created".into()))
-}
-
-fn with_tickets(doc: &mut Value, visit: impl FnOnce(&mut Vec<Value>)) {
-    if !doc.is_object() {
-        *doc = json!({});
-    }
-    let Some(map) = doc.as_object_mut() else {
-        return;
-    };
-    let entry = map.entry(TICKETS.to_string()).or_insert_with(|| json!([]));
-    if !entry.is_array() {
-        *entry = json!([]);
-    }
-    if let Some(tickets) = entry.as_array_mut() {
-        visit(tickets);
-    }
 }
 
 fn authz_store(state: &HekatekeyState) -> Result<&dyn AuthorizationServicesStore, HttpError> {
