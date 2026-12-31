@@ -1,15 +1,17 @@
 //! Hexagonal domain port and cryptographic engine for one-time passcodes (OTP)
-//! delivered over Email, SMS, or WhatsApp.
+//! delivered over Email, SMS, WhatsApp, or Telegram.
 //!
-//! **Why a trait and not a provider.** Delivery providers (SMTP, Twilio, a
-//! custom HTTP webhook, a queue) are deployment infrastructure concerns with
-//! credentials, TLS, and retry rules that belong in outer adapters, not the
-//! identity domain. This module fixes the channel types, the cryptographic
-//! challenge lifecycle, and the [`OtpSender`] port — mirroring [`crate::mailer`].
+//! **Why a trait and not a provider.** Delivery providers (SMTP, Meta WhatsApp
+//! Cloud API, Telegram Gateway/Bot API, a signed HTTP webhook) are deployment
+//! infrastructure concerns with credentials, TLS, and retry rules that belong
+//! in outer adapters, not the identity domain. This module fixes the channel
+//! types, the cryptographic challenge lifecycle, and the [`OtpSender`] port —
+//! mirroring [`crate::mailer`].
 //!
 //! **Live codes are credentials.** [`OtpDelivery`] deliberately does not
 //! implement `Debug`, and [`OtpChallenge`] never stores the plaintext code
-//! (only a salted, domain-separated SHA-256 digest checked in constant time).
+//! (only a salted, domain-separated keyed HMAC-SHA256 tag checked in constant
+//! time).
 
 use std::fmt;
 use std::str::FromStr;
@@ -51,17 +53,24 @@ pub enum OtpChannel {
     Sms,
     #[serde(rename = "whatsapp")]
     WhatsApp,
+    Telegram,
 }
 
 impl OtpChannel {
     /// Every supported channel in canonical order.
-    pub const ALL: [OtpChannel; 3] = [OtpChannel::Email, OtpChannel::Sms, OtpChannel::WhatsApp];
+    pub const ALL: [OtpChannel; 4] = [
+        OtpChannel::Email,
+        OtpChannel::Sms,
+        OtpChannel::WhatsApp,
+        OtpChannel::Telegram,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             OtpChannel::Email => "email",
             OtpChannel::Sms => "sms",
             OtpChannel::WhatsApp => "whatsapp",
+            OtpChannel::Telegram => "telegram",
         }
     }
 }
@@ -80,8 +89,9 @@ impl FromStr for OtpChannel {
             "email" => Ok(OtpChannel::Email),
             "sms" => Ok(OtpChannel::Sms),
             "whatsapp" => Ok(OtpChannel::WhatsApp),
+            "telegram" => Ok(OtpChannel::Telegram),
             other => Err(Error::bad_request(format!(
-                "unsupported OTP channel `{other}`: expected `email`, `sms`, or `whatsapp`"
+                "unsupported OTP channel `{other}`: expected `email`, `sms`, `whatsapp`, or `telegram`"
             ))),
         }
     }
@@ -413,6 +423,13 @@ pub fn redact_recipient(channel: OtpChannel, recipient: &str) -> String {
     match channel {
         OtpChannel::Email => redact_email(recipient),
         OtpChannel::Sms | OtpChannel::WhatsApp => redact_phone(recipient),
+        OtpChannel::Telegram => {
+            if recipient.trim().starts_with('+') {
+                redact_phone(recipient)
+            } else {
+                "***".to_string()
+            }
+        }
     }
 }
 
@@ -627,12 +644,19 @@ mod tests {
             ("sms", OtpChannel::Sms),
             ("whatsapp", OtpChannel::WhatsApp),
             (" WhatsApp ", OtpChannel::WhatsApp),
+            ("telegram", OtpChannel::Telegram),
+            (" TELEGRAM ", OtpChannel::Telegram),
         ] {
             let parsed: OtpChannel = raw.parse().unwrap();
             assert_eq!(parsed, expected);
             assert_eq!(parsed.to_string(), expected.as_str());
         }
-        assert!("telegram".parse::<OtpChannel>().is_err());
+        assert!("pigeon".parse::<OtpChannel>().is_err());
+        assert_eq!(
+            redact_recipient(OtpChannel::Telegram, "+5511999991234"),
+            "+55***1234"
+        );
+        assert_eq!(redact_recipient(OtpChannel::Telegram, "123456789"), "***");
     }
 
     #[test]
@@ -866,10 +890,11 @@ mod tests {
     #[tokio::test]
     async fn log_and_noop_senders_report_capabilities_accurately() {
         let log = LogOtpSender;
-        assert_eq!(log.enabled_channels().len(), 3);
+        assert_eq!(log.enabled_channels().len(), 4);
         assert!(!log.delivers(OtpChannel::Email));
         assert!(!log.delivers(OtpChannel::Sms));
         assert!(!log.delivers(OtpChannel::WhatsApp));
+        assert!(!log.delivers(OtpChannel::Telegram));
         log.send(&OtpDelivery {
             channel: OtpChannel::Sms,
             recipient: "+5511999991234".to_string(),

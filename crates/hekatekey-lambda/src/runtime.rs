@@ -13,8 +13,12 @@ use hekatekey_identity::mailer::Mailer;
 use hekatekey_identity::otp_channel::{EmailOtpAdapter, OtpSender};
 use hekatekey_identity::smtp_server::DEFAULT_TIMEOUT;
 use hekatekey_identity::ssrf::PrivateHosts;
-use hekatekey_server::otp_adapters::twilio::{
-    TwilioConfig, TwilioOtpAdapter, DEFAULT_TWILIO_API_BASE, DEFAULT_TWILIO_TIMEOUT,
+use hekatekey_server::otp_adapters::meta_whatsapp::{
+    MetaWhatsAppConfig, MetaWhatsAppOtpAdapter, DEFAULT_META_GRAPH_API_BASE,
+    DEFAULT_META_GRAPH_API_VERSION, DEFAULT_META_TEMPLATE_LANGUAGE, DEFAULT_META_WHATSAPP_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::telegram::{
+    TelegramConfig, TelegramOtpAdapter, DEFAULT_TELEGRAM_TIMEOUT,
 };
 use hekatekey_server::otp_adapters::webhook::{
     WebhookOtpAdapter, WebhookOtpConfig, DEFAULT_WEBHOOK_TIMEOUT,
@@ -158,7 +162,8 @@ pub async fn bootstrap_app(config: &LambdaConfig) -> Result<LambdaApp, String> {
     };
 
     if config.otp_email_enabled.is_some()
-        || config.otp_twilio.is_some()
+        || config.otp_whatsapp.is_some()
+        || config.otp_telegram.is_some()
         || config.otp_webhook.is_some()
     {
         let mut composite = CompositeOtpSender::new();
@@ -170,23 +175,43 @@ pub async fn bootstrap_app(config: &LambdaConfig) -> Result<LambdaApp, String> {
                 composite = composite.with_email(Arc::new(EmailOtpAdapter::new(mailer.clone())));
             }
         }
-        if let Some(tw) = &config.otp_twilio {
-            let adapter = TwilioOtpAdapter::new(
-                TwilioConfig {
-                    account_sid: tw.account_sid.clone(),
-                    auth_token: tw.auth_token.clone(),
-                    sms_from: tw.sms_from.clone(),
-                    whatsapp_from: tw.whatsapp_from.clone(),
-                    whatsapp_content_sid: tw.whatsapp_content_sid.clone(),
-                    api_base_url: tw
+        if let Some(wa) = &config.otp_whatsapp {
+            let adapter = MetaWhatsAppOtpAdapter::new(
+                MetaWhatsAppConfig {
+                    phone_number_id: wa.phone_number_id.clone(),
+                    access_token: wa.access_token.clone(),
+                    template_name: wa.template_name.clone(),
+                    template_language: wa
+                        .template_language
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_TEMPLATE_LANGUAGE.to_string()),
+                    include_button_param: wa.include_button_param.unwrap_or(true),
+                    api_version: wa
+                        .api_version
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_VERSION.to_string()),
+                    api_base_url: wa
                         .api_base_url
                         .clone()
-                        .unwrap_or_else(|| DEFAULT_TWILIO_API_BASE.to_string()),
-                    timeout: DEFAULT_TWILIO_TIMEOUT,
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_BASE.to_string()),
+                    timeout: DEFAULT_META_WHATSAPP_TIMEOUT,
                 },
                 outbound.clone(),
             )
-            .map_err(|e| format!("HEKATEKEY_OTP_TWILIO_*: {e}"))?;
+            .map_err(|e| format!("HEKATEKEY_OTP_WHATSAPP_*: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        if let Some(tg) = &config.otp_telegram {
+            let adapter = TelegramOtpAdapter::new(
+                TelegramConfig {
+                    mode: tg.mode,
+                    token: tg.token.clone(),
+                    api_base_url: tg.api_base_url.clone(),
+                    timeout: DEFAULT_TELEGRAM_TIMEOUT,
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("HEKATEKEY_OTP_TELEGRAM_*: {e}"))?;
             composite = composite.with_adapter(Arc::new(adapter));
         }
         if let Some(wh) = &config.otp_webhook {

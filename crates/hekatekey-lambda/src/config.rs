@@ -14,6 +14,7 @@ use hekatekey_identity::seal::{
     PassphraseKeyProvider,
 };
 use hekatekey_identity::signing_key::SigningAlgorithm;
+use hekatekey_server::otp_adapters::telegram::TelegramMode;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Default token signing algorithm for serverless deployments: NIST FIPS 204
@@ -69,24 +70,45 @@ impl fmt::Debug for LambdaSmtpConfig {
     }
 }
 
-/// Optional Twilio OTP configuration parsed from `HEKATEKEY_OTP_TWILIO_*` env vars.
-pub struct LambdaTwilioOtpConfig {
-    pub account_sid: String,
-    pub auth_token: Zeroizing<String>,
-    pub sms_from: Option<String>,
-    pub whatsapp_from: Option<String>,
-    pub whatsapp_content_sid: Option<String>,
+/// Optional Meta WhatsApp Cloud API configuration parsed from
+/// `HEKATEKEY_OTP_WHATSAPP_*` environment variables.
+pub struct LambdaMetaWhatsAppOtpConfig {
+    pub phone_number_id: String,
+    pub access_token: Zeroizing<String>,
+    pub template_name: String,
+    pub template_language: Option<String>,
+    pub include_button_param: Option<bool>,
+    pub api_version: Option<String>,
     pub api_base_url: Option<String>,
 }
 
-impl fmt::Debug for LambdaTwilioOtpConfig {
+impl fmt::Debug for LambdaMetaWhatsAppOtpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LambdaTwilioOtpConfig")
-            .field("account_sid", &self.account_sid)
-            .field("auth_token", &"[REDACTED]")
-            .field("sms_from", &self.sms_from)
-            .field("whatsapp_from", &self.whatsapp_from)
-            .field("whatsapp_content_sid", &self.whatsapp_content_sid)
+        f.debug_struct("LambdaMetaWhatsAppOtpConfig")
+            .field("phone_number_id", &self.phone_number_id)
+            .field("access_token", &"[REDACTED]")
+            .field("template_name", &self.template_name)
+            .field("template_language", &self.template_language)
+            .field("include_button_param", &self.include_button_param)
+            .field("api_version", &self.api_version)
+            .field("api_base_url", &self.api_base_url)
+            .finish()
+    }
+}
+
+/// Optional Telegram Gateway/Bot API configuration parsed from
+/// `HEKATEKEY_OTP_TELEGRAM_*` environment variables.
+pub struct LambdaTelegramOtpConfig {
+    pub mode: TelegramMode,
+    pub token: Zeroizing<String>,
+    pub api_base_url: Option<String>,
+}
+
+impl fmt::Debug for LambdaTelegramOtpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LambdaTelegramOtpConfig")
+            .field("mode", &self.mode)
+            .field("token", &"[REDACTED]")
             .field("api_base_url", &self.api_base_url)
             .finish()
     }
@@ -129,7 +151,8 @@ pub struct LambdaConfig {
     pub log_level: String,
     pub smtp: Option<LambdaSmtpConfig>,
     pub otp_email_enabled: Option<bool>,
-    pub otp_twilio: Option<LambdaTwilioOtpConfig>,
+    pub otp_whatsapp: Option<LambdaMetaWhatsAppOtpConfig>,
+    pub otp_telegram: Option<LambdaTelegramOtpConfig>,
     pub otp_webhook: Option<LambdaWebhookOtpConfig>,
     /// Optional KDF override (used only in tests; production always uses OWASP defaults).
     pub kdf_params: PassphraseKdfParams,
@@ -169,7 +192,8 @@ impl fmt::Debug for LambdaConfig {
             .field("log_level", &self.log_level)
             .field("smtp", &self.smtp)
             .field("otp_email_enabled", &self.otp_email_enabled)
-            .field("otp_twilio", &self.otp_twilio)
+            .field("otp_whatsapp", &self.otp_whatsapp)
+            .field("otp_telegram", &self.otp_telegram)
             .field("otp_webhook", &self.otp_webhook)
             .finish()
     }
@@ -337,30 +361,57 @@ impl LambdaConfig {
             None => None,
         };
 
-        let otp_twilio = match non_empty(get("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID")) {
-            Some(account_sid) => {
-                let auth_token = non_empty_secret(get("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN"))
-                    .ok_or_else(|| {
-                        "HEKATEKEY_OTP_TWILIO_AUTH_TOKEN is required when HEKATEKEY_OTP_TWILIO_ACCOUNT_SID is set"
-                            .to_string()
-                    })?;
-                let sms_from = non_empty(get("HEKATEKEY_OTP_TWILIO_SMS_FROM"));
-                let whatsapp_from = non_empty(get("HEKATEKEY_OTP_TWILIO_WHATSAPP_FROM"));
-                if sms_from.is_none() && whatsapp_from.is_none() {
+        let otp_whatsapp = match non_empty(get("HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID")) {
+            Some(phone_number_id) => {
+                if !phone_number_id.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(
-                        "HEKATEKEY_OTP_TWILIO_SMS_FROM or HEKATEKEY_OTP_TWILIO_WHATSAPP_FROM is required"
+                        "HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID must contain ASCII digits only"
                             .to_string(),
                     );
                 }
-                Some(LambdaTwilioOtpConfig {
-                    account_sid,
-                    auth_token,
-                    sms_from,
-                    whatsapp_from,
-                    whatsapp_content_sid: non_empty(get(
-                        "HEKATEKEY_OTP_TWILIO_WHATSAPP_CONTENT_SID",
-                    )),
-                    api_base_url: non_empty(get("HEKATEKEY_OTP_TWILIO_API_BASE_URL")),
+                let access_token = non_empty_secret(get("HEKATEKEY_OTP_WHATSAPP_ACCESS_TOKEN"))
+                    .ok_or_else(|| {
+                        "HEKATEKEY_OTP_WHATSAPP_ACCESS_TOKEN is required when HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID is set"
+                            .to_string()
+                    })?;
+                let template_name = non_empty(get("HEKATEKEY_OTP_WHATSAPP_TEMPLATE_NAME"))
+                    .ok_or_else(|| {
+                        "HEKATEKEY_OTP_WHATSAPP_TEMPLATE_NAME is required when HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID is set"
+                            .to_string()
+                    })?;
+                let include_button_param =
+                    match non_empty(get("HEKATEKEY_OTP_WHATSAPP_INCLUDE_BUTTON_PARAM")) {
+                        Some(raw) => Some(parse_bool(
+                            "HEKATEKEY_OTP_WHATSAPP_INCLUDE_BUTTON_PARAM",
+                            &raw,
+                        )?),
+                        None => None,
+                    };
+                Some(LambdaMetaWhatsAppOtpConfig {
+                    phone_number_id,
+                    access_token,
+                    template_name,
+                    template_language: non_empty(get("HEKATEKEY_OTP_WHATSAPP_TEMPLATE_LANGUAGE")),
+                    include_button_param,
+                    api_version: non_empty(get("HEKATEKEY_OTP_WHATSAPP_API_VERSION")),
+                    api_base_url: non_empty(get("HEKATEKEY_OTP_WHATSAPP_API_BASE_URL")),
+                })
+            }
+            None => None,
+        };
+
+        let otp_telegram = match non_empty_secret(get("HEKATEKEY_OTP_TELEGRAM_TOKEN")) {
+            Some(token) => {
+                let mode = match non_empty(get("HEKATEKEY_OTP_TELEGRAM_MODE")) {
+                    Some(raw) => raw
+                        .parse::<TelegramMode>()
+                        .map_err(|e| format!("HEKATEKEY_OTP_TELEGRAM_MODE: {e}"))?,
+                    None => TelegramMode::Gateway,
+                };
+                Some(LambdaTelegramOtpConfig {
+                    mode,
+                    token,
+                    api_base_url: non_empty(get("HEKATEKEY_OTP_TELEGRAM_API_BASE_URL")),
                 })
             }
             None => None,
@@ -398,16 +449,16 @@ impl LambdaConfig {
             None => None,
         };
 
-        if let (Some(tw), Some(wh)) = (&otp_twilio, &otp_webhook) {
-            if tw.sms_from.is_some() && wh.channels.contains(&OtpChannel::Sms) {
+        if let Some(wh) = &otp_webhook {
+            if otp_whatsapp.is_some() && wh.channels.contains(&OtpChannel::WhatsApp) {
                 return Err(
-                    "OTP channel `sms` cannot be configured in both HEKATEKEY_OTP_TWILIO_* and HEKATEKEY_OTP_WEBHOOK_*"
+                    "OTP channel `whatsapp` cannot be configured in both HEKATEKEY_OTP_WHATSAPP_* and HEKATEKEY_OTP_WEBHOOK_*"
                         .to_string(),
                 );
             }
-            if tw.whatsapp_from.is_some() && wh.channels.contains(&OtpChannel::WhatsApp) {
+            if otp_telegram.is_some() && wh.channels.contains(&OtpChannel::Telegram) {
                 return Err(
-                    "OTP channel `whatsapp` cannot be configured in both HEKATEKEY_OTP_TWILIO_* and HEKATEKEY_OTP_WEBHOOK_*"
+                    "OTP channel `telegram` cannot be configured in both HEKATEKEY_OTP_TELEGRAM_* and HEKATEKEY_OTP_WEBHOOK_*"
                         .to_string(),
                 );
             }
@@ -432,7 +483,8 @@ impl LambdaConfig {
             log_level,
             smtp,
             otp_email_enabled,
-            otp_twilio,
+            otp_whatsapp,
+            otp_telegram,
             otp_webhook,
             kdf_params: PassphraseKdfParams::default(),
         };
@@ -616,37 +668,56 @@ mod tests {
             ("HEKATEKEY_SMTP_USERNAME", "smtp-user"),
             ("HEKATEKEY_SMTP_PASSWORD", "smtp-secret-999"),
             ("HEKATEKEY_OTP_EMAIL_ENABLED", "true"),
-            ("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID", "AC123456"),
-            ("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN", "twilio-secret-999"),
-            ("HEKATEKEY_OTP_TWILIO_SMS_FROM", "+15551234567"),
+            ("HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID", "123456789012345"),
+            ("HEKATEKEY_OTP_WHATSAPP_ACCESS_TOKEN", "meta-wa-secret-999"),
+            ("HEKATEKEY_OTP_WHATSAPP_TEMPLATE_NAME", "auth_otp_code"),
+            ("HEKATEKEY_OTP_WHATSAPP_TEMPLATE_LANGUAGE", "pt_BR"),
+            ("HEKATEKEY_OTP_TELEGRAM_MODE", "gateway"),
+            ("HEKATEKEY_OTP_TELEGRAM_TOKEN", "tg-gateway-secret-999"),
             ("HEKATEKEY_OTP_WEBHOOK_URL", "https://otp.example.com/hook"),
             ("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET", "webhook-secret-999"),
-            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "whatsapp"),
+            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "sms"),
         ]))
         .unwrap();
 
         assert!(cfg.smtp.is_some());
         assert_eq!(cfg.otp_email_enabled, Some(true));
-        assert!(cfg.otp_twilio.is_some());
+        assert!(cfg.otp_whatsapp.is_some());
+        assert_eq!(
+            cfg.otp_telegram.as_ref().unwrap().mode,
+            TelegramMode::Gateway
+        );
         assert_eq!(
             cfg.otp_webhook.as_ref().unwrap().channels,
-            vec![OtpChannel::WhatsApp]
+            vec![OtpChannel::Sms]
         );
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("smtp-secret-999"), "{dbg}");
-        assert!(!dbg.contains("twilio-secret-999"), "{dbg}");
+        assert!(!dbg.contains("meta-wa-secret-999"), "{dbg}");
+        assert!(!dbg.contains("tg-gateway-secret-999"), "{dbg}");
         assert!(!dbg.contains("webhook-secret-999"), "{dbg}");
 
-        // Overlapping channels between Twilio and Webhook are rejected fail-fast.
+        // Overlapping channels between Meta WhatsApp and Webhook are rejected fail-fast.
         assert!(LambdaConfig::from_lookup(lookup(&[
             ("HEKATEKEY_DATABASE_URL", "dynamodb://us-east-1/hekatekey"),
             ("HEKATEKEY_ROOT_KEY_PASSPHRASE", "passphrase-for-test"),
-            ("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID", "AC123456"),
-            ("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN", "twilio-secret-999"),
-            ("HEKATEKEY_OTP_TWILIO_SMS_FROM", "+15551234567"),
+            ("HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID", "123456789012345"),
+            ("HEKATEKEY_OTP_WHATSAPP_ACCESS_TOKEN", "meta-wa-secret-999"),
+            ("HEKATEKEY_OTP_WHATSAPP_TEMPLATE_NAME", "auth_otp_code"),
             ("HEKATEKEY_OTP_WEBHOOK_URL", "https://otp.example.com/hook"),
             ("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET", "webhook-secret-999"),
-            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "sms"),
+            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "whatsapp"),
+        ]))
+        .is_err());
+
+        // Overlapping channels between Telegram and Webhook are rejected fail-fast.
+        assert!(LambdaConfig::from_lookup(lookup(&[
+            ("HEKATEKEY_DATABASE_URL", "dynamodb://us-east-1/hekatekey"),
+            ("HEKATEKEY_ROOT_KEY_PASSPHRASE", "passphrase-for-test"),
+            ("HEKATEKEY_OTP_TELEGRAM_TOKEN", "tg-gateway-secret-999"),
+            ("HEKATEKEY_OTP_WEBHOOK_URL", "https://otp.example.com/hook"),
+            ("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET", "webhook-secret-999"),
+            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "telegram"),
         ]))
         .is_err());
     }

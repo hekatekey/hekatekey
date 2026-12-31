@@ -1,12 +1,14 @@
 //! Outbound infrastructure adapters implementing
 //! [`hekatekey_identity::otp_channel::OtpSender`]:
 //!
-//! - [`twilio::TwilioOtpAdapter`]: Twilio Messaging API (SMS and WhatsApp)
+//! - [`meta_whatsapp::MetaWhatsAppOtpAdapter`]: official Meta WhatsApp Cloud API
+//! - [`telegram::TelegramOtpAdapter`]: official Telegram Gateway API & Bot API
 //! - [`webhook::WebhookOtpAdapter`]: HMAC-SHA256 signed HTTP webhook
 //! - [`CompositeOtpSender`]: routes each [`OtpChannel`] (`Email`, `Sms`,
-//!   `WhatsApp`) to its configured adapter.
+//!   `WhatsApp`, `Telegram`) to its configured adapter.
 
-pub mod twilio;
+pub mod meta_whatsapp;
+pub mod telegram;
 pub mod webhook;
 
 use std::sync::Arc;
@@ -23,6 +25,7 @@ pub struct CompositeOtpSender {
     email: Option<Arc<dyn OtpSender>>,
     sms: Option<Arc<dyn OtpSender>>,
     whatsapp: Option<Arc<dyn OtpSender>>,
+    telegram: Option<Arc<dyn OtpSender>>,
 }
 
 impl CompositeOtpSender {
@@ -51,6 +54,11 @@ impl CompositeOtpSender {
         self
     }
 
+    pub fn with_telegram(mut self, sender: Arc<dyn OtpSender>) -> Self {
+        self.telegram = Some(sender);
+        self
+    }
+
     /// Register `sender` for every channel it reports via
     /// [`OtpSender::supports`].
     pub fn with_adapter(mut self, sender: Arc<dyn OtpSender>) -> Self {
@@ -61,7 +69,10 @@ impl CompositeOtpSender {
             self.sms = Some(sender.clone());
         }
         if sender.supports(OtpChannel::WhatsApp) {
-            self.whatsapp = Some(sender);
+            self.whatsapp = Some(sender.clone());
+        }
+        if sender.supports(OtpChannel::Telegram) {
+            self.telegram = Some(sender);
         }
         self
     }
@@ -71,6 +82,7 @@ impl CompositeOtpSender {
             OtpChannel::Email => self.email.as_ref(),
             OtpChannel::Sms => self.sms.as_ref(),
             OtpChannel::WhatsApp => self.whatsapp.as_ref(),
+            OtpChannel::Telegram => self.telegram.as_ref(),
         }
     }
 }
@@ -107,16 +119,23 @@ mod tests {
 
     #[test]
     fn routes_channels_independently() {
-        let sender =
-            CompositeOtpSender::from_mailer(Arc::new(LogMailer)).with_sms(Arc::new(LogOtpSender));
+        let sender = CompositeOtpSender::from_mailer(Arc::new(LogMailer))
+            .with_whatsapp(Arc::new(LogOtpSender))
+            .with_telegram(Arc::new(LogOtpSender));
         assert!(sender.supports(OtpChannel::Email));
-        assert!(sender.supports(OtpChannel::Sms));
-        assert!(!sender.supports(OtpChannel::WhatsApp));
+        assert!(!sender.supports(OtpChannel::Sms));
+        assert!(sender.supports(OtpChannel::WhatsApp));
+        assert!(sender.supports(OtpChannel::Telegram));
         assert!(!sender.delivers(OtpChannel::Email));
-        assert!(!sender.delivers(OtpChannel::Sms));
+        assert!(!sender.delivers(OtpChannel::WhatsApp));
+        assert!(!sender.delivers(OtpChannel::Telegram));
         assert_eq!(
             sender.enabled_channels(),
-            vec![OtpChannel::Email, OtpChannel::Sms]
+            vec![
+                OtpChannel::Email,
+                OtpChannel::WhatsApp,
+                OtpChannel::Telegram
+            ]
         );
     }
 }

@@ -178,7 +178,9 @@ impl OtpSender for WebhookOtpAdapter {
             )));
         }
         let recipient = match delivery.channel {
-            OtpChannel::Sms | OtpChannel::WhatsApp => normalize_e164(&delivery.recipient)?,
+            OtpChannel::Sms | OtpChannel::WhatsApp | OtpChannel::Telegram => {
+                normalize_e164(&delivery.recipient)?
+            }
             OtpChannel::Email => delivery.recipient.trim().to_string(),
         };
         let payload = WebhookPayload {

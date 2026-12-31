@@ -13,8 +13,12 @@ use axum::Router;
 use hekatekey_identity::mailer::Mailer;
 use hekatekey_identity::otp_channel::{EmailOtpAdapter, OtpSender};
 use hekatekey_identity::smtp_server::DEFAULT_TIMEOUT;
-use hekatekey_server::otp_adapters::twilio::{
-    TwilioConfig, TwilioOtpAdapter, DEFAULT_TWILIO_API_BASE, DEFAULT_TWILIO_TIMEOUT,
+use hekatekey_server::otp_adapters::meta_whatsapp::{
+    MetaWhatsAppConfig, MetaWhatsAppOtpAdapter, DEFAULT_META_GRAPH_API_BASE,
+    DEFAULT_META_GRAPH_API_VERSION, DEFAULT_META_TEMPLATE_LANGUAGE, DEFAULT_META_WHATSAPP_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::telegram::{
+    TelegramConfig, TelegramOtpAdapter, DEFAULT_TELEGRAM_TIMEOUT,
 };
 use hekatekey_server::otp_adapters::webhook::{
     WebhookOtpAdapter, WebhookOtpConfig, DEFAULT_WEBHOOK_TIMEOUT,
@@ -154,32 +158,62 @@ pub async fn serve(
                 );
             }
         }
-        if let Some(tw) = &otp_cfg.twilio {
+        if let Some(wa) = &otp_cfg.whatsapp {
             let token = resolve_otp_secret(
-                tw.auth_token.as_deref(),
-                tw.auth_token_env.as_deref(),
-                tw.auth_token_file.as_deref(),
+                wa.access_token.as_deref(),
+                wa.access_token_env.as_deref(),
+                wa.access_token_file.as_deref(),
                 config_path.as_deref(),
-                "Twilio auth token",
+                "Meta WhatsApp access token",
             )?;
-            let adapter = TwilioOtpAdapter::new(
-                TwilioConfig {
-                    account_sid: tw.account_sid.clone(),
-                    auth_token: token,
-                    sms_from: tw.sms_from.clone(),
-                    whatsapp_from: tw.whatsapp_from.clone(),
-                    whatsapp_content_sid: tw.whatsapp_content_sid.clone(),
-                    api_base_url: tw
+            let adapter = MetaWhatsAppOtpAdapter::new(
+                MetaWhatsAppConfig {
+                    phone_number_id: wa.phone_number_id.clone(),
+                    access_token: token,
+                    template_name: wa.template_name.clone(),
+                    template_language: wa
+                        .template_language
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_TEMPLATE_LANGUAGE.to_string()),
+                    include_button_param: wa.include_button_param.unwrap_or(true),
+                    api_version: wa
+                        .api_version
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_VERSION.to_string()),
+                    api_base_url: wa
                         .api_base_url
                         .clone()
-                        .unwrap_or_else(|| DEFAULT_TWILIO_API_BASE.to_string()),
-                    timeout: tw
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_BASE.to_string()),
+                    timeout: wa
                         .timeout_seconds
-                        .map_or(DEFAULT_TWILIO_TIMEOUT, Duration::from_secs),
+                        .map_or(DEFAULT_META_WHATSAPP_TIMEOUT, Duration::from_secs),
                 },
                 outbound.clone(),
             )
-            .map_err(|e| format!("`[otp.twilio]`: {e}"))?;
+            .map_err(|e| format!("`[otp.whatsapp]`: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        if let Some(tg) = &otp_cfg.telegram {
+            let token = resolve_otp_secret(
+                tg.token.as_deref(),
+                tg.token_env.as_deref(),
+                tg.token_file.as_deref(),
+                config_path.as_deref(),
+                "Telegram OTP token",
+            )?;
+            let mode = tg.parsed_mode()?;
+            let adapter = TelegramOtpAdapter::new(
+                TelegramConfig {
+                    mode,
+                    token,
+                    api_base_url: tg.api_base_url.clone(),
+                    timeout: tg
+                        .timeout_seconds
+                        .map_or(DEFAULT_TELEGRAM_TIMEOUT, Duration::from_secs),
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("`[otp.telegram]`: {e}"))?;
             composite = composite.with_adapter(Arc::new(adapter));
         }
         if let Some(wh) = &otp_cfg.webhook {

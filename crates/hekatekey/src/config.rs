@@ -352,50 +352,42 @@ pub struct SmtpSection {
     pub timeout_seconds: Option<u64>,
 }
 
-/// `[otp]`: multi-channel one-time passcode delivery (Email, SMS, WhatsApp).
+/// `[otp]`: multi-channel one-time passcode delivery (Email, WhatsApp,
+/// Telegram, SMS).
 #[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct OtpSection {
     /// Enable Email OTP over the configured `[smtp]` mailer (defaults to `true`
     /// when `[smtp]` is configured).
     pub email_enabled: Option<bool>,
-    /// Optional Twilio Messaging API adapter (SMS and/or WhatsApp).
-    pub twilio: Option<TwilioOtpSection>,
-    /// Optional HMAC-SHA256 signed HTTP webhook adapter.
+    /// Official Meta WhatsApp Cloud API adapter (`[otp.whatsapp]`).
+    pub whatsapp: Option<MetaWhatsAppOtpSection>,
+    /// Official Telegram Gateway API or Bot API adapter (`[otp.telegram]`).
+    pub telegram: Option<TelegramOtpSection>,
+    /// Optional HMAC-SHA256 signed HTTP webhook adapter (`[otp.webhook]`).
     pub webhook: Option<WebhookOtpSection>,
 }
 
 impl OtpSection {
     fn validate(&self) -> Result<(), String> {
-        if let Some(tw) = &self.twilio {
-            tw.validate()?;
+        if let Some(wa) = &self.whatsapp {
+            wa.validate()?;
+        }
+        if let Some(tg) = &self.telegram {
+            tg.validate()?;
         }
         if let Some(wh) = &self.webhook {
             wh.validate()?;
-        }
-        if let (Some(tw), Some(wh)) = (&self.twilio, &self.webhook) {
             let wh_channels = wh.parsed_channels()?;
-            if tw
-                .sms_from
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-                && wh_channels.contains(&OtpChannel::Sms)
-            {
+            if self.whatsapp.is_some() && wh_channels.contains(&OtpChannel::WhatsApp) {
                 return Err(
-                    "`[otp]`: `sms` channel cannot be configured in both `[otp.twilio]` and `[otp.webhook]`"
+                    "`[otp]`: `whatsapp` channel cannot be configured in both `[otp.whatsapp]` and `[otp.webhook]`"
                         .to_string(),
                 );
             }
-            if tw
-                .whatsapp_from
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-                && wh_channels.contains(&OtpChannel::WhatsApp)
-            {
+            if self.telegram.is_some() && wh_channels.contains(&OtpChannel::Telegram) {
                 return Err(
-                    "`[otp]`: `whatsapp` channel cannot be configured in both `[otp.twilio]` and `[otp.webhook]`"
+                    "`[otp]`: `telegram` channel cannot be configured in both `[otp.telegram]` and `[otp.webhook]`"
                         .to_string(),
                 );
             }
@@ -404,83 +396,143 @@ impl OtpSection {
     }
 }
 
-/// `[otp.twilio]`: Twilio Messaging API settings for SMS and WhatsApp OTPs.
+/// `[otp.whatsapp]`: official Meta WhatsApp Cloud API settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TwilioOtpSection {
-    pub account_sid: String,
+pub struct MetaWhatsAppOtpSection {
+    pub phone_number_id: String,
     #[serde(default)]
-    pub auth_token: Option<String>,
+    pub access_token: Option<String>,
     #[serde(default)]
-    pub auth_token_env: Option<String>,
+    pub access_token_env: Option<String>,
     #[serde(default)]
-    pub auth_token_file: Option<PathBuf>,
+    pub access_token_file: Option<PathBuf>,
+    pub template_name: String,
     #[serde(default)]
-    pub sms_from: Option<String>,
+    pub template_language: Option<String>,
     #[serde(default)]
-    pub whatsapp_from: Option<String>,
+    pub include_button_param: Option<bool>,
     #[serde(default)]
-    pub whatsapp_content_sid: Option<String>,
+    pub api_version: Option<String>,
     #[serde(default)]
     pub api_base_url: Option<String>,
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
 }
 
-impl std::fmt::Debug for TwilioOtpSection {
+impl std::fmt::Debug for MetaWhatsAppOtpSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TwilioOtpSection")
-            .field("account_sid", &self.account_sid)
+        f.debug_struct("MetaWhatsAppOtpSection")
+            .field("phone_number_id", &self.phone_number_id)
             .field(
-                "auth_token",
-                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("auth_token_env", &self.auth_token_env)
-            .field("auth_token_file", &self.auth_token_file)
-            .field("sms_from", &self.sms_from)
-            .field("whatsapp_from", &self.whatsapp_from)
-            .field("whatsapp_content_sid", &self.whatsapp_content_sid)
+            .field("access_token_env", &self.access_token_env)
+            .field("access_token_file", &self.access_token_file)
+            .field("template_name", &self.template_name)
+            .field("template_language", &self.template_language)
+            .field("include_button_param", &self.include_button_param)
+            .field("api_version", &self.api_version)
             .field("api_base_url", &self.api_base_url)
             .field("timeout_seconds", &self.timeout_seconds)
             .finish()
     }
 }
 
-impl TwilioOtpSection {
+impl MetaWhatsAppOtpSection {
     fn validate(&self) -> Result<(), String> {
-        if self.account_sid.trim().is_empty() {
-            return Err("`otp.twilio.account_sid` must not be empty".to_string());
+        let phone_id = self.phone_number_id.trim();
+        if phone_id.is_empty() || !phone_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(
+                "`otp.whatsapp.phone_number_id` must be a non-empty string of ASCII digits"
+                    .to_string(),
+            );
         }
-        let secret_sources = usize::from(self.auth_token.is_some())
-            + usize::from(self.auth_token_env.is_some())
-            + usize::from(self.auth_token_file.is_some());
+        if self.template_name.trim().is_empty() {
+            return Err("`otp.whatsapp.template_name` must not be empty".to_string());
+        }
+        let secret_sources = usize::from(self.access_token.is_some())
+            + usize::from(self.access_token_env.is_some())
+            + usize::from(self.access_token_file.is_some());
         if secret_sources == 0 {
             return Err(
-                "`otp.twilio` requires one of `auth_token_env`, `auth_token_file`, or `auth_token`"
+                "`otp.whatsapp` requires one of `access_token_env`, `access_token_file`, or `access_token`"
                     .to_string(),
             );
         }
         if secret_sources > 1 {
             return Err(
-                "`otp.twilio` accepts only one of `auth_token_env`, `auth_token_file`, or `auth_token`"
+                "`otp.whatsapp` accepts only one of `access_token_env`, `access_token_file`, or `access_token`"
                     .to_string(),
             );
         }
-        if self
-            .sms_from
+        Ok(())
+    }
+}
+
+/// `[otp.telegram]`: official Telegram Gateway API or Bot API settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramOtpSection {
+    /// `"gateway"` (default, Telegram Gateway API by E.164 phone) or `"bot"`
+    /// (Telegram Bot API by numeric `chat_id`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for TelegramOtpSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramOtpSection")
+            .field("mode", &self.mode)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("token_file", &self.token_file)
+            .field("api_base_url", &self.api_base_url)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl TelegramOtpSection {
+    pub fn parsed_mode(
+        &self,
+    ) -> Result<hekatekey_server::otp_adapters::telegram::TelegramMode, String> {
+        match self
+            .mode
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .is_none()
-            && self
-                .whatsapp_from
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
         {
+            Some(raw) => raw.parse().map_err(|e| format!("`otp.telegram.mode`: {e}")),
+            None => Ok(hekatekey_server::otp_adapters::telegram::TelegramMode::Gateway),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let _ = self.parsed_mode()?;
+        let secret_sources = usize::from(self.token.is_some())
+            + usize::from(self.token_env.is_some())
+            + usize::from(self.token_file.is_some());
+        if secret_sources == 0 {
             return Err(
-                "`otp.twilio` requires at least one of `sms_from` or `whatsapp_from`".to_string(),
+                "`otp.telegram` requires one of `token_env`, `token_file`, or `token`".to_string(),
+            );
+        }
+        if secret_sources > 1 {
+            return Err(
+                "`otp.telegram` accepts only one of `token_env`, `token_file`, or `token`"
+                    .to_string(),
             );
         }
         Ok(())
@@ -948,55 +1000,86 @@ x-api-key = "super-secret-value"
 [otp]
 email_enabled = true
 
-[otp.twilio]
-account_sid = "AC1234567890"
-auth_token = "super-secret-twilio-tok"
-sms_from = "+15551234567"
+[otp.whatsapp]
+phone_number_id = "123456789012345"
+access_token = "super-secret-meta-token"
+template_name = "auth_otp_code"
+template_language = "pt_BR"
+include_button_param = true
+api_version = "v22.0"
+
+[otp.telegram]
+mode = "gateway"
+token = "super-secret-telegram-token"
 
 [otp.webhook]
 url = "https://otp.example.com/deliver"
 signing_secret = "super-secret-webhook-key"
-channels = ["whatsapp"]
+channels = ["sms"]
 "#,
         )
         .unwrap();
         let otp = cfg.otp.expect("otp section parsed");
         assert_eq!(otp.email_enabled, Some(true));
-        let tw = otp.twilio.as_ref().unwrap();
-        assert_eq!(tw.account_sid, "AC1234567890");
+        let wa = otp.whatsapp.as_ref().unwrap();
+        assert_eq!(wa.phone_number_id, "123456789012345");
+        assert_eq!(wa.template_name, "auth_otp_code");
+        let tg = otp.telegram.as_ref().unwrap();
+        assert_eq!(
+            tg.parsed_mode().unwrap(),
+            hekatekey_server::otp_adapters::telegram::TelegramMode::Gateway
+        );
         let wh = otp.webhook.as_ref().unwrap();
-        assert_eq!(wh.parsed_channels().unwrap(), vec![OtpChannel::WhatsApp]);
+        assert_eq!(wh.parsed_channels().unwrap(), vec![OtpChannel::Sms]);
 
         let dbg = format!("{otp:?}");
-        assert!(!dbg.contains("super-secret-twilio-tok"), "{dbg}");
+        assert!(!dbg.contains("super-secret-meta-token"), "{dbg}");
+        assert!(!dbg.contains("super-secret-telegram-token"), "{dbg}");
         assert!(!dbg.contains("super-secret-webhook-key"), "{dbg}");
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
 
-        // Overlapping channels between Twilio and Webhook are rejected fail-fast.
+        // Overlapping channels between first-party adapters and Webhook are rejected fail-fast.
         assert!(parse_config_file(
             r#"
-[otp.twilio]
-account_sid = "AC1234567890"
-auth_token_env = "TWILIO_TOKEN"
-sms_from = "+15551234567"
+[otp.whatsapp]
+phone_number_id = "123456789012345"
+access_token_env = "META_WA_TOKEN"
+template_name = "auth_otp"
 
 [otp.webhook]
 url = "https://otp.example.com/deliver"
 signing_secret_env = "WH_SECRET"
-channels = ["sms"]
+channels = ["whatsapp"]
+"#,
+        )
+        .is_err());
+
+        assert!(parse_config_file(
+            r#"
+[otp.telegram]
+token_env = "TG_TOKEN"
+
+[otp.webhook]
+url = "https://otp.example.com/deliver"
+signing_secret_env = "WH_SECRET"
+channels = ["telegram"]
 "#,
         )
         .is_err());
 
         // Validation errors.
         assert!(parse_config_file(
-            "[otp.twilio]\naccount_sid = \"AC1\"\nsms_from = \"+15551234567\"\n"
+            "[otp.whatsapp]\nphone_number_id = \"abc\"\naccess_token_env = \"T\"\ntemplate_name = \"otp\"\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[otp.whatsapp]\nphone_number_id = \"12345\"\ntemplate_name = \"otp\"\n"
         )
         .is_err());
         assert!(
-            parse_config_file("[otp.twilio]\naccount_sid = \"AC1\"\nauth_token_env = \"T\"\n")
-                .is_err()
+            parse_config_file("[otp.telegram]\nmode = \"invalid\"\ntoken_env = \"T\"\n").is_err()
         );
+        assert!(parse_config_file("[otp.telegram]\nmode = \"gateway\"\n").is_err());
         assert!(parse_config_file(
             "[otp.webhook]\nurl = \"https://otp.example.com\"\nsigning_secret_env = \"S\"\nchannels = []\n"
         )
