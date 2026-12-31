@@ -107,6 +107,18 @@ pub fn password_credential(
     Ok(None)
 }
 
+/// Maximum number of attribute keys on a user or group representation.
+pub const MAX_ATTR_KEYS: usize = 100;
+/// Maximum byte length of an attribute key name.
+pub const MAX_ATTR_KEY_LEN: usize = 255;
+/// Maximum number of values stored under a single attribute key.
+pub const MAX_VALUES_PER_ATTR: usize = 100;
+/// Maximum byte length of a single attribute value.
+pub const MAX_ATTR_VALUE_LEN: usize = 4_096;
+/// Maximum combined byte length of all attribute keys and values on a single
+/// user or group representation (64 KiB, well below NoSQL item size limits).
+pub const MAX_ATTR_TOTAL_BYTES: usize = 65_536;
+
 /// `attributes` as they are kept: names to lists of strings.
 pub fn attributes(attributes: &Value) -> Result<Value, Refusal> {
     let Value::Object(map) = attributes else {
@@ -114,20 +126,59 @@ pub fn attributes(attributes: &Value) -> Result<Value, Refusal> {
             "attributes is an object of attribute names to lists of values",
         ));
     };
+    if map.len() > MAX_ATTR_KEYS {
+        return Err(Refusal::invalid(format!(
+            "attributes exceeds maximum of {MAX_ATTR_KEYS} keys"
+        )));
+    }
     let mut normalized = Map::new();
+    let mut total_bytes: usize = 0;
     for (name, value) in map {
-        let values = match value {
-            Value::Array(items) => items
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => Value::String(s.clone()),
-                    other => Value::String(other.to_string()),
-                })
-                .collect(),
-            Value::String(s) => vec![Value::String(s.clone())],
+        if name.len() > MAX_ATTR_KEY_LEN {
+            return Err(Refusal::invalid(format!(
+                "attribute name exceeds maximum length of {MAX_ATTR_KEY_LEN} bytes"
+            )));
+        }
+        let raw_values: Vec<String> = match value {
+            Value::Array(items) => {
+                if items.len() > MAX_VALUES_PER_ATTR {
+                    return Err(Refusal::invalid(format!(
+                        "attribute '{name}' exceeds maximum of {MAX_VALUES_PER_ATTR} values"
+                    )));
+                }
+                items
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect()
+            }
+            Value::String(s) => vec![s.clone()],
             Value::Null => continue,
-            other => vec![Value::String(other.to_string())],
+            other => vec![other.to_string()],
         };
+        total_bytes = total_bytes.saturating_add(name.len());
+        let mut values = Vec::with_capacity(raw_values.len());
+        for s in raw_values {
+            if s.len() > MAX_ATTR_VALUE_LEN {
+                return Err(Refusal::invalid(format!(
+                    "attribute '{name}' value exceeds maximum length of {MAX_ATTR_VALUE_LEN} bytes"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(s.len());
+            if total_bytes > MAX_ATTR_TOTAL_BYTES {
+                return Err(Refusal::invalid(format!(
+                    "attributes exceed maximum total size of {MAX_ATTR_TOTAL_BYTES} bytes"
+                )));
+            }
+            values.push(Value::String(s));
+        }
+        if total_bytes > MAX_ATTR_TOTAL_BYTES {
+            return Err(Refusal::invalid(format!(
+                "attributes exceed maximum total size of {MAX_ATTR_TOTAL_BYTES} bytes"
+            )));
+        }
         normalized.insert(name.clone(), Value::Array(values));
     }
     Ok(Value::Object(normalized))
@@ -233,5 +284,51 @@ mod tests {
         }
         let terms = RequiredAction::TermsAndConditions;
         assert_eq!(ask(&["TERMS_AND_CONDITIONS"], &[terms]).unwrap(), [terms]);
+    }
+
+    #[test]
+    fn attributes_enforce_key_value_count_and_total_size_bounds() {
+        // Valid attributes within all limits pass and normalize cleanly.
+        let valid = json!({
+            "dept": ["engineering", "security"],
+            "tier": "gold",
+            "cleared": null,
+            "maxKey": "a".repeat(MAX_ATTR_VALUE_LEN),
+        });
+        let normalized = attributes(&valid).expect("valid attributes");
+        assert_eq!(normalized["dept"], json!(["engineering", "security"]));
+        assert_eq!(normalized["tier"], json!(["gold"]));
+        assert!(normalized.get("cleared").is_none());
+
+        // Key name exceeding MAX_ATTR_KEY_LEN is rejected.
+        let long_key = "k".repeat(MAX_ATTR_KEY_LEN + 1);
+        let mut map = Map::new();
+        map.insert(long_key, json!(["ok"]));
+        assert!(attributes(&Value::Object(map)).is_err());
+
+        // Single value exceeding MAX_ATTR_VALUE_LEN is rejected.
+        let long_val = json!({ "bio": ["x".repeat(MAX_ATTR_VALUE_LEN + 1)] });
+        assert!(attributes(&long_val).is_err());
+
+        // Key count exceeding MAX_ATTR_KEYS is rejected.
+        let mut too_many_keys = Map::new();
+        for i in 0..=MAX_ATTR_KEYS {
+            too_many_keys.insert(format!("k{i}"), json!(["v"]));
+        }
+        assert!(attributes(&Value::Object(too_many_keys)).is_err());
+
+        // Values per key exceeding MAX_VALUES_PER_ATTR is rejected.
+        let too_many_vals = json!({ "tags": vec!["t"; MAX_VALUES_PER_ATTR + 1] });
+        assert!(attributes(&too_many_vals).is_err());
+
+        // Combined size exceeding MAX_ATTR_TOTAL_BYTES is rejected even when
+        // every individual key and value is within its own bound.
+        let chunk = "v".repeat(MAX_ATTR_VALUE_LEN);
+        let chunks = (MAX_ATTR_TOTAL_BYTES / MAX_ATTR_VALUE_LEN) + 1;
+        let mut too_large_total = Map::new();
+        for i in 0..chunks {
+            too_large_total.insert(format!("c{i}"), json!([chunk.clone()]));
+        }
+        assert!(attributes(&Value::Object(too_large_total)).is_err());
     }
 }
