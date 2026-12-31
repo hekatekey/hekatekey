@@ -666,7 +666,190 @@ async fn uma_rpt_upgrade_merge_and_security_including_pqc_only() {
     assert_eq!(denied_upgrade.status, 403, "{}", denied_upgrade.text);
     assert_eq!(denied_upgrade.body["error"], "access_denied");
 
-    // 4. Delete Invoices, then upgrade again -> deleted resource is NOT carried over.
+    // 4. Revoking the role governing a carried-over permission drops it on RPT upgrade
+    //    in BOTH token mode AND `response_mode=permissions` (no stale privilege persistence).
+    create_role_and_assign(&world, "invoice-auditor", "ada").await;
+    let inv_pol = world
+        .admin(
+            Method::POST,
+            &format!("{srv_a}/policy/role"),
+            json!({ "name": "inv-auditor-role", "roles": [{ "id": "invoice-auditor" }] }),
+        )
+        .await;
+    assert_eq!(inv_pol.status, 201, "{}", inv_pol.text);
+    let inv_perm_list = world
+        .admin(
+            Method::GET,
+            &format!("{srv_a}/permission?name=p-invoices"),
+            Value::Null,
+        )
+        .await;
+    let inv_perm_id = inv_perm_list.body[0]["id"].as_str().unwrap().to_string();
+    let upd_inv_perm = world
+        .admin(
+            Method::PUT,
+            &format!("{srv_a}/permission/resource/{inv_perm_id}"),
+            json!({
+                "id": inv_perm_id,
+                "name": "p-invoices",
+                "resources": ["Invoices"],
+                "policies": ["inv-auditor-role"],
+                "decisionStrategy": "UNANIMOUS"
+            }),
+        )
+        .await;
+    assert_eq!(upd_inv_perm.status, 201, "{}", upd_inv_perm.text);
+
+    // Mint an RPT holding BOTH Orders#read (via `operator`) and Invoices#read (via `invoice-auditor`).
+    let both_resp = uma_grant(
+        &world,
+        RS_A,
+        &[
+            ("grant_type", GRANT),
+            ("audience", RS_A.0),
+            ("permission", "Orders#read"),
+            ("permission", "Invoices#read"),
+            ("subject_token", &ada_tok),
+        ],
+    )
+    .await;
+    assert_eq!(both_resp.status, 200, "{}", both_resp.text);
+    let both_rpt = both_resp.body["access_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        claims_of(&both_rpt)["authorization"]["permissions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Revoke `invoice-auditor` from Ada -> Invoices#read is no longer granted.
+    let ada_users = world
+        .admin(Method::GET, "/users?username=ada&exact=true", Value::Null)
+        .await
+        .body;
+    let ada_uid = ada_users[0]["id"].as_str().unwrap();
+    let inv_role = world
+        .admin(Method::GET, "/roles/invoice-auditor", Value::Null)
+        .await
+        .body;
+    let unmap = world
+        .admin(
+            Method::DELETE,
+            &format!("/users/{ada_uid}/role-mappings/realm"),
+            json!([inv_role]),
+        )
+        .await;
+    assert_eq!(unmap.status, 204, "{}", unmap.text);
+
+    // Upgrade `both_rpt` asking for Orders#write:
+    // - Token mode MUST carry Orders (`["read", "write"]`) and DROP revoked Invoices!
+    // - `response_mode=permissions` MUST also DROP revoked Invoices!
+    let reeval_rpt = uma_grant(
+        &world,
+        RS_A,
+        &[
+            ("grant_type", GRANT),
+            ("audience", RS_A.0),
+            ("permission", "Orders#write"),
+            ("subject_token", &ada_tok),
+            ("rpt", &both_rpt),
+        ],
+    )
+    .await;
+    assert_eq!(reeval_rpt.status, 200, "{}", reeval_rpt.text);
+    assert_eq!(reeval_rpt.body["upgraded"], json!(true));
+    let reeval_perms = claims_of(reeval_rpt.body["access_token"].as_str().unwrap())
+        ["authorization"]["permissions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        reeval_perms.len(),
+        1,
+        "revoked Invoices permission must be dropped on RPT upgrade: {reeval_perms:?}"
+    );
+    assert_eq!(reeval_perms[0]["rsid"], orders_id);
+    assert_eq!(reeval_perms[0]["scopes"], json!(["read", "write"]));
+
+    let reeval_list = uma_grant(
+        &world,
+        RS_A,
+        &[
+            ("grant_type", GRANT),
+            ("audience", RS_A.0),
+            ("response_mode", "permissions"),
+            ("permission", "Orders#write"),
+            ("subject_token", &ada_tok),
+            ("rpt", &both_rpt),
+        ],
+    )
+    .await;
+    assert_eq!(reeval_list.status, 200, "{}", reeval_list.text);
+    let list_arr = reeval_list.body.as_array().unwrap();
+    assert_eq!(
+        list_arr.len(),
+        1,
+        "revoked Invoices permission must be dropped in response_mode=permissions: {list_arr:?}"
+    );
+    assert_eq!(list_arr[0]["rsid"], orders_id);
+
+    // 4b. Removing every scope that a carried-over scoped permission held MUST drop
+    //     that resource entry on RPT upgrade rather than widening it into an unscoped
+    //     resource-wide grant!
+    let rebind_inv = world
+        .admin(
+            Method::PUT,
+            &format!("{srv_a}/permission/resource/{inv_perm_id}"),
+            json!({
+                "id": inv_perm_id,
+                "name": "p-invoices",
+                "resources": ["Invoices"],
+                "policies": ["op-role"],
+                "decisionStrategy": "UNANIMOUS"
+            }),
+        )
+        .await;
+    assert_eq!(rebind_inv.status, 201, "{}", rebind_inv.text);
+    // Replace Invoices' scopes from ["read"] to ["write"] so the carried-over
+    // `Invoices#read` in `rpt2` no longer has any valid scope on the resource.
+    let swap_scopes = world
+        .admin(
+            Method::PUT,
+            &format!("{srv_a}/resource/{invoices_id}"),
+            json!({
+                "name": "Invoices",
+                "scopes": [{ "name": "write" }]
+            }),
+        )
+        .await;
+    assert_eq!(swap_scopes.status, 204, "{}", swap_scopes.text);
+    let dropped_scoped = uma_grant(
+        &world,
+        RS_A,
+        &[
+            ("grant_type", GRANT),
+            ("audience", RS_A.0),
+            ("permission", "Orders#read"),
+            ("subject_token", &ada_tok),
+            ("rpt", &rpt2),
+        ],
+    )
+    .await;
+    assert_eq!(dropped_scoped.status, 200, "{}", dropped_scoped.text);
+    let dropped_scoped_perms = claims_of(dropped_scoped.body["access_token"].as_str().unwrap())
+        ["authorization"]["permissions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        dropped_scoped_perms.len(),
+        1,
+        "Invoices with all prior scopes removed must be dropped, not widened to unscoped: {dropped_scoped_perms:?}"
+    );
+    assert_eq!(dropped_scoped_perms[0]["rsid"], orders_id);
+
+    // 5. Delete Invoices, then upgrade again -> deleted resource is NOT carried over.
     let del_inv = world
         .admin(
             Method::DELETE,
@@ -1148,6 +1331,285 @@ async fn uma_uri_matching_response_controls_and_submit_request() {
     .await;
     assert_eq!(bad_scope.status, 400, "{}", bad_scope.text);
     assert_eq!(bad_scope.body["error"], "invalid_scope");
+
+    world.done().await;
+}
+
+// ── 4. Official Keycloak AuthzClient compatibility: Bearer UMA grant + -1 sentinel ──
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uma_authz_client_bearer_grant_and_unpaged_sentinel() {
+    let Some(world) = world("kc_uma_bearer_sentinel").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (rs_a, _rs_b, ada_tok, _bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
+    create_role_and_assign(&world, "order-reader", "ada").await;
+    let srv_a = format!("/clients/{rs_a}/authz/resource-server");
+
+    let orders_id = created_id(
+        &world
+            .admin(
+                Method::POST,
+                &format!("{srv_a}/resource"),
+                json!({
+                    "name": "Orders",
+                    "uris": ["/api/orders/*"],
+                    "scopes": [{ "name": "read" }, { "name": "write" }]
+                }),
+            )
+            .await,
+    );
+    let role_pol = world
+        .admin(
+            Method::POST,
+            &format!("{srv_a}/policy/role"),
+            json!({ "name": "reader-role", "roles": [{ "id": "order-reader" }] }),
+        )
+        .await;
+    assert_eq!(role_pol.status, 201, "{}", role_pol.text);
+    let perm = world
+        .admin(
+            Method::POST,
+            &format!("{srv_a}/permission/resource"),
+            json!({
+                "name": "orders-perm",
+                "resources": ["Orders"],
+                "policies": ["reader-role"],
+                "decisionStrategy": "UNANIMOUS"
+            }),
+        )
+        .await;
+    assert_eq!(perm.status, 201, "{}", perm.text);
+
+    // 1. Protection API `?first=-1&max=-1` sentinel (used by official `keycloak-authz-client`)
+    //    succeeds with 200, while values < -1 are rejected with 400.
+    let pat = token_of(
+        &world
+            .token_as(Some(RS_A), &[("grant_type", "client_credentials")])
+            .await,
+    );
+    let pat_client = bearer(&pat);
+    let sentinel = send(
+        pat_client.get(
+            world
+                .app
+                .url("/realms/acme/authz/protection/resource_set?first=-1&max=-1"),
+        ),
+    )
+    .await;
+    assert_eq!(sentinel.status, 200, "{}", sentinel.text);
+    assert!(sentinel
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id == &json!(orders_id)));
+
+    for bad_q in ["first=-2", "max=-2", "first=-5&max=-1"] {
+        let bad = send(pat_client.get(world.app.url(&format!(
+            "/realms/acme/authz/protection/resource_set?{bad_q}"
+        ))))
+        .await;
+        assert_eq!(bad.status, 400, "{bad_q}: {}", bad.text);
+    }
+
+    // 2. Bearer UMA grant without client credentials (`audience` + `permission`),
+    //    matching `AuthzClient.authorization(userAccessToken).authorize(req)`.
+    let token_url = world.app.url("/realms/acme/protocol/openid-connect/token");
+    let pushed = encode_pushed_claims(&json!({ "channel": "java-authz-client" }));
+    let bearer_rpt_resp = send(bearer(&ada_tok).post(&token_url).form(&[
+        ("grant_type", GRANT),
+        ("audience", RS_A.0),
+        ("permission", "Orders#read"),
+        ("claim_token", pushed.as_str()),
+        ("claim_token_format", CLAIM_FORMAT_JWT),
+    ]))
+    .await;
+    assert_eq!(bearer_rpt_resp.status, 200, "{}", bearer_rpt_resp.text);
+    let bearer_rpt = bearer_rpt_resp.body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bearer_pct = bearer_rpt_resp.body["pct"]
+        .as_str()
+        .expect("pct returned on bearer uma-ticket")
+        .to_string();
+    let aud_has = |claims: &Value, expected: &str| {
+        claims["aud"].as_str() == Some(expected)
+            || claims["aud"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(expected)))
+    };
+    let rpt_claims = claims_of(&bearer_rpt);
+    assert!(aud_has(&rpt_claims, RS_A.0), "aud={}", rpt_claims["aud"]);
+    assert_eq!(rpt_claims["azp"], json!("web"));
+    assert_eq!(
+        rpt_claims["authorization"]["permissions"][0]["rsname"],
+        "Orders"
+    );
+    assert_eq!(
+        rpt_claims["authorization"]["permissions"][0]["scopes"],
+        json!(["read"])
+    );
+
+    // 3. Upgrade Bearer-issued RPT + restore PCT via Bearer UMA grant.
+    let upgraded_resp = send(bearer(&ada_tok).post(&token_url).form(&[
+        ("grant_type", GRANT),
+        ("audience", RS_A.0),
+        ("permission", "Orders#write"),
+        ("rpt", bearer_rpt.as_str()),
+        ("pct", bearer_pct.as_str()),
+    ]))
+    .await;
+    assert_eq!(upgraded_resp.status, 200, "{}", upgraded_resp.text);
+    assert_eq!(upgraded_resp.body["upgraded"], json!(true));
+    let upgraded_claims = claims_of(upgraded_resp.body["access_token"].as_str().unwrap());
+    assert_eq!(
+        upgraded_claims["authorization"]["permissions"][0]["scopes"],
+        json!(["read", "write"])
+    );
+    assert_eq!(
+        upgraded_claims["authorization"]["permissions"][0]["claims"]["channel"],
+        json!(["java-authz-client"])
+    );
+
+    // 4. Bearer UMA grant with a Protection API permission ticket (without `audience`,
+    //    resolving resource server from the ticket itself).
+    let ticket_resp = send(
+        pat_client
+            .post(world.app.url("/realms/acme/authz/protection/permission"))
+            .json(&json!([{ "resource_id": orders_id, "resource_scopes": ["read"] }])),
+    )
+    .await;
+    assert_eq!(ticket_resp.status, 201, "{}", ticket_resp.text);
+    let ticket = ticket_resp.body["ticket"].as_str().unwrap().to_string();
+
+    // Mismatched audience alongside ticket is rejected before burning the ticket.
+    let mismatch = send(bearer(&ada_tok).post(&token_url).form(&[
+        ("grant_type", GRANT),
+        ("audience", RS_B.0),
+        ("ticket", ticket.as_str()),
+    ]))
+    .await;
+    assert_eq!(mismatch.status, 400, "{}", mismatch.text);
+    assert_eq!(mismatch.body["error"], "invalid_grant");
+
+    // Valid ticket with Bearer token and no `audience` succeeds and mints RPT.
+    let via_ticket = send(
+        bearer(&ada_tok)
+            .post(&token_url)
+            .form(&[("grant_type", GRANT), ("ticket", ticket.as_str())]),
+    )
+    .await;
+    assert_eq!(via_ticket.status, 200, "{}", via_ticket.text);
+    let ticket_claims = claims_of(via_ticket.body["access_token"].as_str().unwrap());
+    assert!(
+        aud_has(&ticket_claims, RS_A.0),
+        "aud={}",
+        ticket_claims["aud"]
+    );
+    assert_eq!(
+        ticket_claims["authorization"]["permissions"][0]["rsid"],
+        orders_id
+    );
+
+    // 5. Security negatives on Bearer UMA grant:
+    //    - Tampered Bearer token -> 401 invalid_token
+    //    - PCT passed as Bearer token -> 401 invalid_token
+    //    - RPT passed as Bearer token -> 401 invalid_token
+    //    - Conflicting `subject_token` alongside Bearer -> 400 invalid_request
+    //    - Wrong `client_secret` alongside Bearer -> MUST NOT fall back to Bearer (401 invalid_client)
+    //    - Cross-realm Bearer token -> 401 invalid_token
+    let tampered_bearer = tamper_signature(&ada_tok);
+    for (label, bad_bearer) in [
+        ("tampered bearer", tampered_bearer.as_str()),
+        ("pct as bearer", bearer_pct.as_str()),
+        ("rpt as bearer", bearer_rpt.as_str()),
+    ] {
+        let resp = send(bearer(bad_bearer).post(&token_url).form(&[
+            ("grant_type", GRANT),
+            ("audience", RS_A.0),
+            ("permission", "Orders#read"),
+        ]))
+        .await;
+        assert_eq!(resp.status, 401, "{label}: {}", resp.text);
+        assert!(resp.body["error"].is_string(), "{label}: {}", resp.text);
+    }
+
+    let conflict_subject = send(bearer(&ada_tok).post(&token_url).form(&[
+        ("grant_type", GRANT),
+        ("audience", RS_A.0),
+        ("permission", "Orders#read"),
+        ("subject_token", ada_tok.as_str()),
+    ]))
+    .await;
+    assert_eq!(conflict_subject.status, 400, "{}", conflict_subject.text);
+    assert_eq!(conflict_subject.body["error"], "invalid_request");
+
+    let no_fallback_on_bad_secret = send(bearer(&ada_tok).post(&token_url).form(&[
+        ("grant_type", GRANT),
+        ("client_id", RS_A.0),
+        ("client_secret", "wrong-secret"),
+        ("audience", RS_A.0),
+        ("permission", "Orders#read"),
+    ]))
+    .await;
+    assert_eq!(
+        no_fallback_on_bad_secret.status, 401,
+        "must not silently fall back to Bearer when client credentials fail: {}",
+        no_fallback_on_bad_secret.text
+    );
+    assert_eq!(no_fallback_on_bad_secret.body["error"], "invalid_client");
+
+    // Cross-realm Bearer token rejected (401 invalid_token).
+    let op_tok = send(world.owner.api.post(world.app.url("/auth/token"))).await;
+    assert_eq!(op_tok.status, 200);
+    let op_api = bearer(op_tok.body["access_token"].as_str().unwrap());
+    let other_realm = send(
+        op_api
+            .post(world.app.url("/admin/realms"))
+            .json(&json!({ "realm": "other-uma", "enabled": true })),
+    )
+    .await;
+    assert_eq!(other_realm.status, 201, "{}", other_realm.text);
+    let other_rs = send(
+        op_api
+            .post(world.app.url("/admin/realms/other-uma/clients"))
+            .json(&json!({
+                "clientId": RS_A.0,
+                "secret": RS_A.1,
+                "redirectUris": [REDIRECT],
+                "authorizationServicesEnabled": true,
+                "authorizationSettings": { "scopes": [{ "name": "read" }] }
+            })),
+    )
+    .await;
+    assert_eq!(other_rs.status, 201, "{}", other_rs.text);
+    let cross_realm_bearer = send(
+        bearer(&ada_tok)
+            .post(
+                world
+                    .app
+                    .url("/realms/other-uma/protocol/openid-connect/token"),
+            )
+            .form(&[
+                ("grant_type", GRANT),
+                ("audience", RS_A.0),
+                ("permission", "Orders#read"),
+            ]),
+    )
+    .await;
+    assert_eq!(
+        cross_realm_bearer.status, 401,
+        "{}",
+        cross_realm_bearer.text
+    );
+    assert!(
+        cross_realm_bearer.body["error"].is_string(),
+        "{}",
+        cross_realm_bearer.text
+    );
 
     world.done().await;
 }

@@ -349,7 +349,9 @@ async fn resources(world: &World, stage: &Stage) {
     );
     let by_id = query(world, &stage.pat, &format!("_id={}", stage.album)).await;
     assert_eq!(id_list(&by_id), vec![stage.album.clone()]);
-    let negative = query(world, &stage.pat, "first=-1").await;
+    let sentinel = query(world, &stage.pat, "first=-1&max=-1").await;
+    assert_eq!(sentinel.status, 200, "{}", sentinel.text);
+    let negative = query(world, &stage.pat, "first=-2").await;
     assert_eq!(negative.status, 400, "{}", negative.text);
     let matched = query(world, &stage.pat, "matchingUri=/ALBUMS/1").await;
     assert_eq!(id_list(&matched), vec![stage.album.clone()]);

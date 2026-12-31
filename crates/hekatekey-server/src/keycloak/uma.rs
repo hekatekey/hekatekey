@@ -150,10 +150,11 @@ pub(crate) async fn grant_protection(
         .await
 }
 
-/// The `uma-ticket` grant. The authenticated client is the resource server
-/// named by `audience`. A ticket, when present, is the request; `permission`
-/// is the request otherwise. `subject_token` names who is asking and is not
-/// itself a requesting party token.
+/// The `uma-ticket` grant when authenticated by a confidential resource server
+/// client. The authenticated client is the resource server named by `audience`.
+/// A ticket, when present, is the request; `permission` is the request
+/// otherwise. `subject_token` names who is asking and is not itself a
+/// requesting party token.
 pub(crate) async fn ticket_grant(
     state: &HekatekeyState,
     client: &AuthenticatedClient,
@@ -183,9 +184,251 @@ pub(crate) async fn ticket_grant(
             "audience must be this resource server",
         ));
     }
+    let caller = UmaCaller {
+        rs_client_id: client.client.client_id.clone(),
+        rs_published: published.clone(),
+        caller_client_id: client.client.client_id.clone(),
+        caller_published: published,
+        cnf_x5t: client.certificate_binding_with(proof.is_some()),
+        bearer_subject: None,
+    };
+    ticket_grant_inner(state, &realm, &caller, request, &options, proof).await
+}
+
+/// The `uma-ticket` grant when authenticated by `Authorization: Bearer <token>`
+/// without client credentials (Keycloak `AuthzClient.authorization(token)`).
+pub(crate) async fn bearer_ticket_grant(
+    state: &HekatekeyState,
+    bearer_token: &str,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    let realm = super::current().ok_or_else(|| {
+        OAuthError::invalid_request("the uma-ticket grant is only available on a realm")
+    })?;
+    if request
+        .subject_token
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(OAuthError::invalid_request(
+            "subject_token cannot be combined with Authorization: Bearer",
+        ));
+    }
+    let options = parse_uma_options(request)?;
+    let (subject, caller_client_id, caller_published) =
+        verify_bearer_subject(state, &realm, bearer_token).await?;
+    let (rs_client_id, rs_published) =
+        resolve_bearer_resource_server(state, &realm, request).await?;
+    let caller = UmaCaller {
+        rs_client_id,
+        rs_published,
+        caller_client_id,
+        caller_published,
+        cnf_x5t: None,
+        bearer_subject: Some(subject),
+    };
+    ticket_grant_inner(state, &realm, &caller, request, &options, proof).await
+}
+
+struct UmaCaller {
+    rs_client_id: String,
+    rs_published: String,
+    caller_client_id: String,
+    caller_published: String,
+    cnf_x5t: Option<String>,
+    bearer_subject: Option<Subject>,
+}
+
+async fn verify_bearer_subject(
+    state: &HekatekeyState,
+    realm: &Realm,
+    bearer_token: &str,
+) -> Result<(Subject, String, String), OAuthError> {
+    let invalid = |msg: &str| OAuthError::new(StatusCode::UNAUTHORIZED, "invalid_token", msg);
+    let resolved =
+        principal_from_presented_token(state, bearer_token, None, &PresentedCertificate::default())
+            .await
+            .map_err(|_| invalid("bearer access token is not valid"))?;
+    if resolved.claims.org_id != realm.org_id {
+        return Err(invalid("bearer access token belongs to another realm"));
+    }
+    if resolved.claims.act.is_some()
+        || resolved.claims.agent_id.is_some()
+        || resolved.claims.may_act.is_some()
+        || resolved.claims.extra.contains_key("authorization")
+    {
+        return Err(invalid(
+            "bearer token must be a user or client access token, not a delegation or RPT",
+        ));
+    }
+    let caller_client_id = resolved.claims.client_id.clone();
+    if hekatekey_identity::oauth_client::looks_like_client_id(&caller_client_id) {
+        let Some(client) = state
+            .oauth
+            .store
+            .get(&caller_client_id)
+            .await
+            .map_err(|e| OAuthError::server("reading bearer token client", e))?
+        else {
+            return Err(invalid("bearer token client does not exist"));
+        };
+        if client.org_id != Some(realm.org_id) || !client.enabled {
+            return Err(invalid("bearer token client is disabled or outside realm"));
+        }
+    }
+    let caller_published = client_ids::published(&caller_client_id)
+        .await
+        .map_err(|e| OAuthError::server("reading caller client id", e))?;
+    let id = resolved
+        .claims
+        .subject_uuid()
+        .ok_or_else(|| invalid("bearer token has no subject"))?;
+    let subject = match resolved.claims.kind {
+        TokenSubjectKind::User => {
+            let role = member_in_good_standing(state, realm.org_id, id)
+                .await
+                .map_err(|e| OAuthError::server("reading the member", e.message()))?
+                .ok_or_else(|| invalid("bearer token user is not active"))?;
+            Subject {
+                id,
+                kind: TokenSubjectKind::User,
+                role: Some(role),
+                account: false,
+            }
+        }
+        TokenSubjectKind::Client => Subject {
+            id,
+            kind: TokenSubjectKind::Client,
+            role: None,
+            account: true,
+        },
+        TokenSubjectKind::Agent => {
+            return Err(invalid("bearer token must be a user or a client"));
+        }
+    };
+    Ok((subject, caller_client_id, caller_published))
+}
+
+async fn resolve_bearer_resource_server(
+    state: &HekatekeyState,
+    realm: &Realm,
+    request: &TokenRequest,
+) -> Result<(String, String), OAuthError> {
+    if request.audience.len() > 1 {
+        return Err(OAuthError::invalid_request(
+            "audience must name at most one resource server",
+        ));
+    }
+    let target_name = if let Some(ticket) = request.ticket.as_deref().filter(|s| !s.is_empty()) {
+        let ticket_rs = peek_ticket_resource_server(state, realm, ticket).await?;
+        if let Some(asked) = request.audience.first() {
+            let resolved_asked = resolve_realm_client_id(asked).await?;
+            let resolved_ticket = resolve_realm_client_id(&ticket_rs).await?;
+            if asked != &ticket_rs && resolved_asked != resolved_ticket {
+                return Err(OAuthError::invalid_grant(
+                    "audience does not match the permission ticket resource server",
+                ));
+            }
+        }
+        ticket_rs
+    } else if let Some(asked) = request.audience.first() {
+        asked.clone()
+    } else {
+        return Err(OAuthError::invalid_request(
+            "audience or ticket is required",
+        ));
+    };
+    let rs_client_id = resolve_realm_client_id(&target_name)
+        .await?
+        .ok_or_else(|| {
+            OAuthError::unauthorized_client("the requested audience is not a resource server")
+        })?;
+    let Some(rs_client) = state
+        .oauth
+        .store
+        .get(&rs_client_id)
+        .await
+        .map_err(|e| OAuthError::server("reading resource server client", e))?
+    else {
+        return Err(OAuthError::unauthorized_client(
+            "the requested audience is not a resource server",
+        ));
+    };
+    if rs_client.org_id != Some(realm.org_id) || !rs_client.enabled {
+        return Err(OAuthError::unauthorized_client(
+            "the requested audience belongs to another realm or is disabled",
+        ));
+    }
+    let rs_published = client_ids::published(&rs_client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("reading resource server client id", e))?;
+    Ok((rs_client.client_id, rs_published))
+}
+
+async fn resolve_realm_client_id(raw: &str) -> Result<Option<String>, OAuthError> {
+    if let Some(resolved) = client_ids::resolve(raw)
+        .await
+        .map_err(|e| OAuthError::server("resolving client id", e))?
+    {
+        return Ok(Some(resolved));
+    }
+    if hekatekey_identity::oauth_client::looks_like_client_id(raw) {
+        return Ok(Some(raw.to_string()));
+    }
+    Ok(None)
+}
+
+async fn peek_ticket_resource_server(
+    state: &HekatekeyState,
+    realm: &Realm,
+    ticket: &str,
+) -> Result<String, OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
+    let jwks = state
+        .tokens
+        .jwks()
+        .await
+        .map_err(|e| OAuthError::server("reading the signing keys", e))?;
+    let verified = hekatekey_identity::token::verify_jws_with_pqc(
+        ticket,
+        jwks.as_ref(),
+        config.settings.pqc_only,
+    )
+    .map_err(|_| OAuthError::invalid_grant("the permission ticket is not a valid signature"))?;
+    if !verified
+        .typ
+        .as_deref()
+        .is_some_and(|typ| typ_matches(typ, TICKET_TYP))
+    {
+        return Err(OAuthError::invalid_grant(
+            "the permission ticket has the wrong typ",
+        ));
+    }
+    let payload: TicketPayload = serde_json::from_slice(&verified.payload)
+        .map_err(|_| OAuthError::invalid_grant("the permission ticket is not readable"))?;
+    if payload.iss != config.issuer || payload.org_id != realm.org_id {
+        return Err(OAuthError::invalid_grant(
+            "the permission ticket belongs to another realm",
+        ));
+    }
+    payload
+        .azp
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OAuthError::invalid_grant("the permission ticket has no resource server"))
+}
+
+async fn ticket_grant_inner(
+    state: &HekatekeyState,
+    realm: &Realm,
+    caller: &UmaCaller,
+    request: &TokenRequest,
+    options: &UmaOptions,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
     let store = authz_store(state).map_err(oauth_of_http)?;
     let Some(settings) = store
-        .settings(&client.client.client_id)
+        .settings(&caller.rs_client_id)
         .await
         .map_err(|e| OAuthError::server("reading the resource server", e))?
     else {
@@ -193,24 +436,36 @@ pub(crate) async fn ticket_grant(
             "this client is not a resource server",
         ));
     };
-    let subject = subject_of(state, &realm, client, request.subject_token.as_deref()).await?;
-    let resolved_claims = resolve_claims(
-        state, &realm, client, &published, &subject, request, &options,
-    )
-    .await?;
-    let prior_rpt = match request.rpt.as_deref().filter(|s| !s.is_empty()) {
-        Some(raw_rpt) => Some(
-            accept_rpt(
-                state, &realm, store, client, &published, &subject, &settings, raw_rpt,
+    let subject = match &caller.bearer_subject {
+        Some(subject) => subject.clone(),
+        None => {
+            subject_of(
+                state,
+                realm,
+                &caller.rs_client_id,
+                request.subject_token.as_deref(),
             )
-            .await?,
-        ),
+            .await?
+        }
+    };
+    let resolved_claims = resolve_claims(state, realm, caller, &subject, request, options).await?;
+    let prior_rpt = match request.rpt.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw_rpt) => {
+            Some(accept_rpt(state, realm, store, caller, &subject, &settings, raw_rpt).await?)
+        }
         None => None,
     };
     let (asked_perms, resolve_format, matching_uri) =
         if let Some(ticket) = request.ticket.as_deref() {
             (
-                accept_ticket(state, &realm, &published, &client.client.client_id, ticket).await?,
+                accept_ticket(
+                    state,
+                    realm,
+                    &caller.rs_published,
+                    &caller.rs_client_id,
+                    ticket,
+                )
+                .await?,
                 ResourceFormat::Id,
                 false,
             )
@@ -236,22 +491,39 @@ pub(crate) async fn ticket_grant(
     }
     let (settings, resolved, typed) = resolve_permissions_with_format(
         store,
-        &client.client.client_id,
+        &caller.rs_client_id,
         &settings,
         &asked_perms,
         resolve_format,
         matching_uri,
     )
     .await?;
-    let directory = authorization_directory(state, &administered(&realm))
+    let directory = authorization_directory(state, &administered(realm))
         .await
         .map_err(|e| OAuthError::server("reading the realm", e.message()))?;
+    let prior_rpt = match prior_rpt {
+        Some(entries) => Some(
+            reevaluate_prior_rpt(
+                state,
+                realm,
+                store,
+                caller,
+                &settings,
+                &directory,
+                &subject,
+                &resolved_claims,
+                entries,
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let decisions = evaluate(
         state,
-        &realm,
+        realm,
         &GrantView {
-            client_id: &client.client.client_id,
-            published: &published,
+            client_id: &caller.caller_client_id,
+            published: &caller.caller_published,
             settings: &settings,
             directory: &directory,
             subject: &subject,
@@ -272,7 +544,7 @@ pub(crate) async fn ticket_grant(
             record_permission_requests(
                 state,
                 realm.org_id,
-                &client.client.client_id,
+                &caller.rs_client_id,
                 subject.id,
                 decisions,
             )
@@ -321,26 +593,15 @@ pub(crate) async fn ticket_grant(
                 .map(|p| permission_entry_json(p, options.include_resource_name))
                 .collect::<Vec<_>>();
             let pct = if resolved_claims.issue_pct {
-                Some(
-                    mint_pct(
-                        state,
-                        &realm,
-                        client,
-                        &published,
-                        &subject,
-                        &resolved_claims.pushed,
-                    )
-                    .await?,
-                )
+                Some(mint_pct(state, realm, caller, &subject, &resolved_claims.pushed).await?)
             } else {
                 None
             };
             mint_rpt(
                 state,
-                &realm,
-                client,
+                realm,
+                caller,
                 proof,
-                &published,
                 &subject,
                 permissions,
                 pct,
@@ -1249,6 +1510,7 @@ fn scope_names(settings: &Settings, ids: &BTreeSet<Uuid>) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone)]
 struct Subject {
     id: Uuid,
     kind: TokenSubjectKind,
@@ -1259,19 +1521,19 @@ struct Subject {
 async fn subject_of(
     state: &HekatekeyState,
     realm: &Realm,
-    client: &AuthenticatedClient,
+    client_id: &str,
     subject_token: Option<&str>,
 ) -> Result<Subject, OAuthError> {
     let Some(token) = subject_token else {
         let account = state
             .keycloak()
-            .client_service_account(&client.client.client_id)
+            .client_service_account(client_id)
             .await
             .map_err(|e| OAuthError::server("reading the service account", e))?;
         let id = account
             .as_ref()
             .map(|account| account.user_id)
-            .unwrap_or_else(|| client_subject_uuid(&client.client.client_id));
+            .unwrap_or_else(|| client_subject_uuid(client_id));
         return Ok(Subject {
             id,
             kind: TokenSubjectKind::Client,
@@ -1544,9 +1806,8 @@ fn merge_claim_maps(
 async fn mint_rpt(
     state: &HekatekeyState,
     realm: &Realm,
-    client: &AuthenticatedClient,
+    caller: &UmaCaller,
     proof: Option<&VerifiedProof>,
-    published: &str,
     subject: &Subject,
     permissions: Vec<Value>,
     pct: Option<String>,
@@ -1559,12 +1820,12 @@ async fn mint_rpt(
             config.access_token_alg(),
             AccessTokenGrant {
                 issuer: config.issuer.clone(),
-                audience: published.to_string(),
+                audience: caller.rs_published.clone(),
                 kind: subject.kind,
                 subject: subject.id,
                 org_id: realm.org_id,
                 scopes: ScopeSet::empty(),
-                client_id: client.client.client_id.clone(),
+                client_id: caller.caller_client_id.clone(),
                 role: subject.role,
                 family_id: None,
                 ttl: config.access_token_ttl(),
@@ -1575,8 +1836,8 @@ async fn mint_rpt(
             },
             ClaimExtras {
                 cnf_jkt: proof.map(|proof| proof.jkt.clone()),
-                cnf_x5t: client.certificate_binding_with(proof.is_some()),
-                audience: Some(Audience::One(published.to_string())),
+                cnf_x5t: caller.cnf_x5t.clone(),
+                audience: Some(Audience::One(caller.rs_published.clone())),
                 authorization: Some(json!({ "permissions": permissions })),
                 ..ClaimExtras::default()
             },
@@ -1756,15 +2017,14 @@ struct PctPayload {
 async fn resolve_claims(
     state: &HekatekeyState,
     realm: &Realm,
-    client: &AuthenticatedClient,
-    published: &str,
+    caller: &UmaCaller,
     subject: &Subject,
     request: &TokenRequest,
     options: &UmaOptions,
 ) -> Result<ResolvedClaims, OAuthError> {
     let mut out = ResolvedClaims::default();
     if let Some(raw_pct) = request.pct.as_deref().filter(|s| !s.is_empty()) {
-        let restored = accept_pct(state, realm, client, published, subject, raw_pct).await?;
+        let restored = accept_pct(state, realm, caller, subject, raw_pct).await?;
         out.pushed = restored;
     }
     if let (Some(raw), Some(format)) = (
@@ -2011,8 +2271,7 @@ async fn verify_signed_claim_token(
 async fn mint_pct(
     state: &HekatekeyState,
     realm: &Realm,
-    client: &AuthenticatedClient,
-    published: &str,
+    caller: &UmaCaller,
     subject: &Subject,
     claims: &BTreeMap<String, Vec<String>>,
 ) -> Result<String, OAuthError> {
@@ -2020,8 +2279,8 @@ async fn mint_pct(
     let now = Utc::now().timestamp();
     let payload = PctPayload {
         iss: config.issuer.clone(),
-        aud: published.to_string(),
-        azp: client.client.client_id.clone(),
+        aud: caller.rs_published.clone(),
+        azp: caller.caller_client_id.clone(),
         sub: subject.id,
         org_id: realm.org_id,
         iat: now,
@@ -2039,8 +2298,7 @@ async fn mint_pct(
 async fn accept_pct(
     state: &HekatekeyState,
     realm: &Realm,
-    client: &AuthenticatedClient,
-    published: &str,
+    caller: &UmaCaller,
     subject: &Subject,
     raw: &str,
 ) -> Result<BTreeMap<String, Vec<String>>, OAuthError> {
@@ -2068,7 +2326,7 @@ async fn accept_pct(
     if payload.iss != config.issuer || payload.org_id != realm.org_id {
         return Err(OAuthError::invalid_grant("pct belongs to another realm"));
     }
-    if payload.aud != published || payload.azp != client.client.client_id {
+    if payload.aud != caller.rs_published || payload.azp != caller.caller_client_id {
         return Err(OAuthError::invalid_grant(
             "pct was issued for another client",
         ));
@@ -2092,8 +2350,7 @@ async fn accept_rpt(
     state: &HekatekeyState,
     realm: &Realm,
     store: &dyn AuthorizationServicesStore,
-    client: &AuthenticatedClient,
-    published: &str,
+    caller: &UmaCaller,
     subject: &Subject,
     settings: &Settings,
     raw_rpt: &str,
@@ -2128,8 +2385,10 @@ async fn accept_rpt(
     if claims.org_id != realm.org_id || claims.iss != config.issuer {
         return Err(OAuthError::invalid_grant("rpt belongs to another realm"));
     }
-    let aud_ok = claims.aud.contains(published) || claims.aud.contains(&client.client.client_id);
-    let client_ok = claims.client_id == client.client.client_id || claims.client_id == published;
+    let aud_ok =
+        claims.aud.contains(&caller.rs_published) || claims.aud.contains(&caller.rs_client_id);
+    let client_ok =
+        claims.client_id == caller.caller_client_id || claims.client_id == caller.caller_published;
     if !aud_ok || !client_ok {
         return Err(OAuthError::invalid_grant(
             "rpt was issued for another resource server",
@@ -2198,7 +2457,7 @@ async fn accept_rpt(
     // Re-read carried-over resources so deleted resources and removed scopes are dropped.
     let Some((fresh_settings, found)) = store
         .read(
-            &client.client.client_id,
+            &caller.rs_client_id,
             &[ResourceQuery {
                 ids: Some(ids),
                 max: Some(MAX_PERMISSIONS_LIMIT as i64),
@@ -2225,6 +2484,7 @@ async fn accept_rpt(
         let Some(resource) = live.get(&rsid) else {
             continue;
         };
+        let had_scopes = !scopes.is_empty();
         let valid_scopes: BTreeSet<String> = scopes
             .into_iter()
             .filter(|name| {
@@ -2235,6 +2495,11 @@ async fn accept_rpt(
                     .is_some_and(|s| resource.scopes.contains(&s.id))
             })
             .collect();
+        if had_scopes && valid_scopes.is_empty() {
+            // Drop the entry rather than widening a revoked scoped permission
+            // into an unscoped resource-wide grant.
+            continue;
+        }
         entries.push(PermissionEntry {
             id: resource.id,
             name: resource.name.clone(),
@@ -2243,6 +2508,80 @@ async fn accept_rpt(
         });
     }
     Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reevaluate_prior_rpt(
+    state: &HekatekeyState,
+    realm: &Realm,
+    store: &dyn AuthorizationServicesStore,
+    caller: &UmaCaller,
+    settings: &Settings,
+    directory: &Directory,
+    subject: &Subject,
+    resolved_claims: &ResolvedClaims,
+    entries: Vec<PermissionEntry>,
+) -> Result<Vec<PermissionEntry>, OAuthError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prior_asked: Vec<AskedPerm> = entries
+        .iter()
+        .map(|entry| AskedPerm {
+            resource: entry.id.to_string(),
+            scopes: entry.scopes.iter().cloned().collect(),
+        })
+        .collect();
+    let (prior_settings, prior_resolved, prior_typed) = resolve_permissions_with_format(
+        store,
+        &caller.rs_client_id,
+        settings,
+        &prior_asked,
+        ResourceFormat::Id,
+        false,
+    )
+    .await?;
+    let prior_decisions = evaluate(
+        state,
+        realm,
+        &GrantView {
+            client_id: &caller.caller_client_id,
+            published: &caller.caller_published,
+            settings: &prior_settings,
+            directory,
+            subject,
+            claims: resolved_claims,
+        },
+        &prior_resolved,
+        &prior_typed,
+    )
+    .await?;
+    let prior_by_id: HashMap<Uuid, PermissionEntry> =
+        entries.into_iter().map(|entry| (entry.id, entry)).collect();
+    let mut surviving = Vec::new();
+    for decision in prior_decisions {
+        if !decision.permitted {
+            continue;
+        }
+        let Some(prior) = prior_by_id.get(&decision.id) else {
+            continue;
+        };
+        let mut scopes: BTreeSet<String> = decision.scopes.into_iter().collect();
+        if !prior.scopes.is_empty() {
+            scopes.retain(|s| prior.scopes.contains(s));
+            if scopes.is_empty() {
+                // Every originally granted scope was denied: drop the entry.
+                continue;
+            }
+        }
+        surviving.push(PermissionEntry {
+            id: decision.id,
+            name: decision.name,
+            scopes,
+            claims: prior.claims.clone(),
+        });
+    }
+    Ok(surviving)
 }
 
 async fn record_permission_requests(
@@ -2426,11 +2765,19 @@ fn list_filter(query: &str) -> Result<ListFilter, HttpError> {
                 .map_err(|_| HttpError::bad(format!("`{name}` must be an integer"))),
         }
     };
-    let first = number("first", 0)?;
-    let max = number("max", DEFAULT_PAGE)?;
-    if first < 0 || max < 0 {
-        return Err(HttpError::bad("first and max must be zero or more"));
+    let raw_first = number("first", 0)?;
+    let raw_max = number("max", DEFAULT_PAGE)?;
+    if raw_first < -1 || raw_max < -1 {
+        return Err(HttpError::bad("first and max must be -1 or more"));
     }
+    // Keycloak's `keycloak-authz-client` sends `first=-1&max=-1` as an
+    // unpaged sentinel on `ProtectedResource.find(...)`.
+    let first = if raw_first == -1 { 0 } else { raw_first };
+    let max = if raw_max == -1 {
+        MAX_PERMISSIONS_LIMIT as i64
+    } else {
+        raw_max
+    };
     let id = match params.get("_id") {
         None => None,
         Some(value) => {
