@@ -6,13 +6,15 @@
 //! replay store and accepted once. The grant evaluates the resource
 //! server's policies with the same [`Evaluator`] the Admin API uses.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::body::to_bytes;
 use axum::extract::{FromRequestParts, Request};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::evaluate::{
@@ -22,7 +24,7 @@ use hekatekey_identity::authorization_services::representation::{
     resource_json, Directory, Draft, Names, Refusal,
 };
 use hekatekey_identity::authorization_services::{
-    Applied, AuthorizationServicesStore, Owner, Resource, ResourceQuery, Settings, Target,
+    uri, Applied, AuthorizationServicesStore, Owner, Resource, ResourceQuery, Settings, Target,
 };
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
@@ -31,7 +33,7 @@ use hekatekey_identity::oauth_client::client_subject_uuid;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{typ_matches, AccessTokenGrant, Audience, TokenSubjectKind};
 use hekatekey_resource::dpop::VerifiedProof;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -39,8 +41,8 @@ use super::admin::authorization_directory;
 use super::{client_ids, Realm};
 use crate::auth::login_hardening::{enforce_oauth_rate_limit, ClientContext};
 use crate::auth::token_routes::{
-    member_in_good_standing, org_config, principal_from_presented_token, token_response,
-    token_type_of, ClaimExtras, OAuthError, TokenRequest, TokenResponse,
+    issued_at, member_in_good_standing, org_config, principal_from_presented_token, token_type_of,
+    ClaimExtras, OAuthError, TokenRequest,
 };
 use crate::clients::authenticator::AuthenticatedClient;
 use crate::mtls::PresentedCertificate;
@@ -51,13 +53,58 @@ pub const GRANT: &str = "urn:ietf:params:oauth:grant-type:uma-ticket";
 
 const PROTECTION_ROLE: &str = "uma_protection";
 const TICKET_TYP: &str = "uma-ticket";
+const PCT_TYP: &str = "uma-pct";
 /// How long a permission ticket stays acceptable, in seconds.
 const TICKET_TTL: i64 = 300;
+/// How long a persisted claims token (`pct`) stays valid, in seconds.
+const PCT_TTL: i64 = 3600;
+/// How long a submitted permission request marker is retained, in seconds.
+const REQUEST_SUBMITTED_TTL: i64 = 3600;
+const CLAIM_TOKEN_FORMAT_JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
+const CLAIM_TOKEN_FORMAT_ID_TOKEN: &str =
+    "https://openid.net/specs/openid-connect-core-1_0.html#IDToken";
+const MAX_CLAIM_TOKEN_BYTES: usize = 16 * 1024;
+const MAX_PUSHED_CLAIMS: usize = 64;
+const MAX_CLAIM_NAME_LEN: usize = 128;
+const MAX_CLAIM_VALUES: usize = 32;
+const MAX_CLAIM_VALUE_LEN: usize = 1024;
+const MAX_PUSHED_TOTAL_BYTES: usize = 16 * 1024;
+const MAX_PERMISSIONS_LIMIT: usize = 1000;
 const MAX_BODY: usize = 1024 * 1024;
 /// Resources read in one write, so a name already taken is not missed.
 const READ_CAP: i64 = 10_000;
 const WRITE_ATTEMPTS: u32 = 8;
 const DEFAULT_PAGE: i64 = 100;
+
+/// Identity and token claims that pushed `claim_token` values may never set
+/// or overwrite.
+const RESERVED_CLAIMS: &[&str] = &[
+    "sub",
+    "iss",
+    "aud",
+    "azp",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "org_id",
+    "role",
+    "realm_access",
+    "resource_access",
+    "groups",
+    "scope",
+    "authorization",
+    "act",
+    "may_act",
+    "agent_id",
+    "cnf",
+    "acr",
+    "amr",
+    "auth_time",
+    "sid",
+    "typ",
+    "client_id",
+];
 
 /// Answer `tail` under `realm`: UMA discovery or the Protection API.
 pub(crate) async fn serve(
@@ -121,7 +168,7 @@ pub(crate) async fn ticket_grant(
             "this client belongs to another realm",
         ));
     }
-    reject_unsupported(request)?;
+    let options = parse_uma_options(request)?;
     if request.audience.len() != 1 {
         return Err(OAuthError::invalid_request(
             "audience must name the resource server once",
@@ -146,28 +193,56 @@ pub(crate) async fn ticket_grant(
             "this client is not a resource server",
         ));
     };
-    let mode = response_mode(request.response_mode.as_deref())?;
-    let asked_perms = if let Some(ticket) = request.ticket.as_deref() {
-        accept_ticket(state, &realm, &published, &client.client.client_id, ticket).await?
-    } else if !request.permission.is_empty() {
-        request
-            .permission
-            .iter()
-            .map(|raw| parse_permission(raw))
-            .collect()
-    } else {
-        return Err(OAuthError::invalid_request(
-            "permission or ticket is required",
-        ));
+    let subject = subject_of(state, &realm, client, request.subject_token.as_deref()).await?;
+    let resolved_claims = resolve_claims(
+        state, &realm, client, &published, &subject, request, &options,
+    )
+    .await?;
+    let prior_rpt = match request.rpt.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw_rpt) => Some(
+            accept_rpt(
+                state, &realm, store, client, &published, &subject, &settings, raw_rpt,
+            )
+            .await?,
+        ),
+        None => None,
     };
+    let (asked_perms, resolve_format, matching_uri) =
+        if let Some(ticket) = request.ticket.as_deref() {
+            (
+                accept_ticket(state, &realm, &published, &client.client.client_id, ticket).await?,
+                ResourceFormat::Id,
+                false,
+            )
+        } else if !request.permission.is_empty() {
+            (
+                request
+                    .permission
+                    .iter()
+                    .map(|raw| parse_permission(raw))
+                    .collect(),
+                options.resource_format,
+                options.matching_uri,
+            )
+        } else {
+            return Err(OAuthError::invalid_request(
+                "permission or ticket is required",
+            ));
+        };
     if asked_perms.is_empty() {
         return Err(OAuthError::invalid_request(
             "at least one permission is required",
         ));
     }
-    let (settings, resolved, typed) =
-        resolve_permissions(store, &client.client.client_id, &settings, &asked_perms).await?;
-    let subject = subject_of(state, &realm, client, request.subject_token.as_deref()).await?;
+    let (settings, resolved, typed) = resolve_permissions_with_format(
+        store,
+        &client.client.client_id,
+        &settings,
+        &asked_perms,
+        resolve_format,
+        matching_uri,
+    )
+    .await?;
     let directory = authorization_directory(state, &administered(&realm))
         .await
         .map_err(|e| OAuthError::server("reading the realm", e.message()))?;
@@ -180,6 +255,7 @@ pub(crate) async fn ticket_grant(
             settings: &settings,
             directory: &directory,
             subject: &subject,
+            claims: &resolved_claims,
         },
         &resolved,
         &typed,
@@ -187,28 +263,78 @@ pub(crate) async fn ticket_grant(
     .await?;
     let granted: Vec<&Judged> = decisions.iter().filter(|d| d.permitted).collect();
     let all = granted.len() == decisions.len() && !decisions.is_empty();
-    match mode {
+    let denied_error = async |decisions: &[Judged]| -> Result<OAuthError, OAuthError> {
+        if options.submit_request
+            && decisions
+                .iter()
+                .any(|d| !d.permitted && d.owner_managed_access)
+        {
+            record_permission_requests(
+                state,
+                realm.org_id,
+                &client.client.client_id,
+                subject.id,
+                decisions,
+            )
+            .await?;
+            Ok(request_submitted())
+        } else {
+            Ok(not_authorized())
+        }
+    };
+    match options.mode {
         Mode::Decision => {
             if !all {
-                return Err(not_authorized());
+                return Err(denied_error(&decisions).await?);
             }
             Ok(json_response(StatusCode::OK, json!({ "result": true })))
         }
         Mode::Permissions => {
             if granted.is_empty() {
-                return Err(not_authorized());
+                return Err(denied_error(&decisions).await?);
             }
-            let body = granted
+            let merged = merge_permissions(
+                prior_rpt.unwrap_or_default(),
+                &granted,
+                &resolved_claims.pushed,
+                options.permissions_limit,
+            )?;
+            let body = merged
                 .iter()
-                .map(|d| permission_json(d))
+                .map(|p| permission_entry_json(p, options.include_resource_name))
                 .collect::<Vec<_>>();
             Ok(json_response(StatusCode::OK, Value::Array(body)))
         }
         Mode::Token => {
             if !all {
-                return Err(not_authorized());
+                return Err(denied_error(&decisions).await?);
             }
-            let permissions = decisions.iter().map(permission_json).collect::<Vec<_>>();
+            let upgraded = prior_rpt.is_some();
+            let merged = merge_permissions(
+                prior_rpt.unwrap_or_default(),
+                &granted,
+                &resolved_claims.pushed,
+                options.permissions_limit,
+            )?;
+            let permissions = merged
+                .iter()
+                .map(|p| permission_entry_json(p, options.include_resource_name))
+                .collect::<Vec<_>>();
+            let pct = if resolved_claims.issue_pct {
+                Some(
+                    mint_pct(
+                        state,
+                        &realm,
+                        client,
+                        &published,
+                        &subject,
+                        &resolved_claims.pushed,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             mint_rpt(
                 state,
                 &realm,
@@ -217,6 +343,8 @@ pub(crate) async fn ticket_grant(
                 &published,
                 &subject,
                 permissions,
+                pct,
+                upgraded,
             )
             .await
         }
@@ -825,6 +953,80 @@ async fn resolve_permissions(
     settings: &Settings,
     asked: &[AskedPerm],
 ) -> Result<(Settings, Vec<ResolvedPerm>, Vec<Resource>), OAuthError> {
+    resolve_permissions_with_format(store, client_id, settings, asked, ResourceFormat::Id, false)
+        .await
+}
+
+async fn resolve_permissions_with_format(
+    store: &dyn AuthorizationServicesStore,
+    client_id: &str,
+    settings: &Settings,
+    asked: &[AskedPerm],
+    format: ResourceFormat,
+    matching_uri: bool,
+) -> Result<(Settings, Vec<ResolvedPerm>, Vec<Resource>), OAuthError> {
+    let (_settings, resolved, concrete_ids) = match format {
+        ResourceFormat::Id => resolve_by_id_or_name(store, client_id, settings, asked).await?,
+        ResourceFormat::Uri => {
+            resolve_by_uri(store, client_id, settings, asked, matching_uri).await?
+        }
+    };
+    let kinds: Vec<String> = resolved
+        .iter()
+        .filter(|item| item.resource.owner != Owner::Server)
+        .filter_map(|item| item.resource.kind.clone())
+        .collect();
+    let mut queries = vec![ResourceQuery {
+        ids: Some(concrete_ids),
+        max: Some(asked.len() as i64),
+        ..ResourceQuery::default()
+    }];
+    if !kinds.is_empty() {
+        queries.push(ResourceQuery {
+            owner: Some(Owner::Server),
+            kinds: Some(kinds),
+            max: Some(READ_CAP),
+            ..ResourceQuery::default()
+        });
+    }
+    let Some((settings, mut found)) = store
+        .read(client_id, &queries)
+        .await
+        .map_err(|e| OAuthError::server("reading resources", e))?
+    else {
+        return Err(OAuthError::unauthorized_client(
+            "this client is not a resource server",
+        ));
+    };
+    let fresh = found.remove(0);
+    let typed = found.into_iter().next().unwrap_or_default();
+    if typed.len() as i64 >= READ_CAP {
+        return Err(OAuthError::invalid_request(
+            "too many resources of this type to evaluate",
+        ));
+    }
+    let fresh: HashMap<Uuid, Resource> = fresh.into_iter().map(|r| (r.id, r)).collect();
+    let mut checked = Vec::with_capacity(resolved.len());
+    for item in resolved {
+        let Some(resource) = fresh.get(&item.resource.id).cloned() else {
+            return Err(invalid_resource());
+        };
+        let scopes = if item.scopes.is_empty() {
+            BTreeSet::new()
+        } else {
+            scope_ids_owned(&settings, &resource, &item.scopes)?
+        };
+        checked.push(ResolvedPerm { resource, scopes });
+    }
+    Ok((settings, checked, typed))
+}
+
+async fn resolve_by_id_or_name(
+    store: &dyn AuthorizationServicesStore,
+    client_id: &str,
+    settings: &Settings,
+    asked: &[AskedPerm],
+) -> Result<(Settings, Vec<ResolvedPerm>, Vec<Uuid>), OAuthError> {
     let mut ids = Vec::new();
     let mut names = Vec::new();
     for item in asked {
@@ -917,54 +1119,79 @@ async fn resolve_permissions(
         concrete_ids.push(resource.id);
         resolved.push(ResolvedPerm { resource, scopes });
     }
-    let kinds: Vec<String> = resolved
-        .iter()
-        .filter(|item| item.resource.owner != Owner::Server)
-        .filter_map(|item| item.resource.kind.clone())
-        .collect();
-    let mut queries = vec![ResourceQuery {
-        ids: Some(concrete_ids),
-        max: Some(asked.len() as i64),
+    Ok((settings, resolved, concrete_ids))
+}
+
+async fn resolve_by_uri(
+    store: &dyn AuthorizationServicesStore,
+    client_id: &str,
+    _settings: &Settings,
+    asked: &[AskedPerm],
+    matching_uri: bool,
+) -> Result<(Settings, Vec<ResolvedPerm>, Vec<Uuid>), OAuthError> {
+    let query = ResourceQuery {
+        with_uris: true,
+        max: Some(READ_CAP),
         ..ResourceQuery::default()
-    }];
-    if !kinds.is_empty() {
-        queries.push(ResourceQuery {
-            owner: Some(Owner::Server),
-            kinds: Some(kinds),
-            max: Some(READ_CAP),
-            ..ResourceQuery::default()
-        });
-    }
-    let Some((settings, mut found)) = store
-        .read(client_id, &queries)
+    };
+    let Some((settings, found)) = store
+        .read(client_id, &[query])
         .await
-        .map_err(|e| OAuthError::server("reading resources", e))?
+        .map_err(|e| OAuthError::server("reading resources by URI", e))?
     else {
         return Err(OAuthError::unauthorized_client(
             "this client is not a resource server",
         ));
     };
-    let fresh = found.remove(0);
-    let typed = found.into_iter().next().unwrap_or_default();
-    if typed.len() as i64 >= READ_CAP {
+    let candidates = found.into_iter().next().unwrap_or_default();
+    if candidates.len() as i64 >= READ_CAP {
         return Err(OAuthError::invalid_request(
-            "too many resources of this type to evaluate",
+            "too many URI resources to match safely",
         ));
     }
-    let fresh: HashMap<Uuid, Resource> = fresh.into_iter().map(|r| (r.id, r)).collect();
-    let mut checked = Vec::with_capacity(resolved.len());
-    for item in resolved {
-        let Some(resource) = fresh.get(&item.resource.id).cloned() else {
+    let mut resolved = Vec::with_capacity(asked.len());
+    let mut concrete_ids = Vec::with_capacity(asked.len());
+    for item in asked {
+        if item.resource.is_empty() {
+            return Err(invalid_resource());
+        }
+        let Some(normalized) = uri::normalize(&item.resource) else {
             return Err(invalid_resource());
         };
-        let scopes = if item.scopes.is_empty() {
-            BTreeSet::new()
-        } else {
-            scope_ids_owned(&settings, &resource, &item.scopes)?
+        // Exact normalized URI match first (preferring server-owned resources).
+        let exact = candidates
+            .iter()
+            .filter(|r| {
+                r.uris
+                    .iter()
+                    .any(|u| uri::normalize(u).as_deref() == Some(normalized.as_str()))
+            })
+            .min_by_key(|r| if r.owner == Owner::Server { 0 } else { 1 })
+            .cloned();
+        let matched = match exact {
+            Some(resource) => Some(resource),
+            None if matching_uri => {
+                let patterns = candidates
+                    .iter()
+                    .flat_map(|r| r.uris.iter().map(String::as_str));
+                uri::best_match(patterns, &item.resource).and_then(|best| {
+                    candidates
+                        .iter()
+                        .filter(|r| r.uris.iter().any(|u| u == best))
+                        .min_by_key(|r| if r.owner == Owner::Server { 0 } else { 1 })
+                        .cloned()
+                })
+            }
+            None => None,
         };
-        checked.push(ResolvedPerm { resource, scopes });
+        let Some(resource) = matched else {
+            return Err(invalid_resource());
+        };
+        let scopes = scope_ids(&settings, &resource, &item.scopes)?;
+        concrete_ids.push(resource.id);
+        resolved.push(ResolvedPerm { resource, scopes });
     }
-    Ok((settings, checked, typed))
+    Ok((settings, resolved, concrete_ids))
 }
 
 fn scope_ids(
@@ -1104,6 +1331,7 @@ struct Judged {
     name: String,
     scopes: Vec<String>,
     permitted: bool,
+    owner_managed_access: bool,
 }
 
 struct GrantView<'a> {
@@ -1112,6 +1340,7 @@ struct GrantView<'a> {
     settings: &'a Settings,
     directory: &'a Directory,
     subject: &'a Subject,
+    claims: &'a ResolvedClaims,
 }
 
 async fn evaluate(
@@ -1134,6 +1363,18 @@ async fn evaluate(
     };
     caller.claims.insert("sub".into(), json!(grant.subject.id));
     caller.claims.insert("azp".into(), json!(grant.published));
+    // Verified claims (e.g. from a signature-verified ID token) populate
+    // caller.claims without overwriting reserved identity claims.
+    for (key, value) in &grant.claims.verified {
+        if !caller.claims.contains_key(key) {
+            caller.claims.insert(key.clone(), value.clone());
+        }
+    }
+    // Pushed claims (from claim_token or pct) are strictly scoped to
+    // caller.attributes (context attributes) and can never set `kc.*` keys.
+    for (key, values) in &grant.claims.pushed {
+        caller.attributes.insert(key.clone(), values.clone());
+    }
     if grant.subject.account {
         let groups = state
             .keycloak()
@@ -1215,19 +1456,91 @@ async fn evaluate(
             name: resource.name.clone(),
             scopes,
             permitted: decision.permitted,
+            owner_managed_access: resource.owner_managed_access,
         });
     }
     Ok(judged)
 }
 
-fn permission_json(judged: &Judged) -> Value {
-    json!({
-        "rsid": judged.id,
-        "rsname": judged.name,
-        "scopes": judged.scopes,
-    })
+#[derive(Clone, Debug)]
+struct PermissionEntry {
+    id: Uuid,
+    name: String,
+    scopes: BTreeSet<String>,
+    claims: BTreeMap<String, Vec<String>>,
 }
 
+fn permission_entry_json(entry: &PermissionEntry, include_resource_name: bool) -> Value {
+    let mut obj = Map::new();
+    obj.insert("rsid".into(), json!(entry.id));
+    if include_resource_name {
+        obj.insert("rsname".into(), json!(entry.name));
+    }
+    let scopes: Vec<&String> = entry.scopes.iter().collect();
+    obj.insert("scopes".into(), json!(scopes));
+    if !entry.claims.is_empty() {
+        obj.insert("claims".into(), json!(entry.claims));
+    }
+    Value::Object(obj)
+}
+
+fn merge_permissions(
+    prior: Vec<PermissionEntry>,
+    granted: &[&Judged],
+    pushed_claims: &BTreeMap<String, Vec<String>>,
+    limit: Option<usize>,
+) -> Result<Vec<PermissionEntry>, OAuthError> {
+    let mut merged: Vec<PermissionEntry> = Vec::with_capacity(prior.len() + granted.len());
+    let mut index: HashMap<Uuid, usize> = HashMap::new();
+    for entry in prior {
+        if let Some(&pos) = index.get(&entry.id) {
+            merged[pos].scopes.extend(entry.scopes);
+            merge_claim_maps(&mut merged[pos].claims, &entry.claims)?;
+        } else {
+            index.insert(entry.id, merged.len());
+            merged.push(entry);
+        }
+    }
+    for judged in granted {
+        if let Some(&pos) = index.get(&judged.id) {
+            merged[pos].name.clone_from(&judged.name);
+            merged[pos].scopes.extend(judged.scopes.iter().cloned());
+            merge_claim_maps(&mut merged[pos].claims, pushed_claims)?;
+        } else {
+            index.insert(judged.id, merged.len());
+            merged.push(PermissionEntry {
+                id: judged.id,
+                name: judged.name.clone(),
+                scopes: judged.scopes.iter().cloned().collect(),
+                claims: pushed_claims.clone(),
+            });
+        }
+    }
+    if merged.len() > MAX_PERMISSIONS_LIMIT {
+        merged.truncate(MAX_PERMISSIONS_LIMIT);
+    }
+    if let Some(cap) = limit {
+        merged.truncate(cap);
+    }
+    Ok(merged)
+}
+
+fn merge_claim_maps(
+    target: &mut BTreeMap<String, Vec<String>>,
+    extra: &BTreeMap<String, Vec<String>>,
+) -> Result<(), OAuthError> {
+    for (key, values) in extra {
+        let entry = target.entry(key.clone()).or_default();
+        for val in values {
+            if !entry.contains(val) && entry.len() < MAX_CLAIM_VALUES {
+                entry.push(val.clone());
+            }
+        }
+    }
+    validate_pushed_claims_map(target)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn mint_rpt(
     state: &HekatekeyState,
     realm: &Realm,
@@ -1236,6 +1549,8 @@ async fn mint_rpt(
     published: &str,
     subject: &Subject,
     permissions: Vec<Value>,
+    pct: Option<String>,
+    upgraded: bool,
 ) -> Result<Response, OAuthError> {
     let config = org_config(state, realm.org_id).await?;
     let (access_token, claims) = state
@@ -1268,22 +1583,692 @@ async fn mint_rpt(
         )
         .await
         .map_err(|e| OAuthError::server("minting a requesting party token", e))?;
-    Ok(token_response(TokenResponse {
-        access_token,
-        token_type: token_type_of(&claims),
-        expires_in: claims.exp - claims.iat,
-        refresh_token: None,
-        scope: claims.scope,
-        issued_token_type: None,
-        id_token: None,
-    }))
+    let mut body = Map::new();
+    body.insert("access_token".into(), json!(access_token));
+    body.insert("token_type".into(), json!(token_type_of(&claims)));
+    body.insert("expires_in".into(), json!(claims.exp - claims.iat));
+    body.insert("scope".into(), json!(claims.scope));
+    if let Some(pct) = pct {
+        body.insert("pct".into(), json!(pct));
+    }
+    if upgraded {
+        body.insert("upgraded".into(), Value::Bool(true));
+    }
+    Ok(json_response(StatusCode::OK, Value::Object(body)))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Decision,
     Permissions,
     Token,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceFormat {
+    Id,
+    Uri,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimTokenFormat {
+    Jwt,
+    IdToken,
+}
+
+struct UmaOptions {
+    mode: Mode,
+    include_resource_name: bool,
+    permissions_limit: Option<usize>,
+    resource_format: ResourceFormat,
+    matching_uri: bool,
+    submit_request: bool,
+    claim_token_format: Option<ClaimTokenFormat>,
+}
+
+fn parse_uma_options(request: &TokenRequest) -> Result<UmaOptions, OAuthError> {
+    let mode = response_mode(request.response_mode.as_deref())?;
+    let include_resource_name = parse_bool_param(
+        "response_include_resource_name",
+        request.response_include_resource_name.as_deref(),
+    )?
+    .unwrap_or(true);
+    let permissions_limit = match request
+        .response_permissions_limit
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => {
+            let parsed = raw.parse::<usize>().map_err(|_| {
+                OAuthError::invalid_request("response_permissions_limit must be a positive integer")
+            })?;
+            if parsed == 0 || parsed > MAX_PERMISSIONS_LIMIT {
+                return Err(OAuthError::invalid_request(format!(
+                    "response_permissions_limit must be between 1 and {MAX_PERMISSIONS_LIMIT}"
+                )));
+            }
+            Some(parsed)
+        }
+    };
+    let resource_format = match request
+        .permission_resource_format
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("id") => ResourceFormat::Id,
+        Some("uri") => ResourceFormat::Uri,
+        Some(_) => {
+            return Err(OAuthError::invalid_request(
+                "permission_resource_format must be `id` or `uri`",
+            ))
+        }
+    };
+    let matching_uri = parse_bool_param(
+        "permission_resource_matching_uri",
+        request.permission_resource_matching_uri.as_deref(),
+    )?
+    .unwrap_or(false);
+    if matching_uri && resource_format != ResourceFormat::Uri {
+        return Err(OAuthError::invalid_request(
+            "permission_resource_matching_uri requires permission_resource_format=uri",
+        ));
+    }
+    let submit_request =
+        parse_bool_param("submit_request", request.submit_request.as_deref())?.unwrap_or(false);
+    let has_claim_token = request
+        .claim_token
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let format_raw = request
+        .claim_token_format
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let claim_token_format = match (has_claim_token, format_raw) {
+        (false, None) => None,
+        (true, None) => {
+            return Err(OAuthError::invalid_request(
+                "claim_token_format is required when claim_token is provided",
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(OAuthError::invalid_request(
+                "claim_token is required when claim_token_format is provided",
+            ))
+        }
+        (true, Some(CLAIM_TOKEN_FORMAT_JWT)) => Some(ClaimTokenFormat::Jwt),
+        (true, Some(CLAIM_TOKEN_FORMAT_ID_TOKEN)) => Some(ClaimTokenFormat::IdToken),
+        (true, Some(_)) => {
+            return Err(OAuthError::invalid_request(
+                "unsupported claim_token_format",
+            ))
+        }
+    };
+    if let Some(raw) = request.claim_token.as_deref() {
+        if raw.len() > MAX_CLAIM_TOKEN_BYTES {
+            return Err(OAuthError::invalid_request(format!(
+                "claim_token exceeds maximum size of {MAX_CLAIM_TOKEN_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(UmaOptions {
+        mode,
+        include_resource_name,
+        permissions_limit,
+        resource_format,
+        matching_uri,
+        submit_request,
+        claim_token_format,
+    })
+}
+
+fn parse_bool_param(name: &str, raw: Option<&str>) -> Result<Option<bool>, OAuthError> {
+    match raw.filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        Some(_) => Err(OAuthError::invalid_request(format!(
+            "{name} must be `true` or `false`"
+        ))),
+    }
+}
+
+#[derive(Default)]
+struct ResolvedClaims {
+    pushed: BTreeMap<String, Vec<String>>,
+    verified: Map<String, Value>,
+    issue_pct: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PctPayload {
+    iss: String,
+    aud: String,
+    azp: String,
+    sub: Uuid,
+    org_id: Uuid,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    claims: BTreeMap<String, Vec<String>>,
+}
+
+async fn resolve_claims(
+    state: &HekatekeyState,
+    realm: &Realm,
+    client: &AuthenticatedClient,
+    published: &str,
+    subject: &Subject,
+    request: &TokenRequest,
+    options: &UmaOptions,
+) -> Result<ResolvedClaims, OAuthError> {
+    let mut out = ResolvedClaims::default();
+    if let Some(raw_pct) = request.pct.as_deref().filter(|s| !s.is_empty()) {
+        let restored = accept_pct(state, realm, client, published, subject, raw_pct).await?;
+        out.pushed = restored;
+    }
+    if let (Some(raw), Some(format)) = (
+        request.claim_token.as_deref().filter(|s| !s.is_empty()),
+        options.claim_token_format,
+    ) {
+        match format {
+            ClaimTokenFormat::Jwt => {
+                if raw.contains('.') {
+                    let (pushed, verified) =
+                        verify_signed_claim_token(state, realm, subject, raw).await?;
+                    for (k, v) in verified {
+                        out.verified.insert(k, v);
+                    }
+                    for (k, v) in pushed {
+                        out.pushed.insert(k, v);
+                    }
+                } else {
+                    let pushed = parse_pushed_claims_token(raw)?;
+                    for (k, v) in pushed {
+                        out.pushed.insert(k, v);
+                    }
+                }
+            }
+            ClaimTokenFormat::IdToken => {
+                let (pushed, verified) =
+                    verify_signed_claim_token(state, realm, subject, raw).await?;
+                for (k, v) in verified {
+                    out.verified.insert(k, v);
+                }
+                for (k, v) in pushed {
+                    out.pushed.insert(k, v);
+                }
+            }
+        }
+        validate_pushed_claims_map(&out.pushed)?;
+        out.issue_pct = true;
+    }
+    Ok(out)
+}
+
+fn decode_claim_token_bytes(raw: &str) -> Result<Vec<u8>, OAuthError> {
+    if raw.len() > MAX_CLAIM_TOKEN_BYTES {
+        return Err(OAuthError::invalid_request(format!(
+            "claim_token exceeds maximum size of {MAX_CLAIM_TOKEN_BYTES} bytes"
+        )));
+    }
+    URL_SAFE_NO_PAD
+        .decode(raw)
+        .or_else(|_| URL_SAFE.decode(raw))
+        .or_else(|_| STANDARD.decode(raw))
+        .or_else(|_| STANDARD_NO_PAD.decode(raw))
+        .map_err(|_| OAuthError::invalid_request("claim_token is not valid base64"))
+}
+
+fn is_disallowed_pushed_claim(name: &str) -> bool {
+    name.is_empty()
+        || name.len() > MAX_CLAIM_NAME_LEN
+        || name.starts_with("kc.")
+        || RESERVED_CLAIMS.contains(&name)
+}
+
+fn parse_pushed_claims_token(raw: &str) -> Result<BTreeMap<String, Vec<String>>, OAuthError> {
+    let bytes = decode_claim_token_bytes(raw)?;
+    if bytes.len() > MAX_CLAIM_TOKEN_BYTES {
+        return Err(OAuthError::invalid_request(
+            "decoded claim_token is too large",
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| OAuthError::invalid_request("claim_token is not a valid JSON object"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(OAuthError::invalid_request(
+            "claim_token must decode to a JSON object",
+        ));
+    };
+    if obj.len() > MAX_PUSHED_CLAIMS {
+        return Err(OAuthError::invalid_request(format!(
+            "claim_token exceeds maximum of {MAX_PUSHED_CLAIMS} claims"
+        )));
+    }
+    let mut claims = BTreeMap::new();
+    for (key, value) in obj {
+        if is_disallowed_pushed_claim(key) {
+            return Err(OAuthError::invalid_request(format!(
+                "claim `{key}` is reserved or invalid in claim_token"
+            )));
+        }
+        let values = normalize_claim_values(key, value)?;
+        claims.insert(key.clone(), values);
+    }
+    validate_pushed_claims_map(&claims)?;
+    Ok(claims)
+}
+
+fn normalize_claim_values(key: &str, value: &Value) -> Result<Vec<String>, OAuthError> {
+    let scalar = |v: &Value| -> Result<String, OAuthError> {
+        match v {
+            Value::String(s) => Ok(s.clone()),
+            Value::Bool(b) => Ok(b.to_string()),
+            Value::Number(n) => Ok(n.to_string()),
+            _ => Err(OAuthError::invalid_request(format!(
+                "claim `{key}` values must be strings, numbers, or booleans"
+            ))),
+        }
+    };
+    match value {
+        Value::Array(items) => {
+            if items.len() > MAX_CLAIM_VALUES {
+                return Err(OAuthError::invalid_request(format!(
+                    "claim `{key}` exceeds maximum of {MAX_CLAIM_VALUES} values"
+                )));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(scalar(item)?);
+            }
+            Ok(out)
+        }
+        other => Ok(vec![scalar(other)?]),
+    }
+}
+
+fn validate_pushed_claims_map(claims: &BTreeMap<String, Vec<String>>) -> Result<(), OAuthError> {
+    if claims.len() > MAX_PUSHED_CLAIMS {
+        return Err(OAuthError::invalid_request(format!(
+            "pushed claims exceed maximum of {MAX_PUSHED_CLAIMS} keys"
+        )));
+    }
+    let mut total_bytes: usize = 0;
+    for (key, values) in claims {
+        if is_disallowed_pushed_claim(key) {
+            return Err(OAuthError::invalid_request(format!(
+                "claim `{key}` is reserved or invalid"
+            )));
+        }
+        if values.len() > MAX_CLAIM_VALUES {
+            return Err(OAuthError::invalid_request(format!(
+                "claim `{key}` exceeds maximum of {MAX_CLAIM_VALUES} values"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(key.len());
+        for value in values {
+            if value.len() > MAX_CLAIM_VALUE_LEN {
+                return Err(OAuthError::invalid_request(format!(
+                    "claim `{key}` value exceeds maximum length of {MAX_CLAIM_VALUE_LEN} bytes"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(value.len());
+            if total_bytes > MAX_PUSHED_TOTAL_BYTES {
+                return Err(OAuthError::invalid_request(format!(
+                    "pushed claims exceed maximum total size of {MAX_PUSHED_TOTAL_BYTES} bytes"
+                )));
+            }
+        }
+        if total_bytes > MAX_PUSHED_TOTAL_BYTES {
+            return Err(OAuthError::invalid_request(format!(
+                "pushed claims exceed maximum total size of {MAX_PUSHED_TOTAL_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_signed_claim_token(
+    state: &HekatekeyState,
+    realm: &Realm,
+    subject: &Subject,
+    raw: &str,
+) -> Result<(BTreeMap<String, Vec<String>>, Map<String, Value>), OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
+    let jwks = state
+        .tokens
+        .jwks()
+        .await
+        .map_err(|e| OAuthError::server("reading the signing keys", e))?;
+    let verified = hekatekey_identity::token::verify_jws_with_pqc(
+        raw,
+        jwks.as_ref(),
+        config.settings.pqc_only,
+    )
+    .map_err(|_| OAuthError::invalid_grant("claim_token signature is not valid"))?;
+    if verified
+        .typ
+        .as_deref()
+        .is_some_and(|t| typ_matches(t, TICKET_TYP) || typ_matches(t, PCT_TYP))
+    {
+        return Err(OAuthError::invalid_grant(
+            "claim_token cannot be a ticket or pct",
+        ));
+    }
+    let payload: Value = serde_json::from_slice(&verified.payload)
+        .map_err(|_| OAuthError::invalid_grant("claim_token payload is not JSON"))?;
+    let Some(obj) = payload.as_object() else {
+        return Err(OAuthError::invalid_grant(
+            "claim_token payload must be a JSON object",
+        ));
+    };
+    let iss = obj.get("iss").and_then(Value::as_str);
+    if iss != Some(config.issuer.as_str()) {
+        return Err(OAuthError::invalid_grant(
+            "claim_token issuer does not match this realm",
+        ));
+    }
+    let now = Utc::now().timestamp();
+    let leeway = config.clock_leeway().num_seconds();
+    let Some(exp) = obj.get("exp").and_then(Value::as_i64) else {
+        return Err(OAuthError::invalid_grant("claim_token has no exp claim"));
+    };
+    if exp <= now - leeway {
+        return Err(OAuthError::invalid_grant("claim_token has expired"));
+    }
+    if let Some(nbf) = obj.get("nbf").and_then(Value::as_i64) {
+        if nbf > now + leeway {
+            return Err(OAuthError::invalid_grant("claim_token is not yet valid"));
+        }
+    }
+    let sub = obj.get("sub").and_then(Value::as_str);
+    if sub != Some(subject.id.to_string().as_str()) {
+        return Err(OAuthError::invalid_grant(
+            "claim_token subject does not match the requesting party",
+        ));
+    }
+    let mut pushed = BTreeMap::new();
+    let mut verified_map = Map::new();
+    for (key, value) in obj {
+        if is_disallowed_pushed_claim(key) {
+            continue;
+        }
+        if pushed.len() >= MAX_PUSHED_CLAIMS {
+            break;
+        }
+        if let Ok(values) = normalize_claim_values(key, value) {
+            if values.iter().all(|v| v.len() <= MAX_CLAIM_VALUE_LEN) {
+                pushed.insert(key.clone(), values);
+                verified_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    validate_pushed_claims_map(&pushed)?;
+    Ok((pushed, verified_map))
+}
+
+async fn mint_pct(
+    state: &HekatekeyState,
+    realm: &Realm,
+    client: &AuthenticatedClient,
+    published: &str,
+    subject: &Subject,
+    claims: &BTreeMap<String, Vec<String>>,
+) -> Result<String, OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
+    let now = Utc::now().timestamp();
+    let payload = PctPayload {
+        iss: config.issuer.clone(),
+        aud: published.to_string(),
+        azp: client.client.client_id.clone(),
+        sub: subject.id,
+        org_id: realm.org_id,
+        iat: now,
+        exp: now + PCT_TTL,
+        jti: Uuid::now_v7().to_string(),
+        claims: claims.clone(),
+    };
+    state
+        .tokens
+        .sign(config.access_token_alg(), Some(PCT_TYP), &payload)
+        .await
+        .map_err(|e| OAuthError::server("signing persisted claims token", e))
+}
+
+async fn accept_pct(
+    state: &HekatekeyState,
+    realm: &Realm,
+    client: &AuthenticatedClient,
+    published: &str,
+    subject: &Subject,
+    raw: &str,
+) -> Result<BTreeMap<String, Vec<String>>, OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
+    let jwks = state
+        .tokens
+        .jwks()
+        .await
+        .map_err(|e| OAuthError::server("reading the signing keys", e))?;
+    let verified = hekatekey_identity::token::verify_jws_with_pqc(
+        raw,
+        jwks.as_ref(),
+        config.settings.pqc_only,
+    )
+    .map_err(|_| OAuthError::invalid_grant("pct signature is not valid"))?;
+    if !verified
+        .typ
+        .as_deref()
+        .is_some_and(|typ| typ_matches(typ, PCT_TYP))
+    {
+        return Err(OAuthError::invalid_grant("pct has the wrong typ"));
+    }
+    let payload: PctPayload = serde_json::from_slice(&verified.payload)
+        .map_err(|_| OAuthError::invalid_grant("pct payload is not readable"))?;
+    if payload.iss != config.issuer || payload.org_id != realm.org_id {
+        return Err(OAuthError::invalid_grant("pct belongs to another realm"));
+    }
+    if payload.aud != published || payload.azp != client.client.client_id {
+        return Err(OAuthError::invalid_grant(
+            "pct was issued for another client",
+        ));
+    }
+    if payload.sub != subject.id {
+        return Err(OAuthError::invalid_grant("pct belongs to another subject"));
+    }
+    let now = Utc::now().timestamp();
+    if payload.exp <= now
+        || payload.iat > now + 60
+        || payload.exp.saturating_sub(payload.iat) > PCT_TTL
+    {
+        return Err(OAuthError::invalid_grant("pct has expired"));
+    }
+    validate_pushed_claims_map(&payload.claims)?;
+    Ok(payload.claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_rpt(
+    state: &HekatekeyState,
+    realm: &Realm,
+    store: &dyn AuthorizationServicesStore,
+    client: &AuthenticatedClient,
+    published: &str,
+    subject: &Subject,
+    settings: &Settings,
+    raw_rpt: &str,
+) -> Result<Vec<PermissionEntry>, OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
+    let claims = state
+        .tokens
+        .verify_any_audience(&config, raw_rpt)
+        .await
+        .map_err(|_| OAuthError::invalid_grant("rpt is not valid"))?;
+    let jti = Uuid::parse_str(&claims.jti)
+        .map_err(|_| OAuthError::invalid_grant("rpt has an invalid jti"))?;
+    if state
+        .tokens
+        .refresh
+        .is_denied(jti)
+        .await
+        .map_err(|e| OAuthError::server("checking rpt revocation", e))?
+    {
+        return Err(OAuthError::invalid_grant("rpt has been revoked"));
+    }
+    let user_for_access = (subject.kind == TokenSubjectKind::User).then_some(subject.id);
+    let access = state
+        .storage
+        .admin
+        .access_state(user_for_access, realm.org_id)
+        .await
+        .map_err(|e| OAuthError::server("checking rpt access state", e))?;
+    if access.is_blocked() || access.is_stale(issued_at(claims.iat)) {
+        return Err(OAuthError::invalid_grant("rpt is no longer valid"));
+    }
+    if claims.org_id != realm.org_id || claims.iss != config.issuer {
+        return Err(OAuthError::invalid_grant("rpt belongs to another realm"));
+    }
+    let aud_ok = claims.aud.contains(published) || claims.aud.contains(&client.client.client_id);
+    let client_ok = claims.client_id == client.client.client_id || claims.client_id == published;
+    if !aud_ok || !client_ok {
+        return Err(OAuthError::invalid_grant(
+            "rpt was issued for another resource server",
+        ));
+    }
+    if claims.subject_uuid() != Some(subject.id) || claims.kind != subject.kind {
+        return Err(OAuthError::invalid_grant("rpt belongs to another subject"));
+    }
+    if claims.act.is_some() || claims.agent_id.is_some() || claims.may_act.is_some() {
+        return Err(OAuthError::invalid_grant("rpt cannot be a delegated token"));
+    }
+    let Some(perms) = claims
+        .extra
+        .get("authorization")
+        .and_then(|a| a.get("permissions"))
+        .and_then(Value::as_array)
+    else {
+        return Err(OAuthError::invalid_grant(
+            "rpt does not contain authorization permissions",
+        ));
+    };
+    if perms.len() > MAX_PERMISSIONS_LIMIT {
+        return Err(OAuthError::invalid_grant(
+            "rpt exceeds maximum permission count",
+        ));
+    }
+    let mut parsed = Vec::with_capacity(perms.len());
+    let mut ids = Vec::with_capacity(perms.len());
+    for item in perms {
+        let Some(obj) = item.as_object() else {
+            return Err(OAuthError::invalid_grant("malformed permission in rpt"));
+        };
+        let Some(rsid_raw) = obj.get("rsid").and_then(Value::as_str) else {
+            return Err(OAuthError::invalid_grant("permission in rpt missing rsid"));
+        };
+        let rsid = Uuid::parse_str(rsid_raw)
+            .map_err(|_| OAuthError::invalid_grant("invalid rsid in rpt"))?;
+        let mut scopes = BTreeSet::new();
+        if let Some(arr) = obj.get("scopes").and_then(Value::as_array) {
+            for s in arr {
+                let Some(name) = s.as_str() else {
+                    return Err(OAuthError::invalid_grant("invalid scope entry in rpt"));
+                };
+                scopes.insert(name.to_string());
+            }
+        }
+        let mut perm_claims = BTreeMap::new();
+        if let Some(claim_obj) = obj.get("claims").and_then(Value::as_object) {
+            for (k, v) in claim_obj {
+                if is_disallowed_pushed_claim(k) {
+                    return Err(OAuthError::invalid_grant("invalid claim key in rpt"));
+                }
+                let vals = normalize_claim_values(k, v)
+                    .map_err(|_| OAuthError::invalid_grant("invalid claim value in rpt"))?;
+                perm_claims.insert(k.clone(), vals);
+            }
+            validate_pushed_claims_map(&perm_claims)
+                .map_err(|_| OAuthError::invalid_grant("invalid claims in rpt"))?;
+        }
+        ids.push(rsid);
+        parsed.push((rsid, scopes, perm_claims));
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Re-read carried-over resources so deleted resources and removed scopes are dropped.
+    let Some((fresh_settings, found)) = store
+        .read(
+            &client.client.client_id,
+            &[ResourceQuery {
+                ids: Some(ids),
+                max: Some(MAX_PERMISSIONS_LIMIT as i64),
+                ..ResourceQuery::default()
+            }],
+        )
+        .await
+        .map_err(|e| OAuthError::server("reading resources for rpt upgrade", e))?
+    else {
+        return Err(OAuthError::unauthorized_client(
+            "this client is not a resource server",
+        ));
+    };
+    let _ = settings;
+    let live: HashMap<Uuid, Resource> = found
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
+    let mut entries = Vec::with_capacity(parsed.len());
+    for (rsid, scopes, perm_claims) in parsed {
+        let Some(resource) = live.get(&rsid) else {
+            continue;
+        };
+        let valid_scopes: BTreeSet<String> = scopes
+            .into_iter()
+            .filter(|name| {
+                fresh_settings
+                    .scopes
+                    .iter()
+                    .find(|s| s.name == *name)
+                    .is_some_and(|s| resource.scopes.contains(&s.id))
+            })
+            .collect();
+        entries.push(PermissionEntry {
+            id: resource.id,
+            name: resource.name.clone(),
+            scopes: valid_scopes,
+            claims: perm_claims,
+        });
+    }
+    Ok(entries)
+}
+
+async fn record_permission_requests(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    client_id: &str,
+    subject_id: Uuid,
+    decisions: &[Judged],
+) -> Result<(), OAuthError> {
+    let now = Utc::now().timestamp();
+    let expires_at = chrono::DateTime::from_timestamp(now + REQUEST_SUBMITTED_TTL, 0)
+        .ok_or_else(|| OAuthError::invalid_request("invalid request expiry"))?;
+    let scope = format!("uma-request:{org_id}:{client_id}");
+    for decision in decisions
+        .iter()
+        .filter(|d| !d.permitted && d.owner_managed_access)
+    {
+        let key = format!("{}:{subject_id}", decision.id);
+        let _ = state
+            .storage
+            .jwt_replay
+            .record(&scope, &key, expires_at)
+            .await
+            .map_err(|e| OAuthError::server("recording permission request", e))?;
+    }
+    Ok(())
 }
 
 fn response_mode(raw: Option<&str>) -> Result<Mode, OAuthError> {
@@ -1297,25 +2282,16 @@ fn response_mode(raw: Option<&str>) -> Result<Mode, OAuthError> {
     }
 }
 
-fn reject_unsupported(request: &TokenRequest) -> Result<(), OAuthError> {
-    let filled = |value: &Option<String>| value.as_deref().is_some_and(|text| !text.is_empty());
-    if filled(&request.claim_token)
-        || filled(&request.claim_token_format)
-        || filled(&request.pct)
-        || filled(&request.rpt)
-        || filled(&request.permission_resource_format)
-        || filled(&request.permission_resource_matching_uri)
-        || request.submit_request.as_deref() == Some("true")
-    {
-        return Err(OAuthError::invalid_request(
-            "claim_token, submit_request, pct, rpt and permission resource matching are not supported",
-        ));
-    }
-    Ok(())
-}
-
 fn not_authorized() -> OAuthError {
     OAuthError::new(StatusCode::FORBIDDEN, "access_denied", "not_authorized")
+}
+
+fn request_submitted() -> OAuthError {
+    OAuthError::new(
+        StatusCode::FORBIDDEN,
+        "request_submitted",
+        "a permission request has been submitted for the requested resource",
+    )
 }
 
 fn invalid_resource() -> OAuthError {
@@ -1817,4 +2793,100 @@ fn missing() -> Response {
         StatusCode::NOT_FOUND,
         json!({ "error": "not_found", "error_description": "no such endpoint" }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pushed_claims_decode_normalize_and_reject_reserved_and_oversized() {
+        let valid = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "department": ["engineering", "security"],
+                "tier": "gold",
+                "level": 3,
+                "active": true
+            }))
+            .unwrap(),
+        );
+        let parsed = parse_pushed_claims_token(&valid).expect("valid pushed claims");
+        assert_eq!(parsed["department"], vec!["engineering", "security"]);
+        assert_eq!(parsed["tier"], vec!["gold"]);
+        assert_eq!(parsed["level"], vec!["3"]);
+        assert_eq!(parsed["active"], vec!["true"]);
+
+        // Reserved context (`kc.*`) and JWT identity claims must be rejected.
+        for bad_key in [
+            "kc.time.date_time",
+            "kc.client.id",
+            "sub",
+            "iss",
+            "role",
+            "groups",
+            "authorization",
+        ] {
+            let encoded = URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&json!({ bad_key: ["forged"] })).unwrap());
+            assert!(
+                parse_pushed_claims_token(&encoded).is_err(),
+                "{bad_key} must be rejected"
+            );
+        }
+
+        // Oversized value rejected.
+        let huge = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({ "note": "a".repeat(MAX_CLAIM_VALUE_LEN + 1) })).unwrap(),
+        );
+        assert!(parse_pushed_claims_token(&huge).is_err());
+
+        // Non-object JSON rejected.
+        let arr = URL_SAFE_NO_PAD.encode(b"[\"a\"]");
+        assert!(parse_pushed_claims_token(&arr).is_err());
+    }
+
+    #[test]
+    fn merge_permissions_unions_scopes_claims_and_honors_limit_and_rsname() {
+        let r1 = Uuid::now_v7();
+        let r2 = Uuid::now_v7();
+        let prior = vec![PermissionEntry {
+            id: r1,
+            name: "Orders".into(),
+            scopes: BTreeSet::from(["read".into()]),
+            claims: BTreeMap::from([("region".into(), vec!["br".into()])]),
+        }];
+        let d1 = Judged {
+            id: r1,
+            name: "Orders".into(),
+            scopes: vec!["write".into()],
+            permitted: true,
+            owner_managed_access: false,
+        };
+        let d2 = Judged {
+            id: r2,
+            name: "Invoices".into(),
+            scopes: vec!["read".into()],
+            permitted: true,
+            owner_managed_access: false,
+        };
+        let pushed = BTreeMap::from([("tier".into(), vec!["vip".into()])]);
+        let merged = merge_permissions(prior, &[&d1, &d2], &pushed, None).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0].scopes,
+            BTreeSet::from(["read".to_string(), "write".to_string()])
+        );
+        assert_eq!(merged[0].claims["region"], vec!["br"]);
+        assert_eq!(merged[0].claims["tier"], vec!["vip"]);
+
+        let with_name = permission_entry_json(&merged[0], true);
+        assert_eq!(with_name["rsname"], json!("Orders"));
+        assert_eq!(with_name["claims"]["tier"], json!(["vip"]));
+
+        let without_name = permission_entry_json(&merged[0], false);
+        assert!(without_name.get("rsname").is_none());
+
+        let limited = merge_permissions(Vec::new(), &[&d1, &d2], &pushed, Some(1)).unwrap();
+        assert_eq!(limited.len(), 1);
+    }
 }

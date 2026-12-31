@@ -261,17 +261,25 @@ pub struct TokenRequest {
     pub ticket: Option<String>,
     /// UMA 2.0: `decision`, `permissions` or `jwt`.
     pub response_mode: Option<String>,
-    /// Pushed claims. Refused until a later release.
+    /// UMA 2.0 pushed claims or verified ID token (`claim_token_format` required).
     pub claim_token: Option<String>,
+    /// UMA 2.0 claim token format (`urn:ietf:params:oauth:token-type:jwt` or
+    /// `https://openid.net/specs/openid-connect-core-1_0.html#IDToken`).
     pub claim_token_format: Option<String>,
-    /// `true` asks only to file the permission request. Refused.
+    /// UMA 2.0: `true` submits a permission request on denied `ownerManagedAccess` resources.
     pub submit_request: Option<String>,
-    /// Persisted claims token. Refused.
+    /// UMA 2.0 Persisted Claims Token returned by an earlier grant with `claim_token`.
     pub pct: Option<String>,
-    /// An existing requesting party token. Refused; the grant mints a new one.
+    /// UMA 2.0 existing Requesting Party Token to upgrade with newly granted permissions.
     pub rpt: Option<String>,
+    /// UMA 2.0: `id` (default) or `uri` for resolving `permission` resource identifiers.
     pub permission_resource_format: Option<String>,
+    /// UMA 2.0: `true` enables wildcard/template URI matching when `permission_resource_format=uri`.
     pub permission_resource_matching_uri: Option<String>,
+    /// UMA 2.0: `true` (default) or `false` to control `rsname` inclusion in permissions.
+    pub response_include_resource_name: Option<String>,
+    /// UMA 2.0: maximum number of permissions returned in `permissions` or RPT responses.
+    pub response_permissions_limit: Option<String>,
     /// UMA 2.0 permissions (repeatable). Filled from the form.
     #[serde(skip_deserializing)]
     pub permission: Vec<String>,

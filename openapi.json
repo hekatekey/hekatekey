@@ -17060,13 +17060,14 @@
               "string",
               "null"
             ],
-            "description": "Pushed claims. Refused until a later release."
+            "description": "UMA 2.0 pushed claims or verified ID token (`claim_token_format` required)."
           },
           "claim_token_format": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "UMA 2.0 claim token format (`urn:ietf:params:oauth:token-type:jwt` or\n`https://openid.net/specs/openid-connect-core-1_0.html#IDToken`)."
           },
           "client_assertion": {
             "type": [
@@ -17140,19 +17141,21 @@
               "string",
               "null"
             ],
-            "description": "Persisted claims token. Refused."
+            "description": "UMA 2.0 Persisted Claims Token returned by an earlier grant with `claim_token`."
           },
           "permission_resource_format": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "UMA 2.0: `id` (default) or `uri` for resolving `permission` resource identifiers."
           },
           "permission_resource_matching_uri": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "UMA 2.0: `true` enables wildcard/template URI matching when `permission_resource_format=uri`."
           },
           "redirect_uri": {
             "type": [
@@ -17181,6 +17184,13 @@
               "null"
             ]
           },
+          "response_include_resource_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UMA 2.0: `true` (default) or `false` to control `rsname` inclusion in permissions."
+          },
           "response_mode": {
             "type": [
               "string",
@@ -17188,12 +17198,19 @@
             ],
             "description": "UMA 2.0: `decision`, `permissions` or `jwt`."
           },
+          "response_permissions_limit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UMA 2.0: maximum number of permissions returned in `permissions` or RPT responses."
+          },
           "rpt": {
             "type": [
               "string",
               "null"
             ],
-            "description": "An existing requesting party token. Refused; the grant mints a new one."
+            "description": "UMA 2.0 existing Requesting Party Token to upgrade with newly granted permissions."
           },
           "scope": {
             "type": [
@@ -17220,7 +17237,7 @@
               "string",
               "null"
             ],
-            "description": "`true` asks only to file the permission request. Refused."
+            "description": "UMA 2.0: `true` submits a permission request on denied `ownerManagedAccess` resources."
           },
           "ticket": {
             "type": [
