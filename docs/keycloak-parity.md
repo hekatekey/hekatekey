@@ -22,15 +22,17 @@ working client flow cannot hide a missing server or embedded-console feature.
 | Native iOS, iPadOS and Android | [Mobile](keycloak-parity/mobile.md) | No |
 | Postgres, MongoDB, Firestore and DynamoDB adapters | [Storage backends](keycloak-parity/storage-backends.md) | No |
 
-## Core feature matrix| Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
+## Core feature matrix
+
+| Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 65 | 28 | 63 | 66 | 2 | 43 | 84 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 48 | 9 | 107 | 58 | 19 | 77 | 69 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 65 | 28 | 65 | 64 | 2 | 43 | 84 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 49 | 9 | 109 | 55 | 19 | 76 | 69 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 31 | 17 | 57 | 72 | 18 | 76 | 35 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 30 | 21 | 63 | 70 | 19 | 42 | 72 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 21 | 12 | 36 | 54 | 18 | 40 | 32 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 33 | 21 | 63 | 67 | 17 | 42 | 71 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 30 | 12 | 34 | 47 | 9 | 40 | 32 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 72 | 67 | 3 | 81 | 55 |
-| **Total** | 1119 | 209 | 125 | 397 | 388 | 79 | 359 | 347 |
+| **Total** | 1119 | 222 | 125 | 400 | 372 | 68 | 358 | 346 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,

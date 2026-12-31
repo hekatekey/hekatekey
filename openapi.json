@@ -10,7 +10,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.2"
+    "version": "0.3.0"
   },
   "paths": {
     "/.well-known/jwks.json": {
@@ -16917,6 +16917,19 @@
             ],
             "description": "RFC 9396 §6.2: a JSON array narrowing the granted authorization\ndetails (authorization code, device code, CIBA and refresh token\ngrants, and token exchange)."
           },
+          "claim_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pushed claims. Refused until a later release."
+          },
+          "claim_token_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "client_assertion": {
             "type": [
               "string",
@@ -16984,6 +16997,25 @@
               "null"
             ]
           },
+          "pct": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Persisted claims token. Refused."
+          },
+          "permission_resource_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission_resource_matching_uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "redirect_uri": {
             "type": [
               "string",
@@ -17011,6 +17043,20 @@
               "null"
             ]
           },
+          "response_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UMA 2.0: `decision`, `permissions` or `jwt`."
+          },
+          "rpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An existing requesting party token. Refused; the grant mints a new one."
+          },
           "scope": {
             "type": [
               "string",
@@ -17030,6 +17076,20 @@
               "string",
               "null"
             ]
+          },
+          "submit_request": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`true` asks only to file the permission request. Refused."
+          },
+          "ticket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "UMA 2.0 permission ticket."
           },
           "totp": {
             "type": [

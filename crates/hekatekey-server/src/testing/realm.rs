@@ -211,6 +211,18 @@ impl World {
         sqlx::query_scalar(sql).fetch_one(&self.pool).await.unwrap()
     }
 
+    /// Sign `claims` with this realm's key. `typ` is the JOSE header type.
+    pub async fn sign(&self, typ: Option<&str>, claims: &Value) -> String {
+        let org = self.owner.org.parse().unwrap();
+        let settings = self.app.state.org_settings(org).await.unwrap();
+        self.app
+            .state
+            .tokens
+            .sign(settings.tokens.signing_algorithm, typ, claims)
+            .await
+            .unwrap()
+    }
+
     pub async fn done(self) {
         self.db.cleanup().await;
     }

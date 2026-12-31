@@ -68,8 +68,12 @@ fn main() -> ExitCode {
     // inbound TLS connection.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args = cli::Cli::parse();
+    // Use an 8 MiB worker stack (virtual memory, paged on demand) so deep
+    // Axum + OAuth/Keycloak + storage SDK async frames never overflow worker
+    // stacks in debug or production builds.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
         .build()
     {
         Ok(runtime) => runtime,

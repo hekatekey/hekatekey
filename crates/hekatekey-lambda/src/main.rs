@@ -50,11 +50,11 @@ fn main() -> Result<(), Error> {
     let level = std::env::var("HEKATEKEY_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
     init_tracing(&level);
 
-    // Use a 4 MiB worker stack (virtual memory, only paged as used) so deep
+    // Use an 8 MiB worker stack (virtual memory, only paged as used) so deep
     // Axum + Keycloak + AWS SDK async stacks always have generous headroom.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(4 * 1024 * 1024)
+        .thread_stack_size(8 * 1024 * 1024)
         .build()
         .map_err(Error::from)?;
 

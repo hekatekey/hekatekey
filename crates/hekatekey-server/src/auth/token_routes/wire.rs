@@ -257,6 +257,24 @@ pub struct TokenRequest {
     /// RFC 8693 audiences (repeatable).
     #[serde(skip_deserializing)]
     pub audience: Vec<String>,
+    /// UMA 2.0 permission ticket.
+    pub ticket: Option<String>,
+    /// UMA 2.0: `decision`, `permissions` or `jwt`.
+    pub response_mode: Option<String>,
+    /// Pushed claims. Refused until a later release.
+    pub claim_token: Option<String>,
+    pub claim_token_format: Option<String>,
+    /// `true` asks only to file the permission request. Refused.
+    pub submit_request: Option<String>,
+    /// Persisted claims token. Refused.
+    pub pct: Option<String>,
+    /// An existing requesting party token. Refused; the grant mints a new one.
+    pub rpt: Option<String>,
+    pub permission_resource_format: Option<String>,
+    pub permission_resource_matching_uri: Option<String>,
+    /// UMA 2.0 permissions (repeatable). Filled from the form.
+    #[serde(skip_deserializing)]
+    pub permission: Vec<String>,
     /// The request's TLS client certificate (RFC 8705), filled by the
     /// endpoint from the connection, never from the form.
     #[serde(skip)]

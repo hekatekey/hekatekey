@@ -310,6 +310,13 @@ async fn serve(
             }
             return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
         }
+        let uma = tail.trim_end_matches('/');
+        if uma == "/.well-known/uma2-configuration"
+            || uma == "/authz/protection"
+            || uma.starts_with("/authz/protection/")
+        {
+            return super::uma::serve(&state, &realm, &issuer, &tail, request).await;
+        }
         let Some(route) = route_for(&tail) else {
             return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
         };

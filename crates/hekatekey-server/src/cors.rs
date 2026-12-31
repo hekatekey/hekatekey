@@ -117,7 +117,11 @@ fn kind(path: &str) -> Option<Kind> {
         }
         _ => {}
     }
-    let metadata = ["openid-configuration", "oauth-authorization-server"];
+    let metadata = [
+        "openid-configuration",
+        "oauth-authorization-server",
+        "uma2-configuration",
+    ];
     let well_known = metadata.iter().any(|doc| {
         path.starts_with(&format!("/.well-known/{doc}"))
             || path.ends_with(&format!("/.well-known/{doc}"))
@@ -519,6 +523,10 @@ mod tests {
         );
         assert_eq!(
             kind("/tenant/.well-known/openid-configuration"),
+            Some(Kind::Public)
+        );
+        assert_eq!(
+            kind("/realms/acme/.well-known/uma2-configuration"),
             Some(Kind::Public)
         );
         assert_eq!(kind("/.well-known/jwks.json"), Some(Kind::Public));
