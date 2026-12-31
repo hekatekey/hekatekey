@@ -14,12 +14,17 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use std::collections::HashMap;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
 use hekatekey_identity::saml::NAMEID_FORMAT_EMAIL;
-use hekatekey_server::testing::oidc::{signup, Authorize, Browser, PASSWORD};
+use hekatekey_server::testing::oauth::now;
+use hekatekey_server::testing::oidc::{
+    query_params, signup, Authorize, Browser, Landing, PASSWORD,
+};
 use hekatekey_server::testing::realm::{world, world_reaching, REDIRECT};
 use hekatekey_server::testing::saml::{SamlRealm, Sp, CLIENTS};
 use hekatekey_server::testing::scim::{bearer, send};
@@ -106,7 +111,8 @@ async fn saml_user_session_note_mapper_and_client_protocol_mappers_crud() {
         .unwrap()
         .to_string();
 
-    // 3. Duplicate mapper name returns 409 Conflict; unsupported mapper returns 400.
+    // 3. Duplicate mapper name OR colliding mapper id returns 409 Conflict;
+    //    unsupported mapper returns 400.
     let dup = realm
         .call(
             "POST",
@@ -123,6 +129,49 @@ async fn saml_user_session_note_mapper_and_client_protocol_mappers_crud() {
         )
         .await;
     assert_eq!(dup.status, 409, "{}", dup.text);
+
+    let dup_id = realm
+        .call(
+            "POST",
+            &format!("{mappers_base}/models"),
+            json!({
+                "id": client_note_id,
+                "name": "different-name-same-id",
+                "protocol": "saml",
+                "protocolMapper": "saml-user-session-note-mapper",
+                "config": {
+                    "user.session.note": "clientId",
+                    "attribute.name": "dup_id"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(dup_id.status, 409, "{}", dup_id.text);
+
+    let shared_batch_id = uuid::Uuid::now_v7().to_string();
+    let dup_batch_id = realm
+        .call(
+            "POST",
+            &format!("{mappers_base}/add-models"),
+            json!([
+                {
+                    "id": shared_batch_id,
+                    "name": "batch-a",
+                    "protocol": "saml",
+                    "protocolMapper": "saml-user-session-note-mapper",
+                    "config": { "user.session.note": "clientId", "attribute.name": "a" }
+                },
+                {
+                    "id": shared_batch_id,
+                    "name": "batch-b",
+                    "protocol": "saml",
+                    "protocolMapper": "saml-user-session-note-mapper",
+                    "config": { "user.session.note": "sessionId", "attribute.name": "b" }
+                }
+            ]),
+        )
+        .await;
+    assert_eq!(dup_batch_id.status, 409, "{}", dup_batch_id.text);
 
     let bad_mapper = realm
         .call(
@@ -372,7 +421,8 @@ async fn organization_identity_first_alias_auto_redirect_and_requires_membership
     let jwk = key.public_jwk("k1").unwrap();
     up.set("/jwks", Route::json(&json!({ "keys": [jwk] })));
 
-    // Create two enabled OIDC providers.
+    // Create two enabled OIDC providers (trustEmail enabled on idp-first so
+    // an active organization member completes broker login seamlessly).
     for alias in ["idp-first", "idp-preferred"] {
         let resp = world
             .admin(
@@ -383,6 +433,7 @@ async fn organization_identity_first_alias_auto_redirect_and_requires_membership
                     "displayName": format!("Provider {alias}"),
                     "providerId": "oidc",
                     "enabled": true,
+                    "trustEmail": true,
                     "config": {
                         "issuer": up.url(""),
                         "authorizationUrl": up.url(&format!("/{alias}/authorize")),
@@ -635,97 +686,167 @@ async fn organization_identity_first_alias_auto_redirect_and_requires_membership
     .await;
     assert_eq!(cross_user.status, 201, "{}", cross_user.text);
 
-    // Member redirects to idp-first.
-    let member_redirect = browser
-        .get(&auth_with_hint("member@members.example.test"))
-        .await;
-    assert_eq!(member_redirect.status, 303, "{}", member_redirect.body);
-    assert!(
-        member_redirect
-            .location()
-            .unwrap()
-            .contains("/broker/idp-first/login"),
-        "member must redirect to idp-first, got {:?}",
-        member_redirect.location()
+    // Member, non-member, unknown email, and other-realm user MUST all receive
+    // the exact same first HTTP response (303 redirect to idp-first) during
+    // discovery so `requiresUserMembership` never leaks membership status.
+    for email in [
+        "member@members.example.test",
+        "outsider@members.example.test",
+        "unknown@members.example.test",
+        "cross@members.example.test",
+    ] {
+        let hop = browser.get(&auth_with_hint(email)).await;
+        assert_eq!(hop.status, 303, "{email}: {}", hop.body);
+        assert!(
+            hop.location().unwrap().contains("/broker/idp-first/login"),
+            "{email} must receive identical redirect to idp-first, got {:?}",
+            hop.location()
+        );
+    }
+
+    // Hosted /login SSO discovery also returns identical redirect for member and non-member.
+    for email in [
+        "outsider@members.example.test",
+        "member@members.example.test",
+    ] {
+        let (landing, _) = world.authorize(&browser, "openid").await;
+        let login = landing.page();
+        let csrf = login.attr("input[name=csrf]", "value").unwrap();
+        let interaction = login.attr("input[name=interaction]", "value").unwrap();
+        let discover = browser
+            .post_form(
+                "/realms/acme/login",
+                &[
+                    ("csrf".into(), csrf),
+                    ("interaction".into(), interaction),
+                    ("email".into(), email.into()),
+                    ("discover".into(), "1".into()),
+                ],
+            )
+            .await;
+        assert_eq!(discover.status, 303, "{email}: {}", discover.body);
+        assert!(
+            discover
+                .location()
+                .unwrap()
+                .contains("/broker/idp-first/login"),
+            "{email} SSO discover must redirect identically to idp-first, got {:?}",
+            discover.location()
+        );
+    }
+
+    // Post-authentication enforcement: complete the upstream IdP callback for
+    // member, non-member, unknown email, and cross-realm user.
+    let finish_broker_callback = |sub: &str, email: &str| {
+        let up = &up;
+        let key = &key;
+        let auth_url = auth_with_hint(email);
+        let app = &world.app;
+        let sub = sub.to_string();
+        let email = email.to_string();
+        async move {
+            let b = Browser::new(app);
+            let hop1 = b.get(&auth_url).await;
+            assert_eq!(hop1.status, 303, "{}", hop1.body);
+            let hop2 = b.get(&hop1.location().unwrap()).await;
+            assert_eq!(hop2.status, 303, "{}", hop2.body);
+            let up_url = hop2.location().unwrap();
+            let asked: HashMap<String, String> = query_params(&up_url).into_iter().collect();
+            let id_token = key
+                .sign(
+                    &json!({ "kid": "k1" }),
+                    &json!({
+                        "iss": up.url(""),
+                        "aud": "org-client",
+                        "sub": sub,
+                        "email": email,
+                        "email_verified": true,
+                        "nonce": asked["nonce"],
+                        "iat": now(),
+                        "exp": now() + 300,
+                    }),
+                )
+                .unwrap();
+            up.set(
+                "/token",
+                Route::json(&json!({ "access_token": "at", "id_token": id_token })),
+            );
+            let cb = format!(
+                "{}?code=auth-code&state={}",
+                asked["redirect_uri"], asked["state"]
+            );
+            let resp = b.get(&cb).await;
+            (b, resp)
+        }
+    };
+
+    // Active organization member completes broker sign-in and receives an OAuth code.
+    let (member_browser, mut member_page) =
+        finish_broker_callback("sub-member", "member@members.example.test").await;
+    let mut got_code = false;
+    for _ in 0..6 {
+        if member_page.status == 303 {
+            let next = member_page.location().unwrap();
+            if next.starts_with(REDIRECT) {
+                let params: HashMap<String, String> = query_params(&next).into_iter().collect();
+                assert!(params.contains_key("code"), "redirect without code: {next}");
+                got_code = true;
+                break;
+            }
+            member_page = member_browser.get(&next).await;
+            continue;
+        }
+        if member_page.has("button#consent-approve") {
+            match member_browser.approve(&member_page).await {
+                Landing::Page(next) => {
+                    member_page = next;
+                    continue;
+                }
+                other => {
+                    assert!(other.param("code").is_some());
+                    got_code = true;
+                    break;
+                }
+            }
+        }
+        panic!(
+            "unexpected status {} for member: {}",
+            member_page.status, member_page.body
+        );
+    }
+    assert!(got_code, "active organization member must complete sign-in");
+
+    // Non-member, unknown email, and cross-realm user are all refused fail-closed
+    // with the identical generic 403 error and zero JIT account creation.
+    let (_, outsider_resp) =
+        finish_broker_callback("sub-outsider", "outsider@members.example.test").await;
+    assert_eq!(outsider_resp.status, 403, "{}", outsider_resp.body);
+
+    let (_, unknown_resp) =
+        finish_broker_callback("sub-unknown", "unknown@members.example.test").await;
+    assert_eq!(unknown_resp.status, 403, "{}", unknown_resp.body);
+    assert_eq!(
+        outsider_resp.body, unknown_resp.body,
+        "non-member and unknown user must receive identical refusal body"
     );
 
-    // Outsider in the same realm does NOT redirect (lands on /login).
-    let outsider_hop = browser
-        .get(&auth_with_hint("outsider@members.example.test"))
-        .await;
-    assert_eq!(outsider_hop.status, 303, "{}", outsider_hop.body);
-    assert!(
-        outsider_hop
-            .location()
-            .unwrap()
-            .contains("/login?interaction="),
-        "non-member must not redirect to org IdP, got {:?}",
-        outsider_hop.location()
-    );
+    let (_, cross_resp) = finish_broker_callback("sub-cross", "cross@members.example.test").await;
+    assert_eq!(cross_resp.status, 403, "{}", cross_resp.body);
+    assert_eq!(outsider_resp.body, cross_resp.body);
 
-    // User in another realm does NOT redirect.
-    let cross_hop = browser
-        .get(&auth_with_hint("cross@members.example.test"))
-        .await;
-    assert_eq!(cross_hop.status, 303, "{}", cross_hop.body);
-    assert!(
-        cross_hop
-            .location()
-            .unwrap()
-            .contains("/login?interaction="),
-        "other-realm user must not redirect to org IdP, got {:?}",
-        cross_hop.location()
-    );
-
-    // Hosted /login SSO discovery respects requiresUserMembership too.
-    let login_page = browser.get(&outsider_hop.location().unwrap()).await;
-    let csrf = login_page.attr("input[name=csrf]", "value").unwrap();
-    let interaction = login_page.attr("input[name=interaction]", "value").unwrap();
-    let outsider_discover = browser
-        .post_form(
-            "/realms/acme/login",
-            &[
-                ("csrf".into(), csrf),
-                ("interaction".into(), interaction),
-                ("email".into(), "outsider@members.example.test".into()),
-                ("discover".into(), "1".into()),
-            ],
+    // Confirm unknown user was NOT JIT-provisioned in the realm.
+    let unknown_lookup = world
+        .admin(
+            Method::GET,
+            "/users?email=unknown@members.example.test&exact=true",
+            Value::Null,
         )
         .await;
-    assert_eq!(outsider_discover.status, 303, "{}", outsider_discover.body);
-    assert!(
-        !outsider_discover
-            .location()
-            .unwrap()
-            .contains("/broker/idp-first/login"),
-        "non-member SSO discover must not redirect to org IdP"
-    );
-
-    let (fresh_landing, _) = world.authorize(&browser, "openid").await;
-    let fresh_login = fresh_landing.page();
-    let fresh_csrf = fresh_login.attr("input[name=csrf]", "value").unwrap();
-    let fresh_interaction = fresh_login
-        .attr("input[name=interaction]", "value")
-        .unwrap();
-    let member_discover = browser
-        .post_form(
-            "/realms/acme/login",
-            &[
-                ("csrf".into(), fresh_csrf),
-                ("interaction".into(), fresh_interaction),
-                ("email".into(), "member@members.example.test".into()),
-                ("discover".into(), "1".into()),
-            ],
-        )
-        .await;
-    assert_eq!(member_discover.status, 303, "{}", member_discover.body);
-    assert!(
-        member_discover
-            .location()
-            .unwrap()
-            .contains("/broker/idp-first/login"),
-        "member SSO discover must redirect to idp-first, got {:?}",
-        member_discover.location()
+    assert_eq!(unknown_lookup.status, 200, "{}", unknown_lookup.text);
+    assert_eq!(
+        unknown_lookup.body,
+        json!([]),
+        "refused non-member must not be JIT-provisioned"
     );
 
     world.done().await;
@@ -738,8 +859,8 @@ async fn identity_provider_instagram_preset_and_terraform_extra_config_roundtrip
         return;
     };
 
-    // 1. Create an Instagram social provider with non-restrictive Terraform metadata
-    //    keys and a credential-like unknown key (which must not be stored).
+    // 1. Create an Instagram social provider with allowlisted non-restrictive
+    //    Terraform metadata keys.
     let created = world
         .admin(
             Method::POST,
@@ -754,8 +875,7 @@ async fn identity_provider_instagram_preset_and_terraform_extra_config_roundtrip
                     "clientSecret": "ig-app-secret",
                     "guiOrder": "3",
                     "loginHint": "true",
-                    "disableUserInfo": "false",
-                    "customSecret": "must-never-be-stored-in-metadata"
+                    "disableUserInfo": "false"
                 }
             }),
         )
@@ -767,8 +887,8 @@ async fn identity_provider_instagram_preset_and_terraform_extra_config_roundtrip
         "expected X-Hekatekey-Without-Effect to name extra keys, got: {without_effect}"
     );
 
-    // 2. GET round-trips official Instagram endpoints, default scopes, and non-restrictive
-    //    metadata keys while excluding the credential-like unknown key.
+    // 2. GET round-trips official Instagram endpoints, default scopes, and
+    //    allowlisted non-restrictive metadata keys.
     let fetched = world
         .admin(
             Method::GET,
@@ -798,11 +918,6 @@ async fn identity_provider_instagram_preset_and_terraform_extra_config_roundtrip
     assert_eq!(fetched.body["config"]["guiOrder"], "3");
     assert_eq!(fetched.body["config"]["loginHint"], "true");
     assert_eq!(fetched.body["config"]["disableUserInfo"], "false");
-    assert!(
-        fetched.body["config"].get("customSecret").is_none(),
-        "credential-like unknown key must never be persisted: {}",
-        fetched.text
-    );
 
     // 3. PUT replaces extra_config cleanly so Terraform removals/updates converge.
     let mut updated_body = fetched.body.clone();
@@ -830,11 +945,18 @@ async fn identity_provider_instagram_preset_and_terraform_extra_config_roundtrip
     assert_eq!(after_put.body["config"]["guiOrder"], "5");
     assert!(after_put.body["config"].get("loginHint").is_none());
 
-    // 4. Restrictive unknown config keys are still strictly refused (400).
+    // 4. Restrictive AND credential-like unknown config keys are strictly refused (400)
+    //    and never persisted or echoed.
     for (key, value) in [
         ("hostedDomains", "corp.example.test"),
         ("kc.org.domain", "corp.example.test"),
         ("customFilter", ".*"),
+        ("apiKey", "sk-live-test-value"),
+        ("authToken", "tok-test-value"),
+        ("accessToken", "acc-test-value"),
+        ("credential", "cred-test-value"),
+        ("passwd", "pass-test-value"),
+        ("customSecret", "sec-test-value"),
     ] {
         let refused = world
             .admin(
@@ -853,7 +975,7 @@ async fn identity_provider_instagram_preset_and_terraform_extra_config_roundtrip
             .await;
         assert_eq!(
             refused.status, 400,
-            "restrictive key {key} must be refused: {}",
+            "disallowed key {key} must be refused: {}",
             refused.text
         );
     }

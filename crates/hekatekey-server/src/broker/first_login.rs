@@ -158,6 +158,18 @@ pub(crate) async fn maybe_pause(
         tokens,
         auth_time,
     } = pause;
+
+    // Enforce organization `requiresUserMembership` after upstream IdP
+    // authentication and before any linking, review step, or JIT provisioning.
+    crate::keycloak::admin::organizations::enforce_broker_membership_pre_resolve(
+        state,
+        org_id,
+        provider.id,
+        &provider.alias,
+        &verified.subject,
+        verified.email.as_deref(),
+    )
+    .await?;
     let voucher = Voucher {
         org_id,
         provider: provider.version(),

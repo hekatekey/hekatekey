@@ -1278,15 +1278,15 @@ fn redirectable_org_provider(org: &Value, enabled_aliases: &[String]) -> Option<
 /// domains and an enabled linked identity provider from `enabled_aliases`.
 ///
 /// Honors domain specificity (exact > longest wildcard > `ANY`),
-/// `identityProviderAlias`, `autoRedirect` (org-level and per-link), and
-/// `requiresUserMembership` (requiring `member_user_id` to belong to the
-/// organization's `members` list).
-fn match_org_provider(
-    orgs: &[Value],
-    enabled_aliases: &[String],
-    email: &str,
-    member_user_id: Option<Uuid>,
-) -> Option<String> {
+/// `identityProviderAlias`, and `autoRedirect` (org-level and per-link).
+///
+/// Deliberately does NOT check `requiresUserMembership` during discovery so
+/// the first HTTP response is identical for members, non-members, and unknown
+/// addresses (preventing membership enumeration). Membership is enforced
+/// fail-closed after upstream IdP authentication via
+/// [`enforce_broker_membership_pre_resolve`] and
+/// [`enforce_broker_membership_for_user`].
+fn match_org_provider(orgs: &[Value], enabled_aliases: &[String], email: &str) -> Option<String> {
     let domain = email_domain(email)?;
     let mut best_score: Option<usize> = None;
     let mut candidates: Vec<(&Value, usize)> = Vec::new();
@@ -1314,25 +1314,85 @@ fn match_org_provider(
         }
     }
     let winning_score = best_score?;
-    let member_str = member_user_id.map(|id| id.to_string());
     for (org, score) in candidates {
         if score != winning_score {
             continue;
         }
-        let Some(alias) = redirectable_org_provider(org, enabled_aliases) else {
-            continue;
-        };
-        if org_requires_membership(org) {
-            let is_member = member_str
-                .as_deref()
-                .is_some_and(|uid| member_ids(org).iter().any(|held| held == uid));
-            if !is_member {
-                continue;
-            }
+        if let Some(alias) = redirectable_org_provider(org, enabled_aliases) {
+            return Some(alias);
         }
-        return Some(alias);
     }
     None
+}
+
+/// Organizations linked to `provider_alias` whose `requiresUserMembership`
+/// policy governs an authenticated broker login with `email`.
+///
+/// Returns `Some(orgs)` when membership in at least one of those organizations
+/// is required; returns `None` when no `requiresUserMembership` policy applies.
+fn membership_governing_orgs<'a>(
+    orgs: &'a [Value],
+    provider_alias: &str,
+    email: Option<&str>,
+) -> Option<Vec<&'a Value>> {
+    let linked: Vec<&Value> = orgs
+        .iter()
+        .filter(|org| {
+            org.get("enabled").and_then(Value::as_bool) != Some(false)
+                && provider_ids(org)
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(provider_alias))
+        })
+        .collect();
+    if linked.is_empty() {
+        return None;
+    }
+
+    if let Some(domain) = email.and_then(email_domain) {
+        let mut best_score: Option<usize> = None;
+        let mut matched: Vec<(&Value, usize)> = Vec::new();
+        for org in &linked {
+            let best_for_org = org
+                .get("domains")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.get("verified").and_then(Value::as_bool) == Some(true))
+                .filter_map(|d| d.get("name").and_then(Value::as_str))
+                .filter_map(|pattern| domain_specificity(pattern, &domain))
+                .max();
+            if let Some(score) = best_for_org {
+                if best_score.is_none_or(|current| score > current) {
+                    best_score = Some(score);
+                }
+                matched.push((*org, score));
+            }
+        }
+        if let Some(winning) = best_score {
+            let top: Vec<&Value> = matched
+                .into_iter()
+                .filter_map(|(org, score)| (score == winning).then_some(org))
+                .collect();
+            return top
+                .iter()
+                .all(|org| org_requires_membership(org))
+                .then_some(top);
+        }
+    }
+
+    // If the upstream identity has no email or an unmatched domain, still
+    // enforce membership when every enabled org linked to this IdP requires it.
+    linked
+        .iter()
+        .all(|org| org_requires_membership(org))
+        .then_some(linked)
+}
+
+fn membership_denied() -> crate::ApiError {
+    crate::ApiError::new(
+        StatusCode::FORBIDDEN,
+        "sign-in is not allowed for this organization",
+    )
 }
 
 /// Resolve the active member UUID for `email` strictly inside `realm_org_id`.
@@ -1372,6 +1432,104 @@ async fn realm_member_id_for_email(
     Ok((membership.status == MemberStatus::Active).then_some(user.user_id))
 }
 
+/// Enforce `requiresUserMembership` after upstream IdP authentication and
+/// **before** account resolution / JIT provisioning, refusing non-members and
+/// unknown accounts identically with a generic 403 error.
+pub(crate) async fn enforce_broker_membership_pre_resolve(
+    state: &HekatekeyState,
+    realm_org_id: Uuid,
+    provider_id: Uuid,
+    provider_alias: &str,
+    external_subject: &str,
+    email: Option<&str>,
+) -> Result<(), crate::ApiError> {
+    let Some(kc) = &state.storage.keycloak else {
+        return Ok(());
+    };
+    let doc = kc
+        .realm_document(realm_org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading realm organizations", e))?;
+    let orgs = read_orgs(&doc);
+    let Some(governing) = membership_governing_orgs(&orgs, provider_alias, email) else {
+        return Ok(());
+    };
+
+    let mut candidate: Option<Uuid> = None;
+    if let Some(link) = state
+        .storage
+        .broker_identities
+        .find_by_subject(provider_id, external_subject)
+        .await
+        .map_err(|e| crate::internal_error("checking federated identity link", e))?
+    {
+        if link.org_id == realm_org_id {
+            match state
+                .orgs
+                .get_membership(realm_org_id, link.account_id)
+                .await
+            {
+                Ok(m) if m.status == MemberStatus::Active => candidate = Some(link.account_id),
+                Ok(_) | Err(Error::NotFound { .. }) => {}
+                Err(e) => return Err(crate::internal_error("checking realm membership", e)),
+            }
+        }
+    }
+    if candidate.is_none() {
+        if let Some(email) = email {
+            candidate = realm_member_id_for_email(state, realm_org_id, email).await?;
+        }
+    }
+
+    let allowed = candidate.is_some_and(|uid| {
+        let uid_str = uid.to_string();
+        governing
+            .iter()
+            .any(|org| member_ids(org).iter().any(|held| held == &uid_str))
+    });
+    if !allowed {
+        return Err(membership_denied());
+    }
+    Ok(())
+}
+
+/// Defense-in-depth `requiresUserMembership` enforcement once `user_id` has
+/// been resolved after upstream IdP authentication.
+pub(crate) async fn enforce_broker_membership_for_user(
+    state: &HekatekeyState,
+    realm_org_id: Uuid,
+    provider_alias: &str,
+    user_id: Uuid,
+    email: Option<&str>,
+) -> Result<(), crate::ApiError> {
+    let Some(kc) = &state.storage.keycloak else {
+        return Ok(());
+    };
+    let doc = kc
+        .realm_document(realm_org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading realm organizations", e))?;
+    let orgs = read_orgs(&doc);
+    let Some(governing) = membership_governing_orgs(&orgs, provider_alias, email) else {
+        return Ok(());
+    };
+
+    let active = match state.orgs.get_membership(realm_org_id, user_id).await {
+        Ok(m) => m.status == MemberStatus::Active,
+        Err(Error::NotFound { .. }) => false,
+        Err(e) => return Err(crate::internal_error("checking realm membership", e)),
+    };
+    let uid_str = user_id.to_string();
+    let in_org = active
+        && governing
+            .iter()
+            .any(|org| member_ids(org).iter().any(|held| held == &uid_str));
+    if !in_org {
+        return Err(membership_denied());
+    }
+    Ok(())
+}
+
 /// Resolve the linked, enabled identity provider alias for `email` in
 /// `realm_org_id` using verified organization email domains.
 pub(crate) async fn discover_provider(
@@ -1395,18 +1553,7 @@ pub(crate) async fn discover_provider(
     }
     let offered = crate::broker::offered(state, realm_org_id).await?;
     let enabled_aliases: Vec<String> = offered.into_iter().map(|p| p.alias).collect();
-    let needs_membership = orgs.iter().any(org_requires_membership);
-    let member_user_id = if needs_membership {
-        realm_member_id_for_email(state, realm_org_id, email).await?
-    } else {
-        None
-    };
-    Ok(match_org_provider(
-        &orgs,
-        &enabled_aliases,
-        email,
-        member_user_id,
-    ))
+    Ok(match_org_provider(&orgs, &enabled_aliases, email))
 }
 
 /// Whether `realm_org_id` has at least one enabled organization with a
@@ -1491,39 +1638,39 @@ mod tests {
 
         // Exact match beats wildcard and ANY.
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "alice@eng.acme.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "alice@eng.acme.test").as_deref(),
             Some("exact-idp")
         );
         // Wildcard matches subdomain (including nested), not apex or suffix spoof.
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "bob@sales.acme.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "bob@sales.acme.test").as_deref(),
             Some("wild-idp")
         );
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "bob@a.b.acme.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "bob@a.b.acme.test").as_deref(),
             Some("wild-idp")
         );
         // Bare apex and suffix spoof fall through to ANY (not wild-idp).
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "bob@acme.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "bob@acme.test").as_deref(),
             Some("fallback-idp")
         );
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "bob@evilacme.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "bob@evilacme.test").as_deref(),
             Some("fallback-idp")
         );
         // Unverified and disabled orgs are skipped (falling back to ANY only).
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "carol@unverified.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "carol@unverified.test").as_deref(),
             Some("fallback-idp")
         );
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "dave@disabled.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "dave@disabled.test").as_deref(),
             Some("fallback-idp")
         );
         // Without ANY org, unverified returns None.
         assert_eq!(
-            match_org_provider(&orgs[1..], &enabled, "carol@unverified.test", None),
+            match_org_provider(&orgs[1..], &enabled, "carol@unverified.test"),
             None
         );
     }
@@ -1531,7 +1678,6 @@ mod tests {
     #[test]
     fn identity_provider_alias_auto_redirect_and_requires_membership() {
         let member_id = Uuid::now_v7();
-        let other_id = Uuid::now_v7();
         let enabled: Vec<String> = ["primary-idp", "preferred-idp", "fallback-idp"]
             .into_iter()
             .map(str::to_string)
@@ -1546,7 +1692,7 @@ mod tests {
             "identityProviderAlias": "preferred-idp"
         })];
         assert_eq!(
-            match_org_provider(&orgs, &enabled, "alice@corp.test", None).as_deref(),
+            match_org_provider(&orgs, &enabled, "alice@corp.test").as_deref(),
             Some("preferred-idp")
         );
 
@@ -1567,7 +1713,7 @@ mod tests {
             }),
         ];
         assert_eq!(
-            match_org_provider(&no_redirect, &enabled, "alice@manual.test", None),
+            match_org_provider(&no_redirect, &enabled, "alice@manual.test"),
             None
         );
 
@@ -1580,11 +1726,13 @@ mod tests {
             "identityProviderConfig": { "primary-idp": { "autoRedirect": false } }
         })];
         assert_eq!(
-            match_org_provider(&per_link, &enabled, "alice@link.test", None).as_deref(),
+            match_org_provider(&per_link, &enabled, "alice@link.test").as_deref(),
             Some("preferred-idp")
         );
 
-        // 4. requiresUserMembership enforces member_user_id presence in org members.
+        // 4. Discovery returns the same redirect target for members and non-members
+        //    (zero pre-auth membership oracle), while `membership_governing_orgs`
+        //    selects the `requiresUserMembership` org for post-auth enforcement.
         let member_only = vec![
             json!({
                 "id": "1",
@@ -1602,22 +1750,21 @@ mod tests {
             }),
         ];
         assert_eq!(
-            match_org_provider(&member_only, &enabled, "alice@members.test", None),
-            None
-        );
-        assert_eq!(
-            match_org_provider(&member_only, &enabled, "alice@members.test", Some(other_id)),
-            None
-        );
-        assert_eq!(
-            match_org_provider(
-                &member_only,
-                &enabled,
-                "alice@members.test",
-                Some(member_id)
-            )
-            .as_deref(),
+            match_org_provider(&member_only, &enabled, "unknown@members.test").as_deref(),
             Some("primary-idp")
+        );
+        let governing =
+            membership_governing_orgs(&member_only, "primary-idp", Some("unknown@members.test"))
+                .expect("members.test must enforce requiresUserMembership");
+        assert_eq!(governing.len(), 1);
+        assert_eq!(governing[0]["id"], "1");
+        assert!(
+            membership_governing_orgs(&member_only, "primary-idp", None).is_some(),
+            "IdP linked exclusively to requiresUserMembership org enforces membership even without email"
+        );
+        assert!(
+            membership_governing_orgs(&member_only, "fallback-idp", Some("other@any.test"))
+                .is_none()
         );
     }
 

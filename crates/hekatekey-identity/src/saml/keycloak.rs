@@ -445,6 +445,43 @@ const MAX_MAPPER_CONFIG_ENTRIES: usize = 64;
 const MAX_MAPPER_CONFIG_KEY_LEN: usize = 255;
 const MAX_MAPPER_CONFIG_VAL_LEN: usize = 4096;
 
+/// Parse and validate a SAML protocol mapper `config` object, enforcing entry
+/// count and key/value length bounds symmetrically across inline client writes
+/// and `/protocol-mappers/*` CRUD endpoints.
+fn parse_mapper_config(
+    name: &str,
+    raw: Option<&Value>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut config = BTreeMap::new();
+    let Some(cfg) = raw.and_then(Value::as_object) else {
+        return Ok(config);
+    };
+    if cfg.len() > MAX_MAPPER_CONFIG_ENTRIES {
+        return Err(format!(
+            "protocol mapper {name:?}: at most {MAX_MAPPER_CONFIG_ENTRIES} config entries"
+        ));
+    }
+    for (k, v) in cfg {
+        if k.is_empty() || k.len() > MAX_MAPPER_CONFIG_KEY_LEN {
+            return Err(format!(
+                "protocol mapper {name:?}: invalid config key length"
+            ));
+        }
+        let text = match v {
+            Value::Null => continue,
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if text.len() > MAX_MAPPER_CONFIG_VAL_LEN {
+            return Err(format!(
+                "protocol mapper {name:?}: config value exceeds maximum length"
+            ));
+        }
+        config.insert(k.clone(), text);
+    }
+    Ok(config)
+}
+
 /// Parse and validate a single Keycloak SAML `ProtocolMapperRepresentation`.
 pub fn parse_mapper(
     mapper: &Value,
@@ -474,32 +511,7 @@ pub fn parse_mapper(
     else {
         return Err(format!("protocol mapper {name:?} is not supported"));
     };
-    let mut config = BTreeMap::new();
-    if let Some(cfg) = obj.get("config").and_then(Value::as_object) {
-        if cfg.len() > MAX_MAPPER_CONFIG_ENTRIES {
-            return Err(format!(
-                "protocol mapper {name:?}: at most {MAX_MAPPER_CONFIG_ENTRIES} config entries"
-            ));
-        }
-        for (k, v) in cfg {
-            if k.is_empty() || k.len() > MAX_MAPPER_CONFIG_KEY_LEN {
-                return Err(format!(
-                    "protocol mapper {name:?}: invalid config key length"
-                ));
-            }
-            let text = match v {
-                Value::Null => continue,
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            if text.len() > MAX_MAPPER_CONFIG_VAL_LEN {
-                return Err(format!(
-                    "protocol mapper {name:?}: config value exceeds maximum length"
-                ));
-            }
-            config.insert(k.clone(), text);
-        }
-    }
+    let config = parse_mapper_config(name, obj.get("config"))?;
     let id = existing_id
         .or_else(|| {
             obj.get("id")
@@ -567,6 +579,7 @@ fn apply_mappings(
     }
     let mut parsed = Vec::with_capacity(items.len());
     let mut seen_names = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     for mapper in items {
         let Some(obj) = mapper.as_object() else {
             return Err("protocolMappers: each mapper must be an object".to_string());
@@ -576,7 +589,7 @@ fn apply_mappings(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if name.is_empty() {
+        if name.is_empty() || name.len() > MAX_MAPPER_NAME_LEN {
             return Err("protocolMappers: mapper name is required".to_string());
         }
         let protocol = obj.get("protocol").and_then(Value::as_str);
@@ -597,20 +610,7 @@ fn apply_mappings(
         if !seen_names.insert(name.to_string()) {
             return Err(format!("protocolMappers: duplicate mapper name {name:?}"));
         }
-        let mut config = BTreeMap::new();
-        if let Some(cfg) = obj.get("config").and_then(Value::as_object) {
-            for (k, v) in cfg {
-                match v {
-                    Value::Null => {}
-                    Value::String(s) => {
-                        config.insert(k.clone(), s.clone());
-                    }
-                    other => {
-                        config.insert(k.clone(), other.to_string());
-                    }
-                }
-            }
-        }
+        let config = parse_mapper_config(name, obj.get("config"))?;
         let id = obj
             .get("id")
             .and_then(Value::as_str)
@@ -624,6 +624,9 @@ fn apply_mappings(
                     .map(|m| m.id)
             })
             .unwrap_or_else(Uuid::now_v7);
+        if !seen_ids.insert(id) {
+            return Err(format!("protocolMappers: duplicate mapper id {id}"));
+        }
         parsed.push(SamlProtocolMapper {
             id,
             name: name.to_string(),

@@ -289,7 +289,10 @@ async fn create(
         MapperTarget::Saml { realm, sp, .. } => {
             let mapper = saml_rules::parse_mapper(&body, None).map_err(KcError::bad_request)?;
             let mut mappers = sp.settings.protocol_mappers.clone();
-            if mappers.iter().any(|existing| existing.name == mapper.name) {
+            if mappers
+                .iter()
+                .any(|existing| existing.name == mapper.name || existing.id == mapper.id)
+            {
                 return Err(taken());
             }
             if mappers.len() >= saml_rules::MAX_SAML_MAPPERS {
@@ -345,7 +348,10 @@ async fn create_all(
             }
             for item in items {
                 let parsed = saml_rules::parse_mapper(item, None).map_err(KcError::bad_request)?;
-                if mappers.iter().any(|existing| existing.name == parsed.name) {
+                if mappers
+                    .iter()
+                    .any(|existing| existing.name == parsed.name || existing.id == parsed.id)
+                {
                     return Err(taken());
                 }
                 mappers.push(parsed);

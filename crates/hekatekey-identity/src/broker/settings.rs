@@ -19,7 +19,52 @@ use crate::jose::JwsAlgorithm;
 const MAX_SETTING_LEN: usize = 512;
 const MAX_TOKEN_READERS: usize = 100;
 const MAX_EXTRA_CONFIG_ENTRIES: usize = 64;
-const MAX_EXTRA_CONFIG_KEY_LEN: usize = 128;
+
+/// Explicit allowlist of non-restrictive, non-credential Keycloak `config`
+/// keys preserved in [`ProviderSettings::extra_config`] for Admin API /
+/// Terraform round-trip parity.
+pub const EXTRA_CONFIG_ALLOWLIST: &[&str] = &[
+    "guiOrder",
+    "loginHint",
+    "hideOnLoginPage",
+    "prompt",
+    "uiLocales",
+    "forwardParameters",
+    "caseSensitiveOriginalUsername",
+    "acceptsPromptNoneForwardFromClient",
+    "sendIdTokenOnLogout",
+    "sendClientIdOnLogout",
+    "backchannelSupported",
+    "passMaxAge",
+    "disableUserInfo",
+    "displayName",
+    "iconClasses",
+];
+
+/// Whether an unknown `config` key name looks like a credential, token, or
+/// secret that must be refused and never persisted in plaintext metadata.
+pub fn is_credential_config_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "secret",
+        "password",
+        "passwd",
+        "private",
+        "token",
+        "credential",
+        "apikey",
+        "api_key",
+        "access_key",
+        "auth_key",
+        "bearer",
+        "cookie",
+        "jwt",
+        "pem",
+        "key",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
 
 /// The settings of a provider. All of them have a default, which is what a
 /// provider from before they existed has.
@@ -427,29 +472,17 @@ impl ProviderSettings {
             return Err(refuse("extra_config", "has too many entries"));
         }
         for (key, value) in &self.extra_config {
-            if key.is_empty()
-                || key.len() > MAX_EXTRA_CONFIG_KEY_LEN
-                || key.chars().any(char::is_control)
-                || value.len() > MAX_SETTING_LEN
-                || value.chars().any(char::is_control)
-            {
+            if !EXTRA_CONFIG_ALLOWLIST.contains(&key.as_str()) {
+                return Err(refuse(
+                    "extra_config",
+                    "contains a setting that is not allowed in provider metadata",
+                ));
+            }
+            if value.len() > MAX_SETTING_LEN || value.chars().any(char::is_control) {
                 return Err(refuse(
                     "extra_config",
                     "contains an invalid or overlong entry",
                 ));
-            }
-            let lower = key.to_ascii_lowercase();
-            if ["domain", "tenant", "filter", "restrict"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                return Err(refuse("extra_config", "cannot hold a restrictive setting"));
-            }
-            if ["secret", "password", "private"]
-                .iter()
-                .any(|word| lower.contains(word))
-            {
-                return Err(refuse("extra_config", "cannot hold a credential setting"));
             }
         }
         self.assertion_algorithm(preset).map(|_| ())
@@ -799,8 +832,15 @@ mod tests {
     }
 
     #[test]
-    fn extra_config_enforces_bounds_and_rejects_restrictive_or_secret_keys() {
-        let ok = settings(json!({"extraConfig": {"guiOrder": "1", "loginHint": "true"}}));
+    fn extra_config_enforces_allowlist_and_rejects_restrictive_or_credential_keys() {
+        let ok = settings(json!({
+            "extraConfig": {
+                "guiOrder": "1",
+                "loginHint": "true",
+                "disableUserInfo": "false",
+                "iconClasses": "fa fa-instagram"
+            }
+        }));
         assert_eq!(ok.validate(ProviderPreset::GenericOidc), Ok(()));
         assert!(!ProviderSettings::default().widened_by(&ok));
 
@@ -811,8 +851,15 @@ mod tests {
             json!({"extraConfig": {"restrictLogin": "true"}}),
             json!({"extraConfig": {"extraSecret": "s"}}),
             json!({"extraConfig": {"apiPassword": "p"}}),
+            json!({"extraConfig": {"passwd": "p"}}),
+            json!({"extraConfig": {"apiKey": "k"}}),
+            json!({"extraConfig": {"authToken": "t"}}),
+            json!({"extraConfig": {"accessToken": "t"}}),
+            json!({"extraConfig": {"credential": "c"}}),
             json!({"extraConfig": {"privateKeyPem": "k"}}),
-            json!({"extraConfig": {"bad\nkey": "v"}}),
+            json!({"extraConfig": {"bearerHeader": "b"}}),
+            json!({"extraConfig": {"sessionCookie": "c"}}),
+            json!({"extraConfig": {"arbitraryUnknown": "v"}}),
             json!({"extraConfig": {"guiOrder": "bad\nval"}}),
         ] {
             assert!(
@@ -823,14 +870,9 @@ mod tests {
             );
         }
 
-        let mut too_many = BTreeMap::new();
-        for i in 0..=MAX_EXTRA_CONFIG_ENTRIES {
-            too_many.insert(format!("k{i}"), "v".to_string());
-        }
-        let over = ProviderSettings {
-            extra_config: too_many,
-            ..ProviderSettings::default()
-        };
-        assert!(over.validate(ProviderPreset::GenericOidc).is_err());
+        let long_val = "a".repeat(MAX_SETTING_LEN + 1);
+        assert!(settings(json!({"extraConfig": {"guiOrder": long_val}}))
+            .validate(ProviderPreset::GenericOidc)
+            .is_err());
     }
 }

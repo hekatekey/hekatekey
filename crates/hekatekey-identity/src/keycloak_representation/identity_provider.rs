@@ -6,8 +6,8 @@ use serde_json::{json, Map, Value};
 
 use super::Refusal;
 use crate::broker::{
-    split_scopes, ClaimFilter, ClientAuthMethod, IdentityProvider, ProviderInput, ProviderPreset,
-    ProviderSettings, UpdateProfileMode,
+    is_credential_config_key, split_scopes, ClaimFilter, ClientAuthMethod, IdentityProvider,
+    ProviderInput, ProviderPreset, ProviderSettings, UpdateProfileMode, EXTRA_CONFIG_ALLOWLIST,
 };
 use crate::idp_mapper::SyncMode;
 
@@ -131,15 +131,6 @@ fn restricts(name: &str) -> bool {
     words.iter().any(|word| name.contains(word))
 }
 
-/// Whether the name of an unknown setting looks like a credential or secret
-/// that must never be stored in plaintext metadata.
-fn looks_secret(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["secret", "password", "private"]
-        .iter()
-        .any(|word| name.contains(word))
-}
-
 /// `null`, a switch that is off and what is empty ask for nothing.
 fn asks(value: &Value) -> bool {
     match value {
@@ -208,6 +199,15 @@ fn unread(
         if ignored && restricts(name) {
             return Err(Refusal::invalid(format!(
                 "`config.{name}` is not a setting this server knows"
+            )));
+        }
+        let non_empty_value = value.as_str().is_some_and(|text| !text.trim().is_empty());
+        if non_empty_value
+            && !EXTRA_CONFIG_ALLOWLIST.contains(&name.as_str())
+            && is_credential_config_key(name)
+        {
+            return Err(Refusal::invalid(format!(
+                "`config.{name}` is not a supported credential setting"
             )));
         }
         if ignored {
@@ -306,7 +306,8 @@ fn read_settings(
 
         let mut extra = std::collections::BTreeMap::new();
         for (key, value) in config {
-            if known_keys.contains(&key.as_str()) || restricts(key) || looks_secret(key) {
+            if known_keys.contains(&key.as_str()) || !EXTRA_CONFIG_ALLOWLIST.contains(&key.as_str())
+            {
                 continue;
             }
             if let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -562,9 +563,8 @@ mod tests {
         let (_, unread) = read(&body(top, json!({"pkceEnabled": "false"})), None).unwrap();
         assert!(unread.is_empty());
 
-        // Non-restrictive unknown config keys are preserved in extra_config for
-        // round-tripping while still listed in unread (X-Hekatekey-Without-Effect),
-        // and secret-looking keys are never stored in extra_config.
+        // Non-restrictive allowlisted config keys are preserved in extra_config
+        // for round-tripping while still listed in unread (X-Hekatekey-Without-Effect).
         let (input, unread) = read(
             &body(
                 json!({}),
@@ -572,7 +572,6 @@ mod tests {
                     "guiOrder": "2",
                     "loginHint": "true",
                     "disableUserInfo": "false",
-                    "customSecret": "never-stored",
                     "useJwksUrl": "true"
                 }),
             ),
@@ -603,9 +602,29 @@ mod tests {
                 .map(String::as_str),
             Some("false")
         );
-        assert!(!input.settings.extra_config.contains_key("customSecret"));
         assert!(!input.settings.extra_config.contains_key("useJwksUrl"));
         assert!(unread.contains(&"config.guiOrder".to_string()));
         assert!(unread.contains(&"config.loginHint".to_string()));
+
+        // Credential-like unknown keys are refused hard and never persisted.
+        for bad_key in [
+            "apiKey",
+            "api_key",
+            "authToken",
+            "accessToken",
+            "credential",
+            "passwd",
+            "customSecret",
+            "privateKey",
+            "bearerHeader",
+            "sessionCookie",
+            "signingPem",
+        ] {
+            let refused = read(
+                &body(json!({}), json!({ bad_key: "sensitive-value" })),
+                None,
+            );
+            assert!(refused.is_err(), "{bad_key} must be refused");
+        }
     }
 }
