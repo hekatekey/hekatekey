@@ -44,6 +44,14 @@ This produces `target/lambda/hekatekey-lambda/bootstrap` (stripped ARM64 ELF exe
 
 ## 3. Deploy with AWS SAM
 
+Validate the SAM template locally first:
+
+```bash
+sam validate -t deploy/aws-lambda/template.yaml --lint
+```
+
+> `template.yaml` references `CodeUri: ../../target/lambda/hekatekey-lambda/` relative to `deploy/aws-lambda/`. If you built with a custom `CARGO_TARGET_DIR`, copy `bootstrap` into `target/lambda/hekatekey-lambda/bootstrap` before running `sam deploy`.
+
 ### First-boot deploy (auto-init on an empty DynamoDB table)
 
 ```bash

@@ -31,6 +31,7 @@
 //!   within `clients.assertions.maxLifetimeSeconds` so the used `jti` is
 //!   remembered until `exp`.
 
+use axum::http::StatusCode;
 use chrono::Utc;
 use hekatekey_identity::client_assertion::single_jwt;
 use hekatekey_identity::jose::{JwsAlgorithm, TimeRules, VerificationKeys};
@@ -165,7 +166,13 @@ pub async fn verify_authorization_request_under(
     };
     let config = token_config(state, client.org_id)
         .await
-        .map_err(|e| server(e.message().to_string()))?
+        .map_err(|e| {
+            if e.status() == StatusCode::BAD_REQUEST {
+                JarError::InvalidRequest(e.message().to_string())
+            } else {
+                server(e.message().to_string())
+            }
+        })?
         .ok_or_else(|| server("tokens are not configured"))?;
     let now = Utc::now();
     let fapi = profile.is_fapi();
