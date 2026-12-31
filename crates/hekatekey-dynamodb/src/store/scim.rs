@@ -311,6 +311,11 @@ impl ScimStore for DynamoScimStore {
 
         let (user_id, account_created) = match existing_user {
             Some(user_item) => {
+                if !write.allow_existing_account {
+                    return Err(ScimStoreError::Conflict(
+                        "an account with this email already exists".to_string(),
+                    ));
+                }
                 let uid = user_item.uuid("user_id")?;
                 if self.table.get(member_key(org_id, uid)).await?.is_some() {
                     return Err(ScimStoreError::Uniqueness(

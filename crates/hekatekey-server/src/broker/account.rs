@@ -264,6 +264,7 @@ async fn create_named(
             keep_passwords: 0,
             account_email: AccountEmail::Set(None),
             account_display_name: display_name.clone(),
+            allow_existing_account: true,
             acting_as: Role::Admin,
             required_actions: Vec::new(),
         };

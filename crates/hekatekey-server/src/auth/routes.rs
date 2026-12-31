@@ -441,7 +441,7 @@ async fn hash_secret(secret: String, for_client: bool) -> Result<String, ApiErro
 
 /// Signup and login do not carry a session yet, so the middleware's
 /// cross-site check does not cover them; refuse cross-site ones here.
-pub(super) fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
     if is_same_origin(headers) {
         Ok(())
     } else {

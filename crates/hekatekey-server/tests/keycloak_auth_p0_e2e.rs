@@ -11,7 +11,7 @@ use hekatekey_identity::webauthn::{
     FLAG_BACKUP_ELIGIBLE, FLAG_BACKUP_STATE, FLAG_USER_PRESENT, FLAG_USER_VERIFIED,
 };
 use hekatekey_server::testing::grants::CapturingMailer;
-use hekatekey_server::testing::oidc::{Authorize, Browser};
+use hekatekey_server::testing::oidc::{signup, Authorize, Browser};
 use hekatekey_server::testing::realm::{world, world_mailing, REDIRECT};
 use hekatekey_server::testing::Stored as _;
 use rand_core::{OsRng, RngCore};
@@ -73,6 +73,25 @@ async fn self_registration_honors_realm_policy_csrf_and_email_as_username() {
         .await;
     assert_eq!(bad_csrf.status, 400);
 
+    signup(&world.app, "outsider@example.com", "Globex").await;
+    let foreign = browser
+        .submit(
+            &page,
+            &[
+                ("email", "outsider@example.com"),
+                ("password", "attacker-password-123"),
+                ("password-confirm", "attacker-password-123"),
+            ],
+            None,
+        )
+        .await;
+    assert!(
+        foreign.param("code").is_none(),
+        "no session for an existing account"
+    );
+    let foreign = foreign.page();
+    assert!(foreign.has("#register-error"), "{}", foreign.body);
+
     let landing = browser
         .submit(
             &page,
@@ -102,6 +121,12 @@ async fn self_registration_honors_realm_policy_csrf_and_email_as_username() {
         .expect("the registered user");
     assert_eq!(ada["username"], "ada@example.com");
     assert_eq!(ada["requiredActions"], json!([]));
+    assert!(!users
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|user| user["email"] == "outsider@example.com"));
 
     let second = Browser::new(&world.app);
     let page = second.open(&url).await.page();
@@ -217,17 +242,20 @@ async fn browser_executions(world: &hekatekey_server::testing::realm::World) -> 
 }
 
 async fn require_mfa(world: &hekatekey_server::testing::realm::World, requirement: &str) {
-    let mut flow = browser_executions(world).await;
-    for execution in flow["authenticationExecutions"].as_array_mut().unwrap() {
-        if execution["providerId"] == "auth-otp-form" {
-            execution["requirement"] = json!(requirement);
-        }
-    }
+    let executions = browser_executions(world).await;
+    let mut execution = executions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|execution| execution["providerId"] == "auth-otp-form")
+        .unwrap()
+        .clone();
+    execution["requirement"] = json!(requirement);
     let response = world
         .admin(
             Method::PUT,
             "/authentication/flows/browser/executions",
-            flow,
+            execution,
         )
         .await;
     assert_eq!(response.status, 204, "{}", response.text);
@@ -301,6 +329,46 @@ async fn authentication_flow_admin_crud_and_execution_requirements_work() {
         world.admin(Method::GET, &path, Value::Null).await.status,
         404
     );
+    let invalid_flow = world
+        .admin(
+            Method::POST,
+            "/authentication/flows",
+            json!({
+                "alias": "invalid-flow",
+                "authenticationExecutions": [{
+                    "providerId": "auth-otp-form",
+                    "requirement": "INVALID",
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(invalid_flow.status, 400, "{}", invalid_flow.text);
+
+    let executions = browser_executions(&world).await;
+    let otp_id = executions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|execution| execution["providerId"] == "auth-otp-form")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let by_id = world
+        .admin(
+            Method::PUT,
+            "/authentication/flows/browser/executions",
+            json!({ "id": otp_id, "requirement": "DISABLED" }),
+        )
+        .await;
+    assert_eq!(by_id.status, 204, "{}", by_id.text);
+    let updated_execs = browser_executions(&world).await;
+    assert!(updated_execs
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|execution| execution["id"] == otp_id && execution["requirement"] == "DISABLED"));
+
     require_mfa(&world, "REQUIRED").await;
     let document = world
         .db
@@ -536,12 +604,27 @@ async fn webauthn_works_as_the_browser_second_factor() {
         .await
         .page();
     assert!(mfa.has("#mfa-webauthn-submit"), "{}", mfa.body);
-    let (challenge, _) = options(&mfa);
+    let bad = again
+        .submit(
+            &mfa,
+            &[
+                ("method", "webauthn"),
+                ("credential-id", "not-a-registered-credential"),
+                ("client-data-json", "invalid"),
+                ("authenticator-data", "invalid"),
+                ("signature", "invalid"),
+            ],
+            None,
+        )
+        .await
+        .page();
+    assert!(bad.has("#mfa-webauthn-submit"), "{}", bad.body);
+    let (challenge, _) = options(&bad);
     let (id, client_data, authenticator_data, signature) =
         passkey.assertion(&rp_id, &world.app.base, &challenge, 1);
     let landing = again
         .submit(
-            &mfa,
+            &bad,
             &[
                 ("method", "webauthn"),
                 ("credential-id", &id),
@@ -620,13 +703,23 @@ async fn update_email_requires_single_use_confirmation_and_rejects_replay() {
             .unwrap()
             .to_string()
     };
-    let confirmed = browser.open(&link).await.page();
+    let confirmation = browser.open(&link).await.page();
+    assert!(
+        confirmation.has("#update-email-confirmation"),
+        "{}",
+        confirmation.body
+    );
+    let before_post = world
+        .admin(Method::GET, &format!("/users/{id}"), Value::Null)
+        .await;
+    assert_eq!(before_post.body["email"], "ada@example.com");
+    let confirmed = browser.submit(&confirmation, &[], None).await.page();
     assert!(
         confirmed.has("#result[data-outcome=approved]"),
         "{}",
         confirmed.body
     );
-    let replay = browser.open(&link).await.page();
+    let replay = browser.submit(&confirmation, &[], None).await.page();
     assert!(replay.has("#error"), "{}", replay.body);
 
     let read = world
@@ -649,5 +742,27 @@ async fn update_email_requires_single_use_confirmation_and_rejects_replay() {
         .await;
     assert!(landing.param("code").is_some(), "new email did not sign in");
     world.redeem(&landing, &request).await;
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_link_switches_between_login_and_registration_without_a_loop() {
+    let Some(world) = world("kc_p0_registration_link").await else {
+        return;
+    };
+    world.set(json!({ "registrationAllowed": true })).await;
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let login = login.page();
+    let link = login.attr("#register-link", "href").unwrap();
+    let registration = browser.open(&link).await.page();
+    assert!(
+        registration.has("#register-submit"),
+        "{}",
+        registration.body
+    );
+    let back = registration.attr("#register-sign-in", "href").unwrap();
+    let login = browser.open(&back).await.page();
+    assert!(login.has("#login-submit"), "{}", login.body);
     world.done().await;
 }

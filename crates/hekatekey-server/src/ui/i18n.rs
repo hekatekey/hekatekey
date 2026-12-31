@@ -394,6 +394,12 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.error.profile", "These details could not be saved.", "Não foi possível salvar estes dados."),
     ("action.UPDATE_EMAIL.heading", "Update your email", "Atualizar seu e-mail"),
     (
+        "action.update_email_confirm",
+        "Confirm the new address to finish updating your account.",
+        "Confirme o novo endereço para concluir a atualização da sua conta.",
+    ),
+    ("action.update_email_submit", "Confirm new email", "Confirmar novo e-mail"),
+    (
         "action.update_email_help",
         "Enter the new address. We will send it a single-use confirmation link. Sign in again after confirming it.",
         "Digite o novo endereço. Enviaremos um link de confirmação de uso único. Entre novamente após confirmá-lo.",

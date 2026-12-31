@@ -219,6 +219,9 @@ pub struct UserWrite {
     pub keep_passwords: usize,
     pub account_email: AccountEmail,
     pub account_display_name: Option<String>,
+    /// Whether creating this User may link an account another organization
+    /// already owns. Anonymous self-registration sets this to false.
+    pub allow_existing_account: bool,
     /// The role this is written with. A credential, a directory and a
     /// federated session write as [`Role::Admin`] at most: an owner's email
     /// and password are not theirs to change (`crate::admin::acts_on`).

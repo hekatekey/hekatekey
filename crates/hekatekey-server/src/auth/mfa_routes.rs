@@ -375,13 +375,56 @@ pub async fn start_webauthn_mfa(
         return Ok(refused);
     }
     let token_hash = hash_challenge_token(&body.challenge_token);
+    let invalid = || unauthorized("this sign-in has expired; sign in again");
     let challenge = state
         .hardening
         .challenges
         .find_open_challenge(&token_hash, Utc::now())
         .await
         .map_err(|e| internal_error("reading an MFA challenge", e))?
-        .ok_or_else(|| unauthorized("this sign-in has expired; sign in again"))?;
+        .ok_or_else(invalid)?;
+    let user_id = challenge.user_id;
+    let _turn = turn(&state, user_id).await;
+    let challenge = state
+        .hardening
+        .challenges
+        .find_open_challenge(&token_hash, Utc::now())
+        .await
+        .map_err(|e| internal_error("reading an MFA challenge", e))?
+        .filter(|open| open.user_id == user_id)
+        .ok_or_else(invalid)?;
+    if Held::by_challenge(&state, &challenge).await?.is_none() {
+        evidence::record_ended(&state, &client, user_id, Some(challenge.org_id)).await;
+        return Err(invalid());
+    }
+    if is_account_locked(&state, user_id, Some(challenge.org_id)).await? {
+        let _ = state
+            .hardening
+            .challenges
+            .consume_challenge(challenge.challenge_id, Utc::now())
+            .await;
+        return Err(too_many_attempts());
+    }
+    let window = state
+        .org_settings(challenge.org_id)
+        .await?
+        .hardening
+        .mfa_challenge_ttl;
+    let per_challenge = hekatekey_identity::rate_limit::RateLimitPolicy {
+        max_requests: hekatekey_identity::mfa_challenge::MAX_MFA_CHALLENGE_ATTEMPTS,
+        window,
+    };
+    if let Err(over) = super::login_hardening::count_request(
+        &state,
+        "mfa_webauthn_start",
+        &challenge.challenge_id.to_string(),
+        &client,
+        per_challenge,
+    )
+    .await
+    {
+        return Ok(over.into_response());
+    }
     let credentials = state
         .storage
         .webauthn

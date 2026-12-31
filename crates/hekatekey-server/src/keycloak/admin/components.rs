@@ -1014,6 +1014,7 @@ pub(super) async fn release_name(
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        allow_existing_account: true,
         acting_as: admin.acting_as,
         required_actions: Vec::new(),
     };

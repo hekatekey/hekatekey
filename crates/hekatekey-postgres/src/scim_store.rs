@@ -608,6 +608,11 @@ impl ScimStore for PgScimStore {
             ));
         }
         email_free(&mut tx, org_id, email, account).await?;
+        if account.is_some() && !write.allow_existing_account {
+            return Err(ScimStoreError::Conflict(
+                "an account with this email already exists".into(),
+            ));
+        }
         let created = match account {
             Some(user_id) => {
                 let membership: Option<(String, bool)> = sqlx::query_as(

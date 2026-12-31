@@ -21,7 +21,9 @@ use base64::Engine as _;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::SecondFactorCode;
-use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
+use hekatekey_identity::mfa_challenge::{
+    generate_challenge_token, hash_challenge_token, MfaChallenge,
+};
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::org_store::User;
@@ -585,10 +587,16 @@ pub async fn login_page(
     headers: HeaderMap,
     Query(query): Query<InteractionQuery>,
 ) -> Response {
-    let interaction = match load_or_expired(&state, &headers, &query).await {
+    let mut interaction = match load_or_expired(&state, &headers, &query).await {
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
+    if interaction.state.request.prompt.create {
+        interaction.state.request.prompt.create = false;
+        if let Err(e) = interaction::save(&state, &interaction).await {
+            return e.into_response();
+        }
+    }
     let client = authorize::client_of(&state, &interaction.state.request)
         .await
         .ok();
@@ -861,6 +869,20 @@ pub async fn login_submit(
     }
 }
 
+async fn registration_org(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client: &OAuthClient,
+) -> Result<Option<Uuid>, ApiError> {
+    if let Some(org_id) = crate::keycloak::current().map(|realm| realm.org_id) {
+        return Ok(Some(org_id));
+    }
+    if let Some(org_id) = authorize::host_org(state, headers).await? {
+        return Ok(Some(org_id));
+    }
+    Ok(client.org_id)
+}
+
 /// The self-registration page of an authorization started with `prompt=create`.
 #[utoipa::path(get, path = "/login/register", security(()), tag = "oauth",
     params(("interaction" = String, Query, description = "The interaction id")),
@@ -871,10 +893,16 @@ pub async fn register_page(
     headers: HeaderMap,
     Query(query): Query<InteractionQuery>,
 ) -> Response {
-    let interaction = match load_or_expired(&state, &headers, &query).await {
+    let mut interaction = match load_or_expired(&state, &headers, &query).await {
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
+    if !interaction.state.request.prompt.create {
+        interaction.state.request.prompt.create = true;
+        if let Err(e) = interaction::save(&state, &interaction).await {
+            return e.into_response();
+        }
+    }
     let (mut flow, step) = match current_step(&state, &headers, &client_ctx, interaction).await {
         Ok(found) => found,
         Err(response) => return response,
@@ -883,9 +911,10 @@ pub async fn register_page(
         return elsewhere(flow, step);
     }
     let interaction = flow.interaction.take().expect("an interaction flow");
-    let org_id = crate::keycloak::current()
-        .map(|realm| realm.org_id)
-        .or(flow.client.org_id);
+    let org_id = match registration_org(&state, &headers, &flow.client).await {
+        Ok(org_id) => org_id,
+        Err(e) => return e.into_response(),
+    };
     let settings = match org_id {
         Some(org_id) => state.org_settings(org_id).await.ok(),
         None => None,
@@ -972,11 +1001,10 @@ pub async fn register_submit(
     let email = field("email").to_lowercase();
     let mut username = field("username").to_lowercase();
     interaction.state.login_name = Some(username.clone());
-    let Some(org_id) = crate::keycloak::current()
-        .map(|realm| realm.org_id)
-        .or(flow.client.org_id)
-    else {
-        return StatusCode::FORBIDDEN.into_response();
+    let org_id = match registration_org(&state, &headers, &flow.client).await {
+        Ok(Some(org_id)) => org_id,
+        Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+        Err(e) => return e.into_response(),
     };
     let settings = match state.org_settings(org_id).await {
         Ok(settings) => settings,
@@ -1005,6 +1033,20 @@ pub async fn register_submit(
         },
         "password": password,
     });
+    match state.orgs.get_user_by_email(&email).await {
+        Ok(_) => {
+            let response = back_to(
+                &state,
+                &mut interaction,
+                "/login/register",
+                "register.error",
+            )
+            .await;
+            return interaction::with_cookies(response, cookies);
+        }
+        Err(e) if e.is_not_found() => {}
+        Err(e) => return crate::internal_error("checking registration email", e).into_response(),
+    }
     let caller = Caller {
         org_id,
         domain: hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN.to_string(),
@@ -1020,7 +1062,7 @@ pub async fn register_submit(
         client: client_ctx.clone(),
         user_name_is_email: false,
     };
-    let created = match service::create_user_who_must(&ctx, &scim, &[]).await {
+    let created = match service::create_user_who_must_be_new(&ctx, &scim, &[]).await {
         Ok(created) => created,
         Err(e) if e.status >= 500 => {
             return ApiError::new(
@@ -1093,6 +1135,9 @@ async fn webauthn_context(
     let Some(mfa) = mfa else {
         return Ok(None);
     };
+    if login_hardening::is_account_locked(state, pending.user_id, Some(mfa.org_id)).await? {
+        return Ok(None);
+    }
     let (rp, cfg) = crate::auth::webauthn_routes::resolve_relying_party(state).await?;
     let challenge = state
         .storage
@@ -1165,29 +1210,56 @@ pub async fn mfa_page(
     .await
 }
 
+async fn refuse_webauthn(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    pending: &PendingSecondFactor,
+    challenge: &MfaChallenge,
+) -> Outcome {
+    if let Err(e) = state
+        .hardening
+        .challenges
+        .record_failed_attempt(challenge.challenge_id)
+        .await
+    {
+        tracing::warn!(error = %e, "could not count a failed WebAuthn assertion");
+    }
+    login_hardening::record_credential_failure(
+        state,
+        pending.user_id,
+        Some(challenge.org_id),
+        hekatekey_identity::lockout::FailedFactor::Second,
+        client_ctx,
+    )
+    .await;
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::MfaFailed)
+            .org(challenge.org_id)
+            .target_user(pending.user_id)
+            .metadata(json!({ "method": "webauthn" })),
+    )
+    .await;
+    Outcome::Refused("mfa.error.code")
+}
+
 async fn webauthn_second_factor(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     interaction: &mut Interaction,
     params: &Params,
 ) -> Result<Outcome, ApiError> {
+    if login_hardening::enforce_rate_limit(state, "mfa", client_ctx)
+        .await
+        .is_some()
+    {
+        return Ok(Outcome::RateLimited);
+    }
     let Some(pending) = interaction.state.pending_second_factor.clone() else {
         return Ok(Outcome::Refused("mfa.error.expired"));
     };
-    let field = |name: &str| params.get(name).ok().flatten().unwrap_or_default();
-    let challenge_id = Uuid::parse_str(field("challenge-id")).ok();
-    let client_data = field("client-data-json");
-    let ceremony = crate::auth::webauthn_routes::consume_ceremony_challenge(
-        state,
-        challenge_id,
-        client_data,
-        WebAuthnChallengeKind::Authentication,
-    )
-    .await?;
-    let Some(ceremony) = ceremony.filter(|challenge| challenge.account_id == Some(pending.user_id))
-    else {
-        return Ok(Outcome::Refused("mfa.error.expired"));
-    };
+    let _turn = login_hardening::turn(state, pending.user_id).await;
     let mfa = state
         .hardening
         .challenges
@@ -1198,11 +1270,38 @@ async fn webauthn_second_factor(
         Some(evidence) => evidence.holds(state, pending.user_id, None).await?,
         None => false,
     };
-    let mfa = mfa.filter(|mfa| holds && ceremony.org_id == Some(mfa.org_id));
-    let Some(mfa) = mfa else {
+    if !holds {
+        crate::auth::evidence::record_ended(state, client_ctx, pending.user_id, None).await;
+    }
+    let Some(mfa) = mfa.filter(|_| holds) else {
         interaction.state.pending_second_factor = None;
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("mfa.error.expired"));
+    };
+    if login_hardening::is_account_locked(state, pending.user_id, Some(mfa.org_id)).await? {
+        let _ = state
+            .hardening
+            .challenges
+            .consume_challenge(mfa.challenge_id, Utc::now())
+            .await;
+        interaction.state.pending_second_factor = None;
+        interaction::save(state, interaction).await?;
+        return Ok(Outcome::RateLimited);
+    }
+    let field = |name: &str| params.get(name).ok().flatten().unwrap_or_default();
+    let challenge_id = Uuid::parse_str(field("challenge-id")).ok();
+    let client_data = field("client-data-json");
+    let ceremony = crate::auth::webauthn_routes::consume_ceremony_challenge(
+        state,
+        challenge_id,
+        client_data,
+        WebAuthnChallengeKind::Authentication,
+    )
+    .await?;
+    let Some(ceremony) = ceremony.filter(|challenge| {
+        challenge.account_id == Some(pending.user_id) && challenge.org_id == Some(mfa.org_id)
+    }) else {
+        return Ok(refuse_webauthn(state, client_ctx, &pending, &mfa).await);
     };
     let raw_id = field("credential-id");
     let credential = match URL_SAFE_NO_PAD.decode(raw_id) {
@@ -1216,7 +1315,7 @@ async fn webauthn_second_factor(
     };
     let Some(credential) = credential.filter(|credential| credential.account_id == pending.user_id)
     else {
-        return Ok(Outcome::Refused("mfa.error.code"));
+        return Ok(refuse_webauthn(state, client_ctx, &pending, &mfa).await);
     };
     let (rp, _) = crate::auth::webauthn_routes::resolve_relying_party(state).await?;
     let verified = verify_authentication(
@@ -1234,26 +1333,7 @@ async fn webauthn_second_factor(
     );
     let verified = match verified {
         Ok(verified) => verified,
-        Err(_) => {
-            login_hardening::record_credential_failure(
-                state,
-                pending.user_id,
-                Some(mfa.org_id),
-                hekatekey_identity::lockout::FailedFactor::Second,
-                client_ctx,
-            )
-            .await;
-            login_hardening::record(
-                state,
-                client_ctx
-                    .event(AuditEventType::MfaFailed)
-                    .org(mfa.org_id)
-                    .target_user(pending.user_id)
-                    .metadata(json!({ "method": "webauthn" })),
-            )
-            .await;
-            return Ok(Outcome::Refused("mfa.error.code"));
-        }
+        Err(_) => return Ok(refuse_webauthn(state, client_ctx, &pending, &mfa).await),
     };
     let updated = state
         .storage
@@ -1268,7 +1348,7 @@ async fn webauthn_second_factor(
         .await
         .map_err(|e| crate::internal_error("updating WebAuthn usage", e))?;
     if !updated {
-        return Ok(Outcome::Refused("mfa.error.code"));
+        return Ok(refuse_webauthn(state, client_ctx, &pending, &mfa).await);
     }
     if !state
         .hardening

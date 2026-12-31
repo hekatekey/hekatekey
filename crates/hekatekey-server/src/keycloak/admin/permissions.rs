@@ -132,11 +132,12 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         {
             either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
-        // users
+        // authentication flows
         "/authentication/flows"
         | "/authentication/flows/{id}"
-        | "/authentication/flows/{alias}/executions"
-        | "/authentication/required-actions"
+        | "/authentication/flows/{alias}/executions" => either(&[READ_REALM], &[&[ManageRealm]]),
+        // users
+        "/authentication/required-actions"
         | "/authentication/required-actions/{alias}"
         | "/authentication/required-actions/{alias}/raise-priority"
         | "/authentication/required-actions/{alias}/lower-priority"
@@ -633,6 +634,14 @@ mod tests {
             &[ViewRealm, ViewUsers]
         ));
         assert!(!allows(Method::PUT, "/users/profile", &[ManageUsers]));
+        assert!(allows(Method::GET, "/authentication/flows", &[ViewRealm]));
+        assert!(!allows(Method::GET, "/authentication/flows", &[ViewUsers]));
+        assert!(!allows(Method::POST, "/authentication/flows", &[ViewRealm]));
+        assert!(allows(
+            Method::PUT,
+            "/authentication/flows/{alias}/executions",
+            &[ManageRealm]
+        ));
         assert!(!allows(Method::DELETE, "/events", &[ViewEvents]));
     }
 }

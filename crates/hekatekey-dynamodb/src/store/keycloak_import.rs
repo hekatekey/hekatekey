@@ -246,6 +246,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 keep_passwords: 0,
                 account_email: AccountEmail::Set(user.email.clone()),
                 account_display_name: user.display_name.clone(),
+                allow_existing_account: true,
                 acting_as: Role::Owner,
                 required_actions: Vec::new(),
             };

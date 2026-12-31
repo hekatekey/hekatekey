@@ -474,6 +474,7 @@ async fn a_member_goes_with_the_account_while_signing_in() {
                         keep_passwords: 0,
                         account_email: AccountEmail::Keep,
                         account_display_name: None,
+                        allow_existing_account: true,
                         acting_as: hekatekey_identity::role::Role::Owner,
                         required_actions: Vec::new(),
                     };

@@ -390,6 +390,7 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             ui::reset_password::reset_password_page,
             ui::reset_password::reset_password_submit
         ))
+        .routes(routes!(ui::update_email::page))
         .routes(routes!(ui::update_email::confirm))
         .routes(routes!(device::device_authorization))
         .routes(routes!(device::device_page, device::device_submit))
