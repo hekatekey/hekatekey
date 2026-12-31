@@ -34,7 +34,11 @@ pub(super) async fn list(
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let signing_alg = if realm == super::MASTER_REALM && admin.operator {
-        state.global_settings().await?.tokens.signing_algorithm
+        state
+            .org_settings(super::MASTER_ORG_ID)
+            .await?
+            .tokens
+            .signing_algorithm
     } else {
         let realm = admin.realm(&state, &realm).await?;
         state

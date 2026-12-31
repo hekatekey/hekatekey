@@ -34,8 +34,8 @@ use uuid::Uuid;
 use super::clients::actor;
 use super::roles::default_role;
 use super::{
-    contents, created, db, find_realm, log_without_effect, realm_name, typed, without_effect,
-    Admin, KcError, KcResult, Kind, Realm, MASTER_REALM,
+    contents, created, db, ensure_master_realm, find_realm, log_without_effect, realm_name, typed,
+    without_effect, Admin, KcError, KcResult, Kind, Realm, MASTER_ORG_ID, MASTER_REALM,
 };
 use crate::auth::admin_routes::sign_out_organization;
 use crate::keycloak::mail;
@@ -54,12 +54,14 @@ async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
 /// A RealmRepresentation, with the organization's effective token and
 /// session lifetimes and any per-realm signing algorithm override.
 async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult<Value> {
-    let mut realm = realm_json(
-        &org.org_id.to_string(),
-        &realm_name(org.org_id, org.slug.clone()),
-        &org.name,
-        !org.suspended,
-    );
+    let is_master = org.org_id == MASTER_ORG_ID;
+    let id = if is_master {
+        MASTER_REALM.to_string()
+    } else {
+        org.org_id.to_string()
+    };
+    let name = realm_name(org.org_id, org.slug.clone());
+    let mut realm = realm_json(&id, &name, &org.name, is_master || !org.suspended);
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
         // One kept before it had a place of its own is not in force.
         let kept = stored.into_iter().filter(|(key, _)| !is_setting(key));
@@ -649,6 +651,27 @@ fn master() -> Value {
     realm_json(MASTER_REALM, MASTER_REALM, "Hekatekey", true)
 }
 
+/// The `master` realm representation: reads its stored organization if it has
+/// been provisioned, otherwise returns the platform defaults without writing.
+async fn master_representation(state: &HekatekeyState) -> KcResult<Value> {
+    if let Some(org) = state
+        .keycloak()
+        .realm(MASTER_ORG_ID)
+        .await
+        .map_err(db("loading the master realm"))?
+    {
+        return representation(state, &org).await;
+    }
+    let mut realm = master();
+    let settings = state.global_settings().await?;
+    let own = OrganizationSettings::default();
+    lifetimes(&mut realm, &settings, &own, &settings);
+    sign_in(&mut realm, &settings);
+    policies(&mut realm, &settings, &own);
+    pages(&mut realm, &settings);
+    Ok(realm)
+}
+
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -660,9 +683,12 @@ pub(super) async fn list(
         .map_err(db("listing realms"))?;
     let mut realms = Vec::new();
     if admin.operator {
-        realms.push(master());
+        realms.push(master_representation(&state).await?);
     }
-    for org in rows.into_iter().filter(|org| admin.lists(org.org_id)) {
+    for org in rows
+        .into_iter()
+        .filter(|org| org.org_id != MASTER_ORG_ID && admin.lists(org.org_id))
+    {
         realms.push(if admin.sees_realm() {
             representation(&state, &org).await?
         } else {
@@ -681,17 +707,13 @@ pub(super) async fn get(
     Path(realm): Path<String>,
 ) -> KcResult<Response> {
     if realm == MASTER_REALM {
-        return if admin.operator {
-            let mut realm = master();
-            let settings = state.global_settings().await?;
-            let own = OrganizationSettings::default();
-            lifetimes(&mut realm, &settings, &own, &settings);
-            policies(&mut realm, &settings, &own);
-            pages(&mut realm, &settings);
-            Ok(Json(realm).into_response())
-        } else {
-            Err(KcError::not_found("Realm not found."))
-        };
+        if !admin.operator {
+            return Err(KcError::not_found("Realm not found."));
+        }
+        let shown = master_representation(&state).await?;
+        let inert = shown.as_object().map(keycloak_realm::realm_without_effect);
+        let response = Json(shown).into_response();
+        return Ok(without_effect(response, &inert.unwrap_or_default()));
     }
     let realm = admin.realm(&state, &realm).await?;
     if !admin.sees_realm() {
@@ -949,14 +971,27 @@ pub(super) async fn update(
     Path(realm): Path<String>,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
-    if realm == MASTER_REALM {
-        return Err(KcError::not_implemented(
-            "the master realm is the platform: configure it with the Hekatekey settings API",
-        ));
+    let is_master = realm == MASTER_REALM;
+    if is_master && !admin.operator {
+        return Err(KcError::not_found("Realm not found."));
     }
-    let realm: Realm = admin.realm(&state, &realm).await?;
     let body = typed(Kind::Realm, body)?;
     check_fields(&body)?;
+    if is_master {
+        if let Some(name) = body.get("realm").and_then(Value::as_str) {
+            if name != MASTER_REALM {
+                return Err(KcError::bad_request("the master realm cannot be renamed"));
+            }
+        }
+        if body.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Err(KcError::bad_request("the master realm cannot be disabled"));
+        }
+    }
+    let realm: Realm = if is_master {
+        ensure_master_realm(&state).await?
+    } else {
+        admin.realm(&state, &realm).await?
+    };
     let current = load(&state, realm.org_id).await?;
     let before = representation(&state, &current).await?;
     let not_before = not_before(&body)?;
@@ -1050,6 +1085,9 @@ pub(super) async fn delete(
     Path(realm): Path<String>,
 ) -> KcResult<Response> {
     if realm == MASTER_REALM {
+        if !admin.operator {
+            return Err(KcError::not_found("Realm not found."));
+        }
         return Err(KcError::bad_request("the master realm cannot be deleted"));
     }
     let realm = admin.realm(&state, &realm).await?;

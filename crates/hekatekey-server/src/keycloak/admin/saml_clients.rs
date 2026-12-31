@@ -161,6 +161,7 @@ pub(super) async fn create(
     body: &Map<String, Value>,
 ) -> KcResult<Uuid> {
     let wanted = wanted(body, None)?;
+    admin.check_token_settings(!wanted.settings.protocol_mappers.is_empty())?;
     check_free(state, realm, &wanted, None).await?;
     let sp = state
         .saml
@@ -198,6 +199,7 @@ pub(super) async fn update(
         ));
     }
     let wanted = wanted(body, Some(sp))?;
+    admin.check_token_settings(wanted.settings.protocol_mappers != sp.settings.protocol_mappers)?;
     check_free(state, realm, &wanted, Some(sp.id)).await?;
     save(state, admin, context, realm, sp, &wanted).await
 }

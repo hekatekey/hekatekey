@@ -22,12 +22,16 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::federated_identity::{
+    optional_string_field, resolve_provider, validate_external_value, ResolvedProvider,
+};
 use super::groups::{group_brief, group_paths};
 use super::required_actions;
 use super::roles::{check_default_role, group_grants};
 use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
+use crate::auth::federated::is_federated_session;
 use crate::auth::login_hardening::{count_request, ClientContext};
 use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail, ResetPage};
 use crate::auth::required_actions::realm_actions;
@@ -927,6 +931,86 @@ async fn groups_named(
     Ok(groups)
 }
 
+struct PendingFederatedLink {
+    provider: ResolvedProvider,
+    external_subject: String,
+    external_email: Option<String>,
+}
+
+/// Parse and validate `federatedIdentities` on `POST /users` before creating
+/// the account, failing closed if any provider is missing or any external
+/// subject is already linked.
+async fn parse_federated_identities(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    body: &Map<String, Value>,
+) -> KcResult<Vec<PendingFederatedLink>> {
+    let Some(items) = body.get("federatedIdentities").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = items.as_array() else {
+        return Err(KcError::bad_request("federatedIdentities must be a list"));
+    };
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let crate::Principal::User { session_id, .. } = &admin.principal {
+        if is_federated_session(state, *session_id).await? {
+            return Err(KcError::new(
+                StatusCode::FORBIDDEN,
+                "changing federated identities requires a direct sign-in",
+            ));
+        }
+    }
+    let mut links = Vec::with_capacity(items.len());
+    let mut seen_providers = HashSet::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(KcError::bad_request(
+                "federatedIdentities entries must be objects",
+            ));
+        };
+        let alias = optional_string_field(obj, "identityProvider")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| KcError::bad_request("identityProvider is required"))?;
+        let user_id_raw = optional_string_field(obj, "userId")?
+            .ok_or_else(|| KcError::bad_request("userId is required"))?;
+        let external_subject =
+            validate_external_value(user_id_raw, "userId", true)?.expect("required field");
+        let external_email = match optional_string_field(obj, "userName")? {
+            Some(raw) => validate_external_value(raw, "userName", false)?.map(str::to_string),
+            None => None,
+        };
+        let provider = resolve_provider(state, realm.org_id, alias)
+            .await?
+            .ok_or_else(|| {
+                KcError::bad_request(format!("Identity provider {alias:?} not found"))
+            })?;
+        if !seen_providers.insert(provider.id()) {
+            return Err(KcError::conflict("User is already linked with provider"));
+        }
+        if provider
+            .store(state)
+            .find_by_subject(provider.id(), external_subject)
+            .await
+            .map_err(db("checking federated identity conflict"))?
+            .is_some()
+        {
+            return Err(KcError::conflict(
+                "Federated identity is already linked to another user",
+            ));
+        }
+        links.push(PendingFederatedLink {
+            provider,
+            external_subject: external_subject.to_string(),
+            external_email,
+        });
+    }
+    Ok(links)
+}
+
 pub(super) async fn create(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -958,6 +1042,7 @@ pub(super) async fn create(
     service_accounts::check_username(&state, &realm, &username).await?;
     check_default_role(&state, &admin, &realm).await?;
     let groups = groups_named(&state, &admin, &realm, &body).await?;
+    let federated_links = parse_federated_identities(&state, &admin, &realm, &body).await?;
     let mut scim = json!({ "schemas": [USER_SCHEMA], "userName": username });
     let mut name = Map::new();
     if let Some(first) = string(&body, "firstName") {
@@ -983,8 +1068,16 @@ pub(super) async fn create(
         scim["active"] = Value::Bool(enabled);
     }
     let mut aliases = user::required_actions(&body)?.unwrap_or_default();
-    if let Some(password) = user::password(&body)? {
-        scim["password"] = Value::String(password.value);
+    let mut prehashed_password: Option<String> = None;
+    if let Some(password) = user::password_credential(&body)? {
+        match password.secret {
+            user::PasswordSecret::Plain(value) => {
+                scim["password"] = Value::String(value);
+            }
+            user::PasswordSecret::Hashed(hash) => {
+                prehashed_password = Some(hash);
+            }
+        }
         aliases.extend(password.temporary.then(|| UPDATE_PASSWORD.to_string()));
     }
     let actions = realm_actions(&state, realm.org_id).await?;
@@ -1004,6 +1097,14 @@ pub(super) async fn create(
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| KcError::internal("creating a user", "no id in the result"))?;
+    if let Some(hash) = prehashed_password {
+        state
+            .storage
+            .credentials
+            .set_password_hash(user_id, &hash, 0, None)
+            .await
+            .map_err(db("storing imported password hash"))?;
+    }
     required_actions::audit(&state, &admin, realm.org_id, user_id, &demanded, &[]).await;
     required_actions::report_waiting(&state, &admin, realm.org_id, user_id, &demanded).await?;
     apply_extras(&state, &admin, &realm, user_id, &body).await?;
@@ -1013,6 +1114,37 @@ pub(super) async fn create(
             .groups
             .add_group_member(realm.org_id, group, user_id)
             .await?;
+    }
+    for link in federated_links {
+        let linked = link
+            .provider
+            .store(&state)
+            .link(
+                user_id,
+                realm.org_id,
+                link.provider.version(),
+                &link.external_subject,
+                link.external_email.as_deref(),
+            )
+            .await
+            .map_err(db("linking a federated identity"))?;
+        if let Some(linked) = linked.filter(|l| l.account_id == user_id) {
+            admin
+                .audit(
+                    &state,
+                    realm.org_id,
+                    AuditEventType::BrokerIdentityLinked,
+                    Some(user_id),
+                    json!({
+                        "adminAction": "link",
+                        "providerId": link.provider.id(),
+                        "alias": link.provider.alias(),
+                        "protocol": link.provider.protocol(),
+                        "linkId": linked.id,
+                    }),
+                )
+                .await;
+        }
     }
     Ok(created(
         &state,

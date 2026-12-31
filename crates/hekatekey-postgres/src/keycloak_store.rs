@@ -92,11 +92,15 @@ CREATE TABLE IF NOT EXISTS hekatekey_keycloak_user_attributes (
     FOREIGN KEY (org_id, user_id) REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE
 );
 
--- A group's Keycloak `attributes` (name to list of values).
+-- A group's Keycloak `attributes` (name to list of values) and optional description.
 CREATE TABLE IF NOT EXISTS hekatekey_keycloak_group_attributes (
     group_id    UUID  PRIMARY KEY REFERENCES hekatekey_groups (group_id) ON DELETE CASCADE,
-    attributes  JSONB NOT NULL DEFAULT '{}'::jsonb
+    attributes  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    description TEXT
 );
+
+ALTER TABLE hekatekey_keycloak_group_attributes
+    ADD COLUMN IF NOT EXISTS description TEXT;
 
 -- What a Keycloak ClientRepresentation carries that client metadata has
 -- no field for (webOrigins, rootUrl, description, attributes, ...).

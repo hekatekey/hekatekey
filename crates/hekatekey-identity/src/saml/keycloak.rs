@@ -4,11 +4,15 @@
 //! server does not apply is refused by the one and reported by the other,
 //! never kept as if it worked.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 use super::models::{
     validate_entity_id, validate_http_url, validate_x509_cert_pem, AssertionAttributes,
-    SamlClientSettings, SamlServiceProvider, SignedMessages, UpdateSamlServiceProvider,
+    SamlClientSettings, SamlProtocolMapper, SamlServiceProvider, SignedMessages,
+    UpdateSamlServiceProvider,
 };
 use super::xmldsig::{cert_pem_to_base64_body, der_to_pem};
 use super::{
@@ -203,7 +207,7 @@ pub fn apply(
     };
     apply_members(body, &mut client, &mut unsupported)?;
     apply_attributes(body, &mut client, &mut unsupported)?;
-    apply_mappings(body, &mut client, &mut unsupported);
+    apply_mappings(body, &mut client, &mut unsupported)?;
     settle_urls(&mut client)?;
     // A value that changes nothing is a representation sent back: what the
     // client was set to stays.
@@ -420,13 +424,25 @@ fn apply_attributes(
     Ok(())
 }
 
+/// Keycloak SAML protocol mapper provider ids supported on SAML clients.
+pub const SUPPORTED_SAML_MAPPERS: &[&str] = &[
+    "saml-user-property-mapper",
+    "saml-user-attribute-mapper",
+    "saml-group-membership-mapper",
+    "saml-hardcode-attribute-mapper",
+    "saml-role-list-mapper",
+];
+
+/// Maximum number of SAML protocol mappers allowed on one client.
+const MAX_SAML_MAPPERS: usize = 64;
+
 /// What the assertion says besides the `NameID`: Keycloak's default mapper,
-/// or nothing.
+/// configured SAML protocol mappers, or nothing.
 fn apply_mappings(
     body: &Map<String, Value>,
     client: &mut UpdateSamlServiceProvider,
     unsupported: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     if let Some(scopes) = body.get("defaultClientScopes").and_then(Value::as_array) {
         let scopes: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
         if client.settings.attributes != AssertionAttributes::Profile {
@@ -444,15 +460,88 @@ fn apply_mappings(
             }
         }
     }
-    for mapper in body
-        .get("protocolMappers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = mapper.get("name").and_then(Value::as_str).unwrap_or("?");
-        unsupported.push(format!("protocol mapper {name:?} is not applied"));
+    let Some(mappers) = body.get("protocolMappers") else {
+        return Ok(());
+    };
+    if mappers.is_null() {
+        return Ok(());
     }
+    let Some(items) = mappers.as_array() else {
+        return Err("protocolMappers must be a list".to_string());
+    };
+    if items.len() > MAX_SAML_MAPPERS {
+        return Err(format!(
+            "protocolMappers: at most {MAX_SAML_MAPPERS} mappers per client"
+        ));
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut seen_names = BTreeSet::new();
+    for mapper in items {
+        let Some(obj) = mapper.as_object() else {
+            return Err("protocolMappers: each mapper must be an object".to_string());
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            return Err("protocolMappers: mapper name is required".to_string());
+        }
+        let protocol = obj.get("protocol").and_then(Value::as_str);
+        if protocol.is_some_and(|p| p != PROTOCOL) {
+            unsupported.push(format!(
+                "protocol mapper {name:?}: protocol must be {PROTOCOL:?}"
+            ));
+            continue;
+        }
+        let Some(kind) = obj
+            .get("protocolMapper")
+            .and_then(Value::as_str)
+            .filter(|k| SUPPORTED_SAML_MAPPERS.contains(k))
+        else {
+            unsupported.push(format!("protocol mapper {name:?} is not applied"));
+            continue;
+        };
+        if !seen_names.insert(name.to_string()) {
+            return Err(format!("protocolMappers: duplicate mapper name {name:?}"));
+        }
+        let mut config = BTreeMap::new();
+        if let Some(cfg) = obj.get("config").and_then(Value::as_object) {
+            for (k, v) in cfg {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        config.insert(k.clone(), s.clone());
+                    }
+                    other => {
+                        config.insert(k.clone(), other.to_string());
+                    }
+                }
+            }
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .or_else(|| {
+                client
+                    .settings
+                    .protocol_mappers
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|m| m.id)
+            })
+            .unwrap_or_else(Uuid::now_v7);
+        parsed.push(SamlProtocolMapper {
+            id,
+            name: name.to_string(),
+            protocol_mapper: kind.to_string(),
+            config,
+        });
+    }
+    client.settings.protocol_mappers = parsed;
+    Ok(())
 }
 
 /// Keycloak's fallbacks: `adminUrl` for both services, and the first
@@ -580,6 +669,24 @@ pub fn representation(sp: &SamlServiceProvider) -> Map<String, Value> {
         if let Some(text) = text {
             value[name] = Value::String(text.clone());
         }
+    }
+    if !settings.protocol_mappers.is_empty() {
+        value["protocolMappers"] = Value::Array(
+            settings
+                .protocol_mappers
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "protocol": PROTOCOL,
+                        "protocolMapper": m.protocol_mapper,
+                        "consentRequired": false,
+                        "config": m.config,
+                    })
+                })
+                .collect(),
+        );
     }
     match value {
         Value::Object(map) => map,

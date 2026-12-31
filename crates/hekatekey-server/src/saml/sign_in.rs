@@ -419,12 +419,12 @@ async fn assertion(
         one_time_use: settings.one_time_use,
         ..SamlResponseBuildParams::default()
     };
-    let (profile, groups, roles);
+    let (profile, groups);
+    let mut mapped_attributes: Vec<SamlAttribute> = Vec::new();
     match settings.attributes {
         AssertionAttributes::None => {}
         AssertionAttributes::Roles => {
-            roles = self::roles(state, org_id, user_id).await?;
-            params.attributes = &roles;
+            mapped_attributes.extend(self::roles(state, org_id, user_id).await?);
         }
         AssertionAttributes::Profile => {
             profile = state
@@ -449,6 +449,14 @@ async fn assertion(
             params.display_name = profile.name.as_deref().or(user.display_name.as_deref());
             params.groups = &groups;
         }
+    }
+    if !settings.protocol_mappers.is_empty() {
+        let extra =
+            mapped_saml_attributes(state, org_id, &user, &settings.protocol_mappers).await?;
+        mapped_attributes.extend(extra);
+    }
+    if !mapped_attributes.is_empty() {
+        params.attributes = &mapped_attributes;
     }
     let built = build_signed_saml_response(&params, &signer)
         .map_err(|e| internal_error("signing SAML Response", e))?;
@@ -490,6 +498,144 @@ async fn assertion(
         &built.base64,
         sign_in.relay_state.as_deref(),
     ))
+}
+
+/// Evaluate configured Keycloak SAML protocol mappers for `user` in `org_id`.
+async fn mapped_saml_attributes(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user: &User,
+    mappers: &[hekatekey_identity::saml::models::SamlProtocolMapper],
+) -> Result<Vec<SamlAttribute>, ApiError> {
+    let mut out = Vec::new();
+    let mut loaded_profile: Option<hekatekey_identity::oidc::UserProfile> = None;
+    let mut loaded_attrs: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut loaded_groups: Option<Vec<String>> = None;
+    let mut loaded_roles: Option<Vec<SamlAttribute>> = None;
+
+    for mapper in mappers {
+        let cfg = |key: &str| {
+            mapper
+                .config
+                .get(key)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let attr_name = cfg("attribute.name").unwrap_or(&mapper.name).to_string();
+        let friendly_name = cfg("friendly.name").map(str::to_string);
+        let name_format = cfg("attribute.nameformat")
+            .map(|fmt| match fmt {
+                "Basic" => ATTRNAME_FORMAT_BASIC.to_string(),
+                "URI Reference" => "urn:oasis:names:tc:SAML:2.0:attrname-format:uri".to_string(),
+                "Unspecified" => {
+                    "urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified".to_string()
+                }
+                other => other.to_string(),
+            })
+            .or_else(|| Some(ATTRNAME_FORMAT_BASIC.to_string()));
+
+        let values: Vec<String> = match mapper.protocol_mapper.as_str() {
+            "saml-hardcode-attribute-mapper" => cfg("attribute.value")
+                .map(|v| vec![v.to_string()])
+                .unwrap_or_default(),
+            "saml-user-property-mapper" => {
+                let prop = cfg("user.attribute").unwrap_or("");
+                if loaded_profile.is_none() {
+                    loaded_profile = Some(
+                        state
+                            .provider
+                            .oidc
+                            .user_profile(user.user_id)
+                            .await
+                            .map_err(|e| internal_error("loading user profile", e))?
+                            .unwrap_or_default(),
+                    );
+                }
+                let profile = loaded_profile.as_ref().expect("loaded above");
+                let value = match prop {
+                    "email" => user.email.clone(),
+                    "firstName" => profile.given_name.clone(),
+                    "lastName" => profile.family_name.clone(),
+                    "username" => sign_in_name::user_name(state, org_id, user.user_id)
+                        .await?
+                        .or_else(|| user.email.clone()),
+                    _ => None,
+                };
+                value.into_iter().collect()
+            }
+            "saml-user-attribute-mapper" => {
+                let key = cfg("user.attribute").unwrap_or("");
+                if loaded_attrs.is_none() {
+                    let attrs = match &state.storage.keycloak {
+                        Some(kc) => kc
+                            .user_attributes(org_id, &[user.user_id])
+                            .await
+                            .map_err(|e| internal_error("loading user attributes", e))?
+                            .remove(&user.user_id)
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default(),
+                        None => serde_json::Map::new(),
+                    };
+                    loaded_attrs = Some(attrs);
+                }
+                loaded_attrs
+                    .as_ref()
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            "saml-group-membership-mapper" => {
+                let full_path = cfg("full.path").is_none_or(|v| v != "false");
+                if loaded_groups.is_none() {
+                    let paths = match &state.storage.keycloak {
+                        Some(kc) => kc
+                            .group_paths(org_id, user.user_id)
+                            .await
+                            .map_err(|e| internal_error("loading user group paths", e))?,
+                        None => Vec::new(),
+                    };
+                    loaded_groups = Some(paths);
+                }
+                let paths = loaded_groups.as_ref().expect("loaded above");
+                if full_path {
+                    paths.clone()
+                } else {
+                    paths
+                        .iter()
+                        .filter_map(|p| p.rsplit('/').next().map(str::to_string))
+                        .collect()
+                }
+            }
+            "saml-role-list-mapper" => {
+                if loaded_roles.is_none() {
+                    loaded_roles = Some(self::roles(state, org_id, user.user_id).await?);
+                }
+                loaded_roles
+                    .as_ref()
+                    .expect("loaded above")
+                    .iter()
+                    .flat_map(|a| a.values.iter().cloned())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        if !values.is_empty() {
+            out.push(SamlAttribute {
+                name: attr_name,
+                name_format,
+                friendly_name,
+                values,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Why a sign-in ended without an assertion.
