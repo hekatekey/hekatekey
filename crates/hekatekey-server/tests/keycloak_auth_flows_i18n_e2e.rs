@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use hekatekey_server::testing::oidc::{Authorize, Browser};
+use hekatekey_server::testing::oidc::{Authorize, Browser, Landing, PASSWORD};
 use hekatekey_server::testing::realm::{world, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send};
 use hekatekey_server::ui::i18n::{self, Locale};
@@ -745,6 +745,283 @@ async fn all_41_locales_negotiate_render_and_set_rtl_direction() {
     let ja_page = authorize_with(&world, &weighted, &[]).await;
     assert_eq!(ja_page.attr("html", "lang").as_deref(), Some("ja"));
     assert_eq!(ja_page.attr("html", "dir").as_deref(), Some("ltr"));
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subflow_requirement_governs_runtime_mfa_and_put_flow_enforces_guards() {
+    let Some(world) = world("kc_p0_subflow_runtime_and_put").await else {
+        return;
+    };
+
+    // Create a member with password only (no TOTP enrolled).
+    let created_user = world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "ada",
+                "email": "ada@example.com",
+                "firstName": "Ada",
+                "lastName": "Lovelace",
+                "enabled": true,
+                "emailVerified": true,
+                "credentials": [{ "type": "password", "value": PASSWORD }],
+            }),
+        )
+        .await;
+    assert_eq!(created_user.status, 201, "{}", created_user.text);
+
+    // 1. PUT /authentication/flows/{builtin_id} is refused (400).
+    let list = world
+        .admin(Method::GET, "/authentication/flows", Value::Null)
+        .await;
+    let browser_id = list
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["alias"] == "browser")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        world
+            .admin(
+                Method::PUT,
+                &format!("/authentication/flows/{browser_id}"),
+                json!({
+                    "alias": "browser",
+                    "description": "tampered",
+                    "authenticationExecutions": [],
+                }),
+            )
+            .await
+            .status,
+        400
+    );
+
+    // 2. Create custom flow with password execution + subflow holding REQUIRED auth-otp-form.
+    let flow_res = world
+        .admin(
+            Method::POST,
+            "/authentication/flows",
+            json!({
+                "alias": "subflow-browser",
+                "description": "Subflow MFA test",
+                "authenticationExecutions": [{
+                    "authenticator": "auth-username-password-form",
+                    "requirement": "REQUIRED",
+                    "priority": 10,
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(flow_res.status, 201, "{}", flow_res.text);
+    let flow_id = last_segment(flow_res.header("location").unwrap());
+
+    let sub_res = world
+        .admin(
+            Method::POST,
+            "/authentication/flows/subflow-browser/executions/flow",
+            json!({ "alias": "mfa-subflow", "type": "basic-flow" }),
+        )
+        .await;
+    assert_eq!(sub_res.status, 201, "{}", sub_res.text);
+    let subflow_id = last_segment(sub_res.header("location").unwrap());
+
+    let otp_res = world
+        .admin(
+            Method::POST,
+            "/authentication/executions",
+            json!({
+                "parentFlow": subflow_id,
+                "authenticator": "auth-otp-form",
+                "requirement": "REQUIRED",
+            }),
+        )
+        .await;
+    assert_eq!(otp_res.status, 201, "{}", otp_res.text);
+
+    // Bind custom flow as browserFlow.
+    assert_eq!(
+        world
+            .set(json!({ "browserFlow": "subflow-browser" }))
+            .await
+            .status,
+        204
+    );
+
+    // Renaming a bound flow via PUT /flows/{id} is refused (400).
+    assert_eq!(
+        world
+            .admin(
+                Method::PUT,
+                &format!("/authentication/flows/{flow_id}"),
+                json!({ "alias": "renamed-bound-flow", "description": "nope" }),
+            )
+            .await
+            .status,
+        400
+    );
+    // Updating description while keeping alias intact succeeds (204).
+    assert_eq!(
+        world
+            .admin(
+                Method::PUT,
+                &format!("/authentication/flows/{flow_id}"),
+                json!({ "alias": "subflow-browser", "description": "Updated description" }),
+            )
+            .await
+            .status,
+        204
+    );
+
+    // Locate the subflow execution ID on `subflow-browser`.
+    let execs = world
+        .admin(
+            Method::GET,
+            "/authentication/flows/subflow-browser/executions",
+            Value::Null,
+        )
+        .await;
+    let subflow_exec_id = execs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["flowId"] == subflow_id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Case A: Subflow is DISABLED (default) -> REQUIRED child OTP must NOT trigger MFA!
+    let b_disabled = Browser::new(&world.app);
+    let (landing, _) = world.authorize(&b_disabled, "openid").await;
+    let after_disabled = b_disabled
+        .login(&landing.page(), "ada@example.com", PASSWORD)
+        .await;
+    assert!(
+        matches!(after_disabled, Landing::Client { .. }),
+        "DISABLED subflow must not enforce MFA, got page: {}",
+        after_disabled.page().url
+    );
+
+    // Case B: Subflow is ALTERNATIVE -> REQUIRED child OTP must still NOT force mandatory MFA!
+    assert_eq!(
+        world
+            .admin(
+                Method::PUT,
+                "/authentication/flows/subflow-browser/executions",
+                json!({ "id": subflow_exec_id, "requirement": "ALTERNATIVE" }),
+            )
+            .await
+            .status,
+        204
+    );
+    let b_alt = Browser::new(&world.app);
+    let (landing, _) = world.authorize(&b_alt, "openid").await;
+    let after_alt = b_alt
+        .login(&landing.page(), "ada@example.com", PASSWORD)
+        .await;
+    assert!(
+        matches!(after_alt, Landing::Client { .. }),
+        "ALTERNATIVE subflow must not enforce mandatory MFA, got page: {}",
+        after_alt.page().url
+    );
+
+    // 3. PUT /flows/{id} replacing authenticationExecutions prunes orphaned configs.
+    let disposable = world
+        .admin(
+            Method::POST,
+            "/authentication/flows",
+            json!({ "alias": "cfg-prune-flow" }),
+        )
+        .await;
+    assert_eq!(disposable.status, 201);
+    let disposable_id = last_segment(disposable.header("location").unwrap());
+    let exec_res = world
+        .admin(
+            Method::POST,
+            "/authentication/flows/cfg-prune-flow/executions/execution",
+            json!({ "provider": "auth-otp-form" }),
+        )
+        .await;
+    assert_eq!(exec_res.status, 201);
+    let exec_id = last_segment(exec_res.header("location").unwrap());
+    let cfg_res = world
+        .admin(
+            Method::POST,
+            &format!("/authentication/executions/{exec_id}/config"),
+            json!({ "alias": "ephemeral-cfg", "config": { "k": "v" } }),
+        )
+        .await;
+    assert_eq!(cfg_res.status, 201);
+    let cfg_id = last_segment(cfg_res.header("location").unwrap());
+    assert_eq!(
+        world
+            .admin(
+                Method::GET,
+                &format!("/authentication/config/{cfg_id}"),
+                Value::Null,
+            )
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        world
+            .admin(
+                Method::PUT,
+                &format!("/authentication/flows/{disposable_id}"),
+                json!({
+                    "alias": "cfg-prune-flow",
+                    "description": "cleared",
+                    "authenticationExecutions": [],
+                }),
+            )
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        world
+            .admin(
+                Method::GET,
+                &format!("/authentication/config/{cfg_id}"),
+                Value::Null,
+            )
+            .await
+            .status,
+        404
+    );
+
+    // Case C: Subflow is REQUIRED -> REQUIRED child OTP DOES enforce mandatory MFA (CONFIGURE_TOTP)!
+    assert_eq!(
+        world
+            .admin(
+                Method::PUT,
+                "/authentication/flows/subflow-browser/executions",
+                json!({ "id": subflow_exec_id, "requirement": "REQUIRED" }),
+            )
+            .await
+            .status,
+        204
+    );
+    let b_req = Browser::new(&world.app);
+    let (landing, _) = world.authorize(&b_req, "openid").await;
+    let after_req = b_req
+        .login(&landing.page(), "ada@example.com", PASSWORD)
+        .await;
+    let totp_page = after_req.page();
+    assert!(
+        totp_page.has("#kc-action[data-action=CONFIGURE_TOTP]"),
+        "REQUIRED subflow with REQUIRED auth-otp-form must show CONFIGURE_TOTP, got {}",
+        totp_page.url
+    );
 
     world.done().await;
 }

@@ -949,19 +949,28 @@ pub(super) async fn update(
         &state,
         &admin,
         &realm,
-        move |_, flows, _| {
+        move |document, flows, configs| {
             let at = flows
                 .iter()
                 .position(|flow| flow["id"] == json!(flow_id))
                 .ok_or_else(|| Error::not_found("authentication flow", flow_id.clone()))?;
             let current = flows[at].clone();
-            if is_built_in(&current) && current["alias"] != json!(alias) {
-                return Err(Error::bad_request("A built-in flow cannot be renamed"));
+            if is_built_in(&current) {
+                return Err(Error::bad_request("A built-in flow cannot be modified"));
             }
-            if current["alias"] != json!(alias)
-                && flows.iter().any(|flow| flow["alias"] == json!(alias))
-            {
-                return Err(Error::Conflict("Authentication flow already exists".into()));
+            let current_alias = current
+                .get("alias")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if current_alias != alias {
+                if flow_is_bound(document, current_alias) {
+                    return Err(Error::bad_request(
+                        "Authentication flow is currently bound to the realm and cannot be renamed",
+                    ));
+                }
+                if flows.iter().any(|flow| flow["alias"] == json!(alias)) {
+                    return Err(Error::Conflict("Authentication flow already exists".into()));
+                }
             }
             let mut replacement = body.clone();
             replacement.insert("id".into(), json!(flow_id));
@@ -971,6 +980,7 @@ pub(super) async fn update(
                 .entry("authenticationExecutions")
                 .or_insert_with(|| current["authenticationExecutions"].clone());
             flows[at] = Value::Object(replacement);
+            prune_orphaned_configs(flows, configs);
             Ok(())
         },
         what,
@@ -1039,6 +1049,16 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn bounded_copy_alias(src_alias: &str, short_id: &str) -> String {
+    let suffix = format!(" copy {short_id}");
+    let max_prefix = MAX_ALIAS_LEN.saturating_sub(suffix.len());
+    let mut end = src_alias.len().min(max_prefix);
+    while end > 0 && !src_alias.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &src_alias[..end])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clone_flow_tree(
     source_id: &str,
@@ -1066,7 +1086,7 @@ fn clone_flow_tree(
         .unwrap_or("flow")
         .to_string();
     let alias =
-        new_alias.unwrap_or_else(|| format!("{src_alias} copy {}", &new_id.to_string()[..8]));
+        new_alias.unwrap_or_else(|| bounded_copy_alias(&src_alias, &new_id.to_string()[..8]));
     cloned.insert("id".into(), json!(new_id));
     cloned.insert("alias".into(), json!(alias));
     cloned.insert("builtIn".into(), json!(false));
@@ -1965,7 +1985,87 @@ pub(super) async fn delete_config(
 
 // ── Runtime Flow Evaluation Helpers ──────────────────────────────────────
 
-fn collect_flow_executions(flows: &[Value], root_alias: &str) -> Vec<Value> {
+struct RuntimeExecution {
+    provider: String,
+    requirement: String,
+    /// `true` only when this execution AND every ancestor subflow up to the
+    /// bound root flow have `requirement == "REQUIRED"`.
+    mandatory_chain: bool,
+}
+
+fn collect_runtime_executions_rec(
+    flows: &[Value],
+    current_flow: &Value,
+    parent_mandatory: bool,
+    depth: usize,
+    out: &mut Vec<RuntimeExecution>,
+    visited: &mut HashSet<String>,
+) {
+    if depth > MAX_FLOW_DEPTH {
+        return;
+    }
+    let Some(flow_id) = current_flow.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    if !visited.insert(flow_id.to_string()) {
+        return;
+    }
+    let mut execs = current_flow
+        .get("authenticationExecutions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    sort_executions_by_priority(&mut execs);
+    for exec in execs {
+        let req = exec
+            .get("requirement")
+            .and_then(Value::as_str)
+            .unwrap_or("DISABLED");
+        let is_subflow = exec
+            .get("authenticatorFlow")
+            .or_else(|| exec.get("authenticationFlow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || exec.get("flowId").and_then(Value::as_str).is_some();
+        if is_subflow {
+            if req == "DISABLED" {
+                continue;
+            }
+            if let Some(sub_id) = exec.get("flowId").and_then(Value::as_str) {
+                if let Some(sub) = flows
+                    .iter()
+                    .find(|f| f.get("id").and_then(Value::as_str) == Some(sub_id))
+                {
+                    let child_mandatory = parent_mandatory && req == "REQUIRED";
+                    collect_runtime_executions_rec(
+                        flows,
+                        sub,
+                        child_mandatory,
+                        depth + 1,
+                        out,
+                        visited,
+                    );
+                }
+            }
+            continue;
+        }
+        let Some(provider) = exec
+            .get("providerId")
+            .or_else(|| exec.get("authenticator"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        out.push(RuntimeExecution {
+            provider: provider.to_string(),
+            requirement: req.to_string(),
+            mandatory_chain: parent_mandatory && req == "REQUIRED",
+        });
+    }
+}
+
+fn collect_runtime_executions(flows: &[Value], root_alias: &str) -> Vec<RuntimeExecution> {
     let Some(root) = flows
         .iter()
         .find(|f| f.get("alias").and_then(Value::as_str) == Some(root_alias))
@@ -1974,7 +2074,7 @@ fn collect_flow_executions(flows: &[Value], root_alias: &str) -> Vec<Value> {
     };
     let mut out = Vec::new();
     let mut visited = HashSet::new();
-    execution_info_list(flows, &[], root, 0, &mut out, &mut visited);
+    collect_runtime_executions_rec(flows, root, true, 0, &mut out, &mut visited);
     out
 }
 
@@ -1992,13 +2092,12 @@ pub(crate) async fn mfa_required(
         .and_then(Value::as_str)
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
-    let executions = collect_flow_executions(&all, binding);
+    let executions = collect_runtime_executions(&all, binding);
     let required = executions.iter().any(|execution| {
-        let provider = execution["providerId"]
-            .as_str()
-            .or_else(|| execution["authenticator"].as_str());
-        matches!(provider, Some("auth-otp-form" | "webauthn-authenticator"))
-            && execution["requirement"] == json!("REQUIRED")
+        matches!(
+            execution.provider.as_str(),
+            "auth-otp-form" | "webauthn-authenticator"
+        ) && execution.mandatory_chain
     });
     Ok(required)
 }
@@ -2048,26 +2147,20 @@ pub(crate) async fn browser_login_methods(
         .and_then(Value::as_str)
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
-    let executions = collect_flow_executions(&all, binding);
+    let executions = collect_runtime_executions(&all, binding);
     if executions.is_empty() {
         return Ok(BrowserLoginMethods::default());
     }
-    let requirement_of = |name: &str| {
-        executions.iter().find_map(|execution| {
-            let provider = execution["providerId"]
-                .as_str()
-                .or_else(|| execution["authenticator"].as_str());
-            (provider == Some(name))
-                .then(|| execution["requirement"].as_str())
-                .flatten()
-        })
-    };
-    let passkey_passwordless = match requirement_of("webauthn-authenticator-passwordless") {
-        Some("REQUIRED") => PasskeyPasswordlessMode::Required,
-        Some("ALTERNATIVE") => PasskeyPasswordlessMode::Alternative,
+    let find_exec = |name: &str| executions.iter().find(|e| e.provider == name);
+    let passkey_passwordless = match find_exec("webauthn-authenticator-passwordless") {
+        Some(exec) if exec.mandatory_chain => PasskeyPasswordlessMode::Required,
+        Some(exec) if matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE") => {
+            PasskeyPasswordlessMode::Alternative
+        }
         _ => PasskeyPasswordlessMode::Disabled,
     };
-    let password_disabled = requirement_of("auth-username-password-form") == Some("DISABLED");
+    let password_disabled =
+        find_exec("auth-username-password-form").is_some_and(|exec| exec.requirement == "DISABLED");
     // When passwordless WebAuthn is REQUIRED, password-only sign-in must not
     // be accepted; when DISABLED, keep password sign-in available so a realm
     // cannot end up with zero local sign-in methods.
@@ -2077,13 +2170,24 @@ pub(crate) async fn browser_login_methods(
         PasskeyPasswordlessMode::Disabled => true,
     };
     let identifier_first = password_enabled
-        && matches!(
-            requirement_of("auth-username-form"),
-            Some("REQUIRED" | "ALTERNATIVE")
-        );
+        && find_exec("auth-username-form")
+            .is_some_and(|exec| matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE"));
     Ok(BrowserLoginMethods {
         password_enabled,
         passkey_passwordless,
         identifier_first,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_copy_alias_respects_max_len_and_utf8_boundaries() {
+        let long_utf8 = "é".repeat(200); // 400 bytes
+        let copied = bounded_copy_alias(&long_utf8, "deadbeef");
+        assert!(copied.len() <= MAX_ALIAS_LEN);
+        assert!(copied.ends_with(" copy deadbeef"));
+    }
 }
