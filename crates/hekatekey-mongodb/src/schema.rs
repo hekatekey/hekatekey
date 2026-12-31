@@ -58,10 +58,25 @@ struct Index {
     collection: &'static str,
     /// Fields, each ascending (1) or descending (-1).
     keys: &'static [(&'static str, i32)],
+    /// Whether the indexed field stores BSON arrays (Firestore Enterprise
+    /// requires explicit `multikey: true` at index creation time).
+    multikey: bool,
 }
 
 const fn index(collection: &'static str, keys: &'static [(&'static str, i32)]) -> Index {
-    Index { collection, keys }
+    Index {
+        collection,
+        keys,
+        multikey: false,
+    }
+}
+
+const fn multikey_index(collection: &'static str, keys: &'static [(&'static str, i32)]) -> Index {
+    Index {
+        collection,
+        keys,
+        multikey: true,
+    }
 }
 
 /// The field a document expires by. An index on it alone deletes the document
@@ -262,8 +277,8 @@ const STEPS: &[Step] = &[
         indexes: &[
             index(JWT_REPLAY, &[(TTL, 1)]),
             index(EPHEMERAL, &[(TTL, 1)]),
-            index(OAUTH_CLIENTS, &[("redirect_origins", 1)]),
-            index(OAUTH_CLIENT_POLICIES, &[("web_origins", 1)]),
+            multikey_index(OAUTH_CLIENTS, &[("redirect_origins", 1)]),
+            multikey_index(OAUTH_CLIENT_POLICIES, &[("web_origins", 1)]),
         ],
     },
     Step {
@@ -549,6 +564,20 @@ const STEPS: &[Step] = &[
             index(REFRESH_TOKENS, &[("family_id", 1), ("used_at", 1)]),
         ],
     },
+    // Shared Signals push head lookups sorted by `_id` without filtering on `signed`.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("_id", 1)],
+            ),
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("control", 1), ("_id", 1)],
+            ),
+        ],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -718,12 +747,25 @@ async fn keep(lease: &Lease) -> Result<(), Error> {
     ))
 }
 
-fn index_model(index: &Index) -> IndexModel {
-    let keys: Document = index
+fn index_keys_doc(index: &Index) -> Document {
+    index
         .keys
         .iter()
         .map(|(field, order)| (field.to_string(), Bson::Int32(*order)))
-        .collect();
+        .collect()
+}
+
+fn default_index_name(index: &Index) -> String {
+    index
+        .keys
+        .iter()
+        .map(|(field, order)| format!("{field}_{order}"))
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn index_model(index: &Index) -> IndexModel {
+    let keys = index_keys_doc(index);
     let expires = matches!(index.keys, [(TTL, _)]);
     let options = IndexOptions::builder()
         .expire_after(expires.then_some(Duration::ZERO))
@@ -763,10 +805,26 @@ async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
     const INDEX_ALREADY_EXISTS: i32 = 68;
     const MAX_INDEX_TRIES: u32 = 12;
     for attempt in 1..=MAX_INDEX_TRIES {
-        let result = db
-            .collection::<Document>(index.collection)
-            .create_index(index_model(index))
-            .await;
+        let result = if db.is_load_balanced() && index.multikey {
+            db.database()
+                .run_command(doc! {
+                    "createIndexes": index.collection,
+                    "indexes": [
+                        doc! {
+                            "key": index_keys_doc(index),
+                            "name": default_index_name(index),
+                            "multikey": true,
+                        }
+                    ],
+                })
+                .await
+                .map(|_| ())
+        } else {
+            db.collection::<Document>(index.collection)
+                .create_index(index_model(index))
+                .await
+                .map(|_| ())
+        };
         match result {
             Ok(_) => return Ok(()),
             Err(e)

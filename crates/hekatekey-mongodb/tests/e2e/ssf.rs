@@ -719,3 +719,163 @@ async fn ssf_subjects_are_capped_atomically_and_fan_out_uses_indexed_keys() {
 
     test.drop().await;
 }
+
+#[tokio::test]
+async fn ssf_delete_stream_uses_durable_job_and_disable_bounds_cleanup() {
+    use hekatekey_mongodb::bson::{doc, Document};
+    use hekatekey_mongodb::work::finish_due;
+
+    let Some(test) = migrated().await else { return };
+    let stores = storage(test.db.clone());
+    let org = stores
+        .orgs
+        .create_organization("SsfDurableOrg")
+        .await
+        .unwrap()
+        .org_id;
+    let receiver = Uuid::now_v7();
+
+    let stream = stores
+        .ssf
+        .create_stream(
+            NewStream {
+                stream_id: "stream-durable-1".into(),
+                org_id: org,
+                receiver_id: receiver,
+                audience: "client-1".into(),
+                properties: push_props(),
+            },
+            5,
+        )
+        .await
+        .unwrap()
+        .expect("stream created");
+
+    let subj = SubjectIdentifier::parse(json!({
+        "format": "email",
+        "email": "durable@example.com"
+    }))
+    .unwrap();
+    assert!(stores
+        .ssf
+        .set_subject(&stream.stream_id, &subj, true, 10)
+        .await
+        .unwrap());
+    stores
+        .ssf
+        .enqueue(NewDelivery {
+            jti: "jti-durable-1".into(),
+            stream_id: stream.stream_id.clone(),
+            event_id: None,
+            event_type: CAEP_SESSION_REVOKED.into(),
+            control: false,
+            claims: json!({ "event": CAEP_SESSION_REVOKED }),
+        })
+        .await
+        .unwrap();
+
+    // Disabling clears pending non-control deliveries created at or before
+    // disabled_at, and re-enabling + enqueueing immediately succeeds cleanly.
+    stores
+        .ssf
+        .set_status(
+            &stream.stream_id,
+            StreamStatus::Disabled,
+            Some("paused".into()),
+            StatusActor::Administrator,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        test.db
+            .collection::<Document>("ssf_deliveries")
+            .count_documents(doc! { "stream_id": &stream.stream_id })
+            .await
+            .unwrap(),
+        0
+    );
+    stores
+        .ssf
+        .set_status(
+            &stream.stream_id,
+            StreamStatus::Enabled,
+            None,
+            StatusActor::Administrator,
+            None,
+        )
+        .await
+        .unwrap();
+    stores
+        .ssf
+        .enqueue(NewDelivery {
+            jti: "jti-durable-2".into(),
+            stream_id: stream.stream_id.clone(),
+            event_id: None,
+            event_type: CAEP_SESSION_REVOKED.into(),
+            control: false,
+            claims: json!({ "event": CAEP_SESSION_REVOKED }),
+        })
+        .await
+        .unwrap();
+
+    // Deleting the stream leaves a durable Job::SsfStream, drains all child
+    // collections, and prevents reusing the same stream_id until finish_due.
+    assert!(stores.ssf.delete_stream(&stream.stream_id).await.unwrap());
+    let reuse_before = stores
+        .ssf
+        .create_stream(
+            NewStream {
+                stream_id: stream.stream_id.clone(),
+                org_id: org,
+                receiver_id: receiver,
+                audience: "client-1".into(),
+                properties: push_props(),
+            },
+            5,
+        )
+        .await;
+    assert!(
+        reuse_before.is_err(),
+        "stream_id must remain reserved while Job::SsfStream is pending"
+    );
+
+    finish_due(&test.db, Utc::now() + Duration::minutes(30))
+        .await
+        .unwrap();
+    for collection in [
+        "ssf_streams",
+        "ssf_stream_subjects",
+        "ssf_stream_subject_keys",
+        "ssf_deliveries",
+    ] {
+        assert_eq!(
+            test.db
+                .collection::<Document>(collection)
+                .count_documents(doc! { "stream_id": &stream.stream_id })
+                .await
+                .unwrap(),
+            0,
+            "{collection} must be empty after delete_stream + finish_due"
+        );
+    }
+
+    // After finish_due clears the job, recreating the stream_id succeeds.
+    assert!(stores
+        .ssf
+        .create_stream(
+            NewStream {
+                stream_id: stream.stream_id.clone(),
+                org_id: org,
+                receiver_id: receiver,
+                audience: "client-1".into(),
+                properties: push_props(),
+            },
+            5,
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+    test.drop().await;
+}

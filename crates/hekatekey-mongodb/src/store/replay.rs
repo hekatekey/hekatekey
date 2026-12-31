@@ -48,23 +48,41 @@ impl JwtReplayStore for MongoJwtReplayStore {
             "ttl": date(exp),
         };
         let collection = self.db.collection::<Document>(JWT_REPLAY);
-        match collection.insert_one(document).await {
-            Ok(_) => Ok(true),
-            Err(e) if is_duplicate(&e) => {
-                // Single-document atomic replacement only if the existing entry
-                // has already expired.
-                let at = now();
-                let updated = collection
-                    .update_one(
-                        doc! { "_id": &id, "expires_at": { "$lt": micros(at) } },
-                        doc! { "$set": { "expires_at": micros(exp), "ttl": date(exp) } },
-                    )
-                    .await
-                    .map_err(db_error)?;
-                Ok(updated.matched_count == 1)
+        for _ in 0..3 {
+            match collection.insert_one(document.clone()).await {
+                Ok(_) => return Ok(true),
+                Err(e) if is_duplicate(&e) => {
+                    // Single-document atomic replacement only if the existing
+                    // entry has already expired.
+                    let at = now();
+                    let updated = collection
+                        .update_one(
+                            doc! { "_id": &id, "expires_at": { "$lt": micros(at) } },
+                            doc! { "$set": { "expires_at": micros(exp), "ttl": date(exp) } },
+                        )
+                        .await
+                        .map_err(db_error)?;
+                    if updated.matched_count == 1 {
+                        return Ok(true);
+                    }
+                    // If the TTL reaper deleted the expired entry between
+                    // `insert_one` and `update_one`, retry the insert rather
+                    // than reporting a false replay.
+                    if collection
+                        .find_one(doc! { "_id": &id })
+                        .projection(doc! { "_id": 1 })
+                        .await
+                        .map_err(db_error)?
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                Err(e) => return Err(db_error(e)),
             }
-            Err(e) => Err(db_error(e)),
         }
+        Ok(false)
     }
 
     #[tracing::instrument(skip(self))]
