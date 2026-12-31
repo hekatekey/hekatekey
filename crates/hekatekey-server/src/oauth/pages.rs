@@ -500,6 +500,9 @@ fn flash_text(
     >],
 ) -> Option<String> {
     let key = key?;
+    if let Some(decoded) = crate::ui::password_errors::decode_flash(locale, key) {
+        return Some(decoded);
+    }
     i18n::strings(locale, theme_texts).get(key).cloned()
 }
 
@@ -586,6 +589,18 @@ pub(crate) async fn render_step_page(
 
 // ── handlers ─────────────────────────────────────────────────────────────
 
+/// Query parameters accepted by `GET /login`.
+#[derive(serde::Deserialize)]
+pub struct LoginPageQuery {
+    pub interaction: Uuid,
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// When set in identifier-first flows, clears the stored identifier and
+    /// returns to the username step.
+    #[serde(default)]
+    pub restart_user: Option<String>,
+}
+
 /// The sign-in page.
 #[utoipa::path(get, path = "/login", security(()), tag = "oauth",
     params(("interaction" = String, Query, description = "The interaction id"),
@@ -594,14 +609,29 @@ pub(crate) async fn render_step_page(
 pub async fn login_page(
     State(state): State<HekatekeyState>,
     headers: HeaderMap,
-    Query(query): Query<InteractionQuery>,
+    Query(query): Query<LoginPageQuery>,
 ) -> Response {
-    let mut interaction = match load_or_expired(&state, &headers, &query).await {
+    let interaction_query = InteractionQuery {
+        interaction: query.interaction,
+        lang: query.lang,
+    };
+    let mut interaction = match load_or_expired(&state, &headers, &interaction_query).await {
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
+    let mut changed = false;
     if interaction.state.request.prompt.create {
         interaction.state.request.prompt.create = false;
+        changed = true;
+    }
+    let restart_user = query
+        .restart_user
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+    if restart_user && interaction.state.login_name.take().is_some() {
+        changed = true;
+    }
+    if changed {
         if let Err(e) = interaction::save(&state, &interaction).await {
             return e.into_response();
         }
@@ -683,6 +713,7 @@ pub async fn login_page(
                         "alias": p.alias,
                         "display_name": p.display_name,
                         "preset": p.preset,
+                        "icon": crate::ui::provider_icons::icon_json(p.preset, &p.alias),
                         "href": crate::broker::sign_in_url(&base, org_id, &p.alias, interaction.id),
                     })
                 })
@@ -721,6 +752,7 @@ pub async fn login_page(
         }
         None => false,
     };
+    let change_user_url = format!("{base}/login?interaction={}&restart_user=1", interaction.id);
     render_step_page(
         &state,
         &headers,
@@ -728,15 +760,36 @@ pub async fn login_page(
         Page::Login,
         "/login",
         |interaction| {
+            let prefilled_email = if restart_user {
+                None
+            } else {
+                interaction
+                    .state
+                    .login_name
+                    .clone()
+                    .or(hinted)
+                    .or(login_hint)
+                    .or(signed_in)
+            };
+            let login_step = if !login_methods.password_enabled {
+                "none"
+            } else if login_methods.identifier_first {
+                if prefilled_email.as_deref().is_some_and(|s| !s.is_empty()) {
+                    "password"
+                } else {
+                    "username"
+                }
+            } else {
+                "combined"
+            };
             json!({
                 "form": {
-                    "email": interaction.state.login_name.clone()
-                        .or(hinted)
-                        .or(login_hint)
-                        .or(signed_in),
+                    "email": prefilled_email,
                 },
                 "sign_in_with": asked_for,
                 "password_enabled": login_methods.password_enabled,
+                "login_step": login_step,
+                "change_user_url": change_user_url,
                 "webauthn": webauthn,
                 "remember_me": remember_me,
                 "remembered": interaction.state.remember_me,
@@ -1102,13 +1155,21 @@ pub(crate) async fn posted_interaction(
     };
     let csrf = params.get("csrf").ok().flatten().unwrap_or_default();
     if !interaction.csrf_matches(csrf) {
-        return Err(render::error_page(
+        let client = authorize::client_of(state, &interaction.state.request)
+            .await
+            .ok();
+        let org = theme_org(state, &interaction, client.as_ref()).await;
+        let back_url = client
+            .as_ref()
+            .and_then(|c| c.metadata.client_uri.as_deref());
+        return Err(render::error_page_with_back(
             state,
             headers,
-            None,
+            org,
             locale,
             "invalid_request",
             "error.invalid_request",
+            back_url,
         )
         .await);
     }
@@ -1119,7 +1180,7 @@ pub(crate) async fn back_to(
     state: &HekatekeyState,
     interaction: &mut Interaction,
     path: &str,
-    flash: &'static str,
+    flash: &str,
 ) -> Response {
     interaction.state.flash = Some(flash.to_string());
     if let Err(e) = interaction::save(state, interaction).await {
@@ -1175,7 +1236,8 @@ pub async fn login_submit(
             .unwrap_or_default()
             .to_string();
         let wants_discover = params.get("discover").ok().flatten().is_some();
-        if wants_discover || (password.is_empty() && !email.trim().is_empty()) {
+        let is_username_step = params.get("step").ok().flatten() == Some("username");
+        if is_username_step || wants_discover || (password.is_empty() && !email.trim().is_empty()) {
             if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
                 .await
                 .is_some()
@@ -1189,6 +1251,15 @@ pub async fn login_submit(
                 .await;
             }
             let trimmed = email.trim();
+            if is_username_step && trimmed.is_empty() {
+                return back_to(
+                    &state,
+                    &mut interaction,
+                    "/login",
+                    "login.error.credentials",
+                )
+                .await;
+            }
             let org = match authorize::client_of(&state, &interaction.state.request).await {
                 Ok(client) => sign_in_name::organization_of(&state, &client)
                     .await
@@ -1208,6 +1279,14 @@ pub async fn login_submit(
                     let target = super::append_query(&url, &[("login_hint", trimmed)]);
                     return super::see_other(&target);
                 }
+            }
+            if is_username_step {
+                interaction.state.login_name =
+                    Some(trimmed.to_lowercase()).filter(|n| n.len() <= 320);
+                if let Err(e) = interaction::save(&state, &interaction).await {
+                    return e.into_response();
+                }
+                return to_step(&state, &interaction, "/login").await;
             }
             if wants_discover {
                 interaction.state.login_name =
@@ -1398,10 +1477,26 @@ pub async fn register_submit(
             &state,
             &mut interaction,
             "/login/register",
-            "register.error",
+            "action.error.password_mismatch",
         )
         .await;
         return interaction::with_cookies(response, cookies);
+    }
+    // Check password policy before checking account existence so specific
+    // policy reasons never reveal whether an email is already registered.
+    let holder = crate::auth::new_password::Holder::Member {
+        org_id,
+        user_name: (!username.is_empty()).then_some(username.as_str()),
+        email: (!email.is_empty()).then_some(email.as_str()),
+    };
+    match crate::auth::new_password::check_violations(&state, holder, &password).await {
+        Ok(Ok(())) => {}
+        Ok(Err(violations)) => {
+            let flash = crate::ui::password_errors::encode_flash(&violations);
+            let response = back_to(&state, &mut interaction, "/login/register", &flash).await;
+            return interaction::with_cookies(response, cookies);
+        }
+        Err(e) => return e.into_response(),
     }
     let scim = json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],

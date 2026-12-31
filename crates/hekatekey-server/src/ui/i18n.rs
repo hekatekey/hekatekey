@@ -97,6 +97,8 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("login.password", "Password", "Senha"),
     ("login.remember_me", "Remember me", "Lembrar de mim"),
     ("login.submit", "Sign in", "Entrar"),
+    ("login.continue", "Continue", "Continuar"),
+    ("login.change_user", "Change user", "Trocar usuário"),
     (
         "login.passkey",
         "Sign in with a passkey",
@@ -238,6 +240,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Volte ao aplicativo e tente novamente. Se o problema continuar, entre em contato com o suporte dele.",
     ),
     ("error.code_label", "Error code", "Código do erro"),
+    (
+        "error.back_to_app",
+        "Back to application",
+        "Voltar ao aplicativo",
+    ),
     (
         "error.invalid_request",
         "The application sent an invalid request.",
@@ -440,6 +447,8 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("account.totp.heading", "Authenticator app (TOTP)", "Aplicativo autenticador (TOTP)"),
     ("account.totp.enabled", "Two-factor authenticator app is enabled.", "O aplicativo autenticador em duas etapas está ativado."),
     ("account.totp.disabled", "No authenticator app is configured.", "Nenhum aplicativo autenticador está configurado."),
+    ("account.totp.setup", "Set up authenticator app", "Configurar aplicativo autenticador"),
+    ("account.totp.confirm", "Activate authenticator app", "Ativar aplicativo autenticador"),
     ("account.totp.disable", "Disable authenticator app", "Desativar aplicativo autenticador"),
     ("account.passkeys.heading", "Passkeys and security keys", "Chaves de acesso e segurança"),
     ("account.passkeys.none", "No passkeys or security keys are registered.", "Nenhuma chave de acesso ou segurança cadastrada."),
@@ -451,6 +460,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("account.linked.none", "No identity providers are configured for this realm.", "Nenhum provedor de identidade está configurado para este realm."),
     ("account.notice.profile_saved", "Your profile has been updated.", "Seu perfil foi atualizado."),
     ("account.notice.password_updated", "Your password has been updated and other sessions were signed out.", "Sua senha foi atualizada e as outras sessões foram encerradas."),
+    ("account.notice.totp_enabled", "Your authenticator app has been enabled.", "Seu aplicativo autenticador foi ativado."),
     ("account.notice.totp_disabled", "Your authenticator app has been disabled.", "Seu aplicativo autenticador foi desativado."),
     ("account.notice.passkey_removed", "The passkey has been removed.", "A chave de acesso foi removida."),
     ("account.notice.session_revoked", "The session has been signed out.", "A sessão foi encerrada."),
@@ -507,8 +517,13 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.CONFIGURE_TOTP.heading", "Mobile authenticator setup", "Configurar autenticador"),
     (
         "action.totp_help",
-        "Add this key to your authenticator app, then enter the code it shows.",
-        "Adicione esta chave ao seu aplicativo autenticador e digite o código que ele mostrar.",
+        "Scan the QR code or add this key to your authenticator app, then enter the code it shows.",
+        "Escaneie o código QR ou adicione esta chave ao seu aplicativo autenticador e digite o código que ele mostrar.",
+    ),
+    (
+        "action.totp_qr_label",
+        "QR code for authenticator app setup",
+        "Código QR para configuração do aplicativo autenticador",
     ),
     ("action.totp_code", "One-time code", "Código de uso único"),
     ("action.error.totp", "Invalid authenticator code.", "Código do autenticador inválido."),

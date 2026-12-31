@@ -87,6 +87,32 @@
   </form>
   {% else %}
   <p class="ws-muted" id="totp-status">{{ t["account.totp.disabled"] }}</p>
+  {% if account.totp_setup %}
+  <p class="ws-subtitle">{{ t["action.totp_help"] }}</p>
+  {% if account.totp_setup.qr %}
+  <div class="ws-qr" id="account-totp-qr">
+    <svg viewBox="0 0 {{ account.totp_setup.qr.size }} {{ account.totp_setup.qr.size }}" width="200" height="200" role="img" aria-label="{{ t['action.totp_qr_label'] }}" focusable="false">
+      <rect width="100%" height="100%" fill="#ffffff"/>
+      <path fill="#000000" d="{{ account.totp_setup.qr.path }}"/>
+    </svg>
+  </div>
+  {% endif %}
+  <p class="ws-code-display" id="account-totp-secret">{{ account.totp_setup.secret }}</p>
+  <p class="ws-note"><a id="account-totp-url" href="{{ account.totp_setup.url }}">{{ account.totp_setup.url }}</a></p>
+  <form class="ws-form" id="totp-confirm-form" method="post" action="{{ account.urls.confirm_totp }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="ws-field">
+      <label class="ws-label" for="totpEnrollCode">{{ t["action.totp_code"] }}</label>
+      <input class="ws-input ws-input-code" id="totpEnrollCode" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    </div>
+    <button class="ws-button" id="totp-confirm-submit" type="submit">{{ t["account.totp.confirm"] }}</button>
+  </form>
+  {% else %}
+  <form class="ws-form" id="totp-setup-form" method="post" action="{{ account.urls.setup_totp }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="ws-button ws-button-secondary" id="totp-setup-submit" type="submit">{{ t["account.totp.setup"] }}</button>
+  </form>
+  {% endif %}
   {% endif %}
 
   <h2 class="ws-section">{{ t["account.passkeys.heading"] }}</h2>

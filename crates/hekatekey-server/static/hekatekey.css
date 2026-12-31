@@ -873,3 +873,45 @@ a:focus-visible {
   padding-top: 14px;
   border-top: 1px solid var(--ws-border, rgba(128, 128, 128, 0.25));
 }
+
+.ws-qr {
+  display: flex;
+  justify-content: center;
+  margin: 12px 0;
+  padding: 12px;
+  background: #ffffff;
+  border-radius: var(--ws-radius, 8px);
+  border: 1px solid var(--ws-border, rgba(128, 128, 128, 0.25));
+}
+
+.ws-qr svg {
+  display: block;
+  width: 200px;
+  height: 200px;
+}
+
+.ws-idp-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-decoration: none;
+}
+
+.ws-idp-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+.ws-login-user-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--ws-radius, 8px);
+  border: 1px solid var(--ws-border, rgba(128, 128, 128, 0.25));
+  font-size: 0.9rem;
+}

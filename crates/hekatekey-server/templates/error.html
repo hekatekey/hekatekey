@@ -6,4 +6,5 @@
 <p class="ws-subtitle">{{ error.description }}</p>
 <p class="ws-error-code"><span class="ws-muted">{{ t["error.code_label"] }}:</span> <code id="error">{{ error.code }}</code></p>
 <p class="ws-note">{{ t["error.help"] }}</p>
+{% if error.back_url %}<p class="ws-note"><a id="error-back-to-app" href="{{ error.back_url }}">{{ t["error.back_to_app"] }}</a></p>{% endif %}
 {% endblock %}

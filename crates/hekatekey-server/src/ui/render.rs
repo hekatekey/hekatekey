@@ -441,11 +441,25 @@ async fn render_with(
 /// string `description_key` (or the generic one).
 pub async fn error_page(
     state: &HekatekeyState,
+    headers: &HeaderMap,
+    org: Option<Uuid>,
+    locale: Locale,
+    code: &str,
+    description_key: &str,
+) -> Response {
+    error_page_with_back(state, headers, org, locale, code, description_key, None).await
+}
+
+/// Like [`error_page`], with an optional validated "Back to application" URL
+/// (strictly `http:`, `https:`, or a single-slash same-origin relative path).
+pub async fn error_page_with_back(
+    state: &HekatekeyState,
     _headers: &HeaderMap,
     org: Option<Uuid>,
     locale: Locale,
     code: &str,
     description_key: &str,
+    back_url: Option<&str>,
 ) -> Response {
     let strings = i18n::strings(
         locale,
@@ -460,15 +474,28 @@ pub async fn error_page(
         .or_else(|| strings.get("error.invalid_request"))
         .cloned()
         .unwrap_or_default();
+    let safe_back = back_url.and_then(safe_error_back_url);
     render_page(
         state,
         org,
         locale,
         Page::Error,
-        json!({ "error": { "code": code, "description": description } }),
+        json!({ "error": { "code": code, "description": description, "back_url": safe_back } }),
         StatusCode::BAD_REQUEST,
     )
     .await
+}
+
+fn safe_error_back_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return None;
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return Some(trimmed);
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(trimmed)
 }
 
 /// The `response_mode=form_post` page: an auto-submitting form to the
