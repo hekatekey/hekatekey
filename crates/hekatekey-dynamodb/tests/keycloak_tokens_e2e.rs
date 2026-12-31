@@ -277,5 +277,18 @@ async fn tokens_are_made_from_the_clients_scopes_and_mappers() {
     assert!(foreign.mappers.is_empty());
     assert_eq!(foreign.redirect_uris, ["https://app.test/cb"]);
 
+    // Client policy web_origins and first_party are reflected in token_configuration.
+    let policy_key = hekatekey_dynamodb::Key::new(
+        format!("CLIENT#{}", hekatekey_dynamodb::key::hashed(&["web-id"])),
+        "POLICY",
+    );
+    let policy = hekatekey_dynamodb::Item::new(policy_key, "oauth_client_policy")
+        .with("web_origins", &json!(["https://spa.test", "+"]))
+        .with("first_party", true);
+    table.put(policy, None).await.unwrap();
+    let configured = store.token_configuration(acme, "web-id").await.unwrap();
+    assert_eq!(configured.web_origins, ["https://spa.test", "+"]);
+    assert!(!configured.asks_consent);
+
     support::drop_table(table).await;
 }

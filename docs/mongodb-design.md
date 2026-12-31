@@ -656,7 +656,7 @@ Firestore Enterprise (MongoDB compatibility) URLs use `mongodb://` with a
 `MONGODB-OIDC` with a custom machine callback (`firestoreAuth=adc` default, or
 `firestoreAuth=metadata` for the Cloud Run metadata server) that supplies fresh
 Google OAuth 2.0 access tokens; see `docs/configuration.md` and
-`docs/firestore-status.md`. Migration renews its lease on a 30 s timer as well
+`docs/testing.md`. Migration renews its lease on a 30 s timer as well
 as after every index so a slow Firestore index batch never outlives the lease.
 
 ## 8. Tests

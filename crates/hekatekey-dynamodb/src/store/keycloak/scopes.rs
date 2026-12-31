@@ -10,9 +10,10 @@ use hekatekey_identity::protocol_mapper::{check_count, validate, ProtocolMapper,
 use hekatekey_identity::role::{normalize_role, Role};
 use uuid::Uuid;
 
-use super::super::oauth_client::client_key;
+use super::super::oauth_client::{client_key, policy_key};
 use super::super::{
-    from_json, in_live_org, lost_race, now, org_key, org_pk, query_org, to_json, MAX_RACES,
+    from_json, in_live_org, lost_race, now, opt_from_json, org_key, org_pk, query_org, to_json,
+    MAX_RACES,
 };
 use super::DynamoKeycloakStore;
 use crate::item::{Item, REVISION};
@@ -1274,6 +1275,18 @@ impl DynamoKeycloakStore {
         } else {
             Vec::new()
         };
+        let policy = self.table.get(policy_key(client_id)).await?;
+        let web_origins: Vec<String> = policy
+            .as_ref()
+            .and_then(|item| opt_from_json(item, "web_origins").transpose())
+            .transpose()?
+            .unwrap_or_default();
+        let first_party = policy
+            .as_ref()
+            .map(|item| item.opt_bool("first_party"))
+            .transpose()?
+            .flatten()
+            .unwrap_or(false);
         Ok(TokenConfiguration {
             seeded,
             default_roles,
@@ -1283,8 +1296,8 @@ impl DynamoKeycloakStore {
             restricted,
             roles,
             redirect_uris,
-            web_origins: Vec::new(),
-            asks_consent: true,
+            web_origins,
+            asks_consent: !first_party,
             known_audiences,
         })
     }

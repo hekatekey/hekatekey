@@ -38,6 +38,10 @@ fn client_pk(client_id: &str) -> String {
 pub(crate) fn client_key(client_id: &str) -> Key {
     Key::meta(client_pk(client_id))
 }
+/// The OIDC client policy (`web_origins`, `first_party`, lifetimes).
+pub(crate) fn policy_key(client_id: &str) -> Key {
+    Key::new(client_pk(client_id), "POLICY")
+}
 fn secret_key(client_id: &str) -> Key {
     Key::new(client_pk(client_id), "SECRET")
 }
