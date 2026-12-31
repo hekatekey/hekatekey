@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 use futures_util::{stream, FutureExt, StreamExt, TryStreamExt};
 use hekatekey_identity::keycloak_contents::partial::{read_partial, Known, Partial};
 use hekatekey_identity::keycloak_contents::{
-    self, without_values, Contents, LeftOut, NewClient, NewUser, Refused, Rules,
+    self, without_values, Contents, LeftOut, NewClient, NewOrganization, NewUser, Refused, Rules,
 };
 use hekatekey_identity::keycloak_import::{
     hekatekey_client_id, ImportPlan, ImportRun, ImportSummary, IssuedSecret, PlannedClient,
@@ -112,14 +112,14 @@ async fn read<T: Send + 'static>(
 }
 
 /// The plan for the new realm `org_id`, whose settings will be `settings`,
-/// and what of `body` it leaves out.
+/// its imported Keycloak organizations, and what of `body` it leaves out.
 pub(super) async fn plan(
     state: &HekatekeyState,
     admin: &Admin,
     (org_id, name): (Uuid, &str),
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
-) -> KcResult<(ImportPlan, LeftOut)> {
+) -> KcResult<(ImportPlan, Vec<NewOrganization>, LeftOut)> {
     totp_seeds(state)?;
     let whole = body.clone();
     in_time(async {
@@ -129,15 +129,17 @@ pub(super) async fn plan(
         let mut contents = contents.await?;
         let left_out = std::mem::take(&mut contents.left_out);
         let scopes = std::mem::take(&mut contents.scopes);
+        let organizations = std::mem::take(&mut contents.organizations);
         let mut plan = made(state, admin, (org_id, name), settings, contents).await?;
         plan.scopes = Some(scopes);
-        Ok((plan, left_out))
+        Ok((plan, organizations, left_out))
     })
     .await
 }
 
 /// The plan for what `body` adds to a realm that has `known`. The contents
-/// of the answer are in the plan: what is left of them is what was left out.
+/// of the answer are in the plan: what is left of them is what was left out
+/// and any imported Keycloak organizations.
 pub(super) async fn partial_plan(
     state: &HekatekeyState,
     admin: &Admin,
@@ -154,8 +156,10 @@ pub(super) async fn partial_plan(
         });
         let mut partial = partial.await?;
         let left_out = std::mem::take(&mut partial.contents.left_out);
+        let organizations = std::mem::take(&mut partial.contents.organizations);
         let contents = std::mem::take(&mut partial.contents);
         partial.contents.left_out = left_out;
+        partial.contents.organizations = organizations;
         let plan = made(state, admin, (org_id, name), settings, contents).await?;
         Ok((plan, partial))
     })

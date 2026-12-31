@@ -233,7 +233,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     ),
     // Collections.
     (Of::Realm, "defaultGroups", holds, "groups every user joins"),
-    (Of::Realm, "organizations", holds, "Keycloak organizations"),
     (Of::Realm, "federatedUsers", holds, "federated storage"),
     (
         Of::Realm,

@@ -44,6 +44,7 @@ pub enum ResourceType {
     IdentityProvider,
     Group,
     User,
+    Organization,
 }
 
 impl ResourceType {
@@ -55,6 +56,7 @@ impl ResourceType {
             ResourceType::IdentityProvider => "IDP",
             ResourceType::Group => "GROUP",
             ResourceType::User => "USER",
+            ResourceType::Organization => "ORGANIZATION",
         }
     }
 }
@@ -96,6 +98,13 @@ pub struct KnownUser {
     pub email: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct KnownOrganization {
+    pub id: Uuid,
+    pub name: String,
+    pub alias: String,
+}
+
 /// What the realm has already, by name.
 #[derive(Clone, Debug, Default)]
 pub struct Known {
@@ -109,24 +118,29 @@ pub struct Known {
     pub users: Vec<KnownUser>,
     /// By alias, in lower case.
     pub providers: BTreeMap<String, Uuid>,
+    /// Keycloak organizations stored on the realm document.
+    pub organizations: Vec<KnownOrganization>,
 }
 
 /// What to write.
 pub struct Partial {
     pub contents: Contents,
     pub replaced: Replaced,
+    /// Existing realm organizations replaced by `ifResourceExists=OVERWRITE`.
+    pub replaced_organizations: Vec<Uuid>,
     /// In Keycloak's order.
     pub items: Vec<Item>,
 }
 
 /// What a PartialImportRepresentation has that is read.
-const FIELDS: [&str; 6] = [
+const FIELDS: [&str; 7] = [
     "ifResourceExists",
     "clients",
     "roles",
     "identityProviders",
     "groups",
     "users",
+    "organizations",
 ];
 
 /// The clients every realm has of its own, as Keycloak passes over them.
@@ -153,6 +167,7 @@ pub fn read_partial(
         replaced_clients: BTreeSet::new(),
         replaced_groups: Vec::new(),
         replaced_users: BTreeMap::new(),
+        replaced_organizations: Vec::new(),
         replaced: Replaced::default(),
         items: Vec::new(),
         refused: Refused::default(),
@@ -164,6 +179,7 @@ pub fn read_partial(
         replaced_clients,
         replaced_groups,
         replaced_users,
+        replaced_organizations,
         replaced,
         mut items,
         refused,
@@ -195,11 +211,25 @@ pub fn read_partial(
         .filter(|(_, id)| !replaced.providers.contains(id))
         .map(|(alias, _)| alias.clone())
         .collect();
+    reader.known_users = known
+        .users
+        .iter()
+        .filter(|u| !replaced.users.contains(&u.id))
+        .cloned()
+        .collect();
+    for org in &known.organizations {
+        if !replaced_organizations.contains(&org.id) {
+            reader.known_org_names.insert(org.name.clone());
+            reader.known_org_names.insert(org.alias.clone());
+            reader.known_org_count += 1;
+        }
+    }
     reader.clients();
     reader.roles();
     reader.groups();
     reader.identity_providers();
     reader.users();
+    reader.organizations();
     reader.role_cycles();
     if !reader.refused.is_empty() {
         return Err(reader.refused);
@@ -211,6 +241,7 @@ pub fn read_partial(
     Ok(Partial {
         contents,
         replaced,
+        replaced_organizations,
         items,
     })
 }
@@ -275,6 +306,7 @@ struct Sorter<'a> {
     replaced_groups: Vec<String>,
     /// Normalized username key to replaced user id.
     replaced_users: BTreeMap<String, Uuid>,
+    replaced_organizations: Vec<Uuid>,
     replaced: Replaced,
     items: Vec<Item>,
     refused: Refused,
@@ -322,6 +354,7 @@ impl Sorter<'_> {
         });
         retain(body, "groups", |group| self.group(group));
         retain(body, "users", |user| self.user(user));
+        retain(body, "organizations", |org| self.organization(org));
     }
 
     /// Whether the item called `name` is written, when `existing` has its
@@ -539,6 +572,35 @@ impl Sorter<'_> {
             }
             if let Some(key) = key {
                 self.replaced_users.insert(key, id);
+            }
+        }
+        true
+    }
+
+    fn organization(&mut self, body: &Map<String, Value>) -> bool {
+        let name = string(body, "name").map(str::trim).unwrap_or_default();
+        if name.is_empty() {
+            return true;
+        }
+        let alias = string(body, "alias")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name);
+        let existing = self
+            .known
+            .organizations
+            .iter()
+            .find(|org| {
+                org.name == name || org.alias == alias || org.name == alias || org.alias == name
+            })
+            .map(|org| org.id);
+        let taken = format!("Organization '{name}' already exists.");
+        if !self.decide(ResourceType::Organization, name, None, existing, taken) {
+            return false;
+        }
+        if let Some(id) = existing {
+            if !self.replaced_organizations.contains(&id) {
+                self.replaced_organizations.push(id);
             }
         }
         true

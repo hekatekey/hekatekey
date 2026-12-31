@@ -33,8 +33,8 @@ use uuid::Uuid;
 
 use super::clients::{actor, ClientIds};
 use super::{
-    clients, components, contents, groups, identity_providers, object, profile, realms, roles,
-    saml_clients, scopes, service_accounts, users, Admin, KcError, KcResult, Realm,
+    clients, components, contents, groups, identity_providers, object, organizations, profile,
+    realms, roles, saml_clients, scopes, service_accounts, users, Admin, KcError, KcResult, Realm,
 };
 use crate::settings::EffectiveSettings;
 use crate::ssf::events::LeavingMember;
@@ -70,7 +70,18 @@ pub(super) async fn import(
                         .is_some_and(|links| !links.is_empty())
                 })
             });
-    if touches_providers || touches_federated_links {
+    let touches_authz = body
+        .get("clients")
+        .and_then(Value::as_array)
+        .is_some_and(|clients| {
+            clients.iter().any(|c| {
+                c.get("authorizationServicesEnabled")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || c.get("authorizationSettings").is_some_and(|v| !v.is_null())
+            })
+        });
+    if touches_providers || touches_federated_links || touches_authz {
         admin.check_vouching()?;
     }
     if touches_federated_links {
@@ -90,6 +101,7 @@ pub(super) async fn import(
     if !read.0.identity_providers.is_empty()
         || !read.0.saml_identity_providers.is_empty()
         || !read.1.replaced.providers.is_empty()
+        || read.0.clients.iter().any(|c| c.authorization.is_some())
         || read
             .0
             .users
@@ -179,6 +191,7 @@ async fn known(state: &HekatekeyState, realm: &Realm) -> KcResult<Known> {
         groups: groups.map(|(path, group)| (path, group.group_id)).collect(),
         users: users.collect(),
         providers: identity_providers::by_alias(state, realm.org_id).await?,
+        organizations: organizations::known(state, realm).await?,
     })
 }
 
@@ -208,7 +221,38 @@ async fn write(
         }),
         ..ImportRun::new(contents::totp_seeds(&state)?)
     };
-    let summary = contents::write(&state, &settings, &plan, run).await?;
+    let mut summary = contents::write(&state, &settings, &plan, run).await?;
+
+    for client in &plan.clients {
+        if client.authorization.is_some() {
+            if let Err(e) =
+                crate::keycloak::uma::grant_protection(&state, org_id, &client.client_id).await
+            {
+                tracing::error!(
+                    %org_id,
+                    client_id = %client.client_id,
+                    error = %e,
+                    "keycloak admin: granting uma_protection on partially imported client"
+                );
+            }
+        }
+    }
+
+    if !partial.contents.organizations.is_empty() || !partial.replaced_organizations.is_empty() {
+        let written_orgs = organizations::apply_imported(
+            &state,
+            org_id,
+            &partial.contents.organizations,
+            &partial.replaced_organizations,
+            &summary,
+        )
+        .await?;
+        for (name, id) in written_orgs {
+            summary
+                .written
+                .insert((ResourceType::Organization, name), id);
+        }
+    }
 
     for member in leaving {
         let reason = "Replaced by an import of an administrator";
@@ -299,6 +343,7 @@ async fn tell(
         ),
         ResourceType::Group => (Event::ScimGroupCreated, Event::ScimGroupUpdated),
         ResourceType::User => (Event::ScimUserCreated, Event::ScimUserUpdated),
+        ResourceType::Organization => (Event::OrganizationUpdated, Event::OrganizationUpdated),
     };
     let event = match item.action {
         Action::Skipped => return,
@@ -321,6 +366,10 @@ async fn tell(
         }
         ResourceType::Group => told["groupId"] = json!(id),
         ResourceType::User => target = id,
+        ResourceType::Organization => {
+            told["organization"] = json!(item.name);
+            told["organizationId"] = json!(id);
+        }
     }
     admin.audit(state, realm.org_id, event, target, told).await;
 }
@@ -404,6 +453,10 @@ pub(super) async fn export(
     }
     if with_clients {
         out["users"] = holders.service_accounts(&state, &realm, with_roles).await?;
+    }
+    let exported_orgs = organizations::export(&state, &realm).await?;
+    if !exported_orgs.is_empty() {
+        out["organizations"] = json!(exported_orgs);
     }
     Ok(Json(out))
 }
