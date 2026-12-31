@@ -153,27 +153,12 @@ fn each_unsupported_part_is_named_without_its_value() {
             "user federation",
         ),
         (
-            user(json!({ "requiredActions": ["hidden"] })),
-            "requiredActions",
-        ),
-        (
             user(json!({ "federationLink": "hidden" })),
             "federationLink",
         ),
         (
-            user(json!({ "federatedIdentities": [{ "userId": "hidden" }] })),
-            "federatedIdentities",
-        ),
-        (
             user(json!({ "clientConsents": [{ "clientId": "hidden" }] })),
             "clientConsents",
-        ),
-        (
-            user(
-                json!({ "credentials": [{ "type": "password", "value": "hidden",
-                "temporary": true }] }),
-            ),
-            "temporary",
         ),
         (
             user(json!({ "credentials": [{ "type": "webauthn", "secretData": "hidden" }] })),
@@ -182,10 +167,6 @@ fn each_unsupported_part_is_named_without_its_value() {
         (
             user(json!({ "credentials": [{ "type": "password", "secretData": "hidden" }] })),
             "password hash",
-        ),
-        (
-            client(json!({ "authorizationServicesEnabled": true })),
-            "authorizationServicesEnabled",
         ),
         (
             client(json!({ "authenticationFlowBindingOverrides": { "browser": "hidden" } })),

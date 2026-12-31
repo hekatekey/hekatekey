@@ -248,10 +248,14 @@ pub async fn import(
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
     for provider in &plan.identity_providers {
-        broker_store::insert_provider(&mut tx, provider).await?;
+        let mut p = provider.clone();
+        p.org_id = org_id;
+        broker_store::insert_provider(&mut tx, &p).await?;
     }
     for provider in &plan.saml_identity_providers {
-        saml_store::insert_provider(&mut tx, provider).await?;
+        let mut p = provider.clone();
+        p.org_id = org_id;
+        saml_store::insert_provider(&mut tx, &p).await?;
     }
     let (could_act, could_not) = owners::active_owners(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
@@ -1650,6 +1654,9 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    for fed in &user.federated_identities {
+        write_federated_identity(tx, org_id, user_id, &user.username, fed, strict, summary).await?;
+    }
     // Only an account made for it now: a directory never gets one that was
     // there before.
     let Some(entry) = user.directory.as_ref().filter(|_| created) else {
@@ -1684,6 +1691,116 @@ async fn write_user(
         );
     }
     Ok(Some(user_id))
+}
+
+/// Link `user_id` to an OIDC or SAML identity provider in `org_id`.
+async fn write_federated_identity(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    user_id: Uuid,
+    username: &str,
+    fed: &hekatekey_identity::keycloak_import::PlannedFederatedIdentity,
+    strict: bool,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let subject = format!("user:{username}");
+    let oidc: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM hekatekey_identity_providers WHERE org_id = $1 AND lower(alias) = lower($2)",
+    )
+    .bind(org_id)
+    .bind(&fed.identity_provider)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let (table, provider_id) = match oidc {
+        Some(id) => ("hekatekey_broker_federated_identities", id),
+        None => {
+            let saml: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM hekatekey_saml_identity_providers \
+                 WHERE org_id = $1 AND lower(alias) = lower($2)",
+            )
+            .bind(org_id)
+            .bind(&fed.identity_provider)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            match saml {
+                Some(id) => ("hekatekey_saml_federated_identities", id),
+                None => {
+                    let severity = if strict {
+                        Severity::Error
+                    } else {
+                        Severity::Unmapped
+                    };
+                    finding(
+                        summary,
+                        severity,
+                        subject,
+                        format!(
+                            "federated identity provider {:?} is not in the realm",
+                            fed.identity_provider
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let existing: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT account_id FROM {table} WHERE provider_id = $1 AND external_subject = $2"
+    ))
+    .bind(provider_id)
+    .bind(&fed.user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if let Some(other) = existing {
+        if other != user_id {
+            finding(
+                summary,
+                if strict {
+                    Severity::Error
+                } else {
+                    Severity::Skipped
+                },
+                subject,
+                format!(
+                    "federated identity on provider {:?} is already linked to another user",
+                    fed.identity_provider
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let already_linked: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} \
+         WHERE org_id = $1 AND account_id = $2 AND provider_id = $3)"
+    ))
+    .bind(org_id)
+    .bind(user_id)
+    .bind(provider_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if already_linked {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "INSERT INTO {table} \
+             (id, account_id, org_id, provider_id, external_subject, external_email) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (provider_id, external_subject) DO NOTHING"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(user_id)
+    .bind(org_id)
+    .bind(provider_id)
+    .bind(&fed.user_id)
+    .bind(fed.user_name.as_deref())
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// The user's SCIM attributes.
@@ -2017,12 +2134,16 @@ async fn write_groups<'p>(
                 id
             }
         };
+        let description = group.description.as_deref().filter(|d| !d.is_empty());
         sqlx::query(
-            "INSERT INTO hekatekey_keycloak_group_attributes (group_id, attributes) VALUES ($1, $2) \
-             ON CONFLICT (group_id) DO UPDATE SET attributes = EXCLUDED.attributes",
+            "INSERT INTO hekatekey_keycloak_group_attributes (group_id, attributes, description) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (group_id) DO UPDATE \
+             SET attributes = EXCLUDED.attributes, description = EXCLUDED.description",
         )
         .bind(group_id)
         .bind(Json(&group.attributes))
+        .bind(description)
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;

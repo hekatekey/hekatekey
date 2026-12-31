@@ -424,6 +424,8 @@ macro_rules! keycloak_contract {
             keycloak_tokens::role_scope_mappings_bound_a_clients_roles,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
             keycloak::a_group_keeps_its_attributes_in_its_realm,
+            keycloak::a_group_keeps_its_description_in_its_realm,
+            keycloak::a_group_moves_within_its_realm_without_cycles,
         }
     };
 }

@@ -338,6 +338,7 @@ pub struct RoleExport {
 pub struct GroupExport {
     pub name: String,
     pub path: Option<String>,
+    pub description: Option<String>,
     pub sub_groups: Vec<GroupExport>,
     pub attributes: BTreeMap<String, Vec<String>>,
     pub realm_roles: Vec<String>,
@@ -424,6 +425,7 @@ pub struct CredentialExport {
     pub secret_data: Option<String>,
     pub credential_data: Option<String>,
     pub priority: Option<i64>,
+    pub temporary: Option<bool>,
 }
 
 impl std::fmt::Debug for CredentialExport {
@@ -673,9 +675,22 @@ pub struct PlannedGroup {
     pub path: String,
     pub name: String,
     pub parent_path: Option<String>,
+    pub description: Option<String>,
     pub attributes: BTreeMap<String, Vec<String>>,
     pub realm_roles: Vec<String>,
     pub client_roles: BTreeMap<String, Vec<String>>,
+}
+
+/// A link between an imported user and an upstream identity provider in the
+/// same realm (`UserRepresentation.federatedIdentities`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlannedFederatedIdentity {
+    /// Alias of the identity provider (OIDC or SAML).
+    pub identity_provider: String,
+    /// External subject (`userId`).
+    pub user_id: String,
+    /// External username/email (`userName`).
+    pub user_name: Option<String>,
 }
 
 /// A user to create (or update on a re-run).
@@ -705,6 +720,8 @@ pub struct PlannedUser {
     /// What the user must do before signing in, when the import makes them a
     /// member.
     pub required_actions: Vec<RequiredAction>,
+    /// Pre-linked upstream identity provider accounts.
+    pub federated_identities: Vec<PlannedFederatedIdentity>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -1514,6 +1531,11 @@ fn plan_group(group: &GroupExport, parent: Option<&str>, out: &mut Vec<PlannedGr
         path: path.clone(),
         name: group.name.clone(),
         parent_path: parent.map(str::to_string),
+        description: group
+            .description
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(str::to_string),
         attributes: group.attributes.clone(),
         realm_roles: group.realm_roles.clone(),
         client_roles: group.client_roles.clone(),
@@ -2561,12 +2583,46 @@ fn plan_users(
                 ),
             );
         }
-        if !user.federated_identities.is_empty() {
-            report.push(
-                Severity::Unmapped,
-                subject.clone(),
-                "linked identity-provider accounts are not imported",
-            );
+        let mut federated_identities = Vec::new();
+        for link in &user.federated_identities {
+            let alias = link
+                .get("identityProvider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ext_id = link.get("userId").and_then(Value::as_str).filter(|s| {
+                !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+            });
+            let ext_name = link
+                .get("userName")
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+                })
+                .map(str::to_string);
+            match (alias, ext_id) {
+                (Some(alias), Some(ext_id)) => {
+                    if !federated_identities
+                        .iter()
+                        .any(|l: &PlannedFederatedIdentity| {
+                            l.identity_provider.eq_ignore_ascii_case(alias)
+                        })
+                    {
+                        federated_identities.push(PlannedFederatedIdentity {
+                            identity_provider: alias.to_string(),
+                            user_id: ext_id.to_string(),
+                            user_name: ext_name,
+                        });
+                    }
+                }
+                _ => {
+                    report.push(
+                        Severity::Skipped,
+                        subject.clone(),
+                        "federated identity entry missing valid identityProvider or userId",
+                    );
+                }
+            }
         }
         let mut user_groups = known_groups(user, &subject, &group_paths, report);
         let mut realm_roles = mapped_realm_roles(export, user);
@@ -2604,7 +2660,7 @@ fn plan_users(
             directory.link(&user.attributes, &user_groups, &realm_roles, &client_roles)
         });
         let from = directory.filter(|_| link.is_some());
-        let required_actions =
+        let mut required_actions =
             required_actions(user, &subject, actions, email.as_deref(), from, report);
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
@@ -2626,7 +2682,14 @@ fn plan_users(
             passwords.sort_by_key(|c| c.priority.unwrap_or(0));
             if let Some(credential) = passwords.first() {
                 match password_hash_from_keycloak(credential) {
-                    Ok(hash) => password_hash = Some(hash),
+                    Ok(hash) => {
+                        password_hash = Some(hash);
+                        if credential.temporary == Some(true)
+                            && !required_actions.contains(&RequiredAction::UpdatePassword)
+                        {
+                            required_actions.push(RequiredAction::UpdatePassword);
+                        }
+                    }
                     Err(e) => report.push(
                         Severity::Skipped,
                         subject.clone(),
@@ -2712,6 +2775,7 @@ fn plan_users(
             totp_secret_base32,
             directory: link,
             required_actions,
+            federated_identities,
         });
     }
     users
@@ -2881,6 +2945,7 @@ mod tests {
             secret_data: Some(secret.to_string()),
             credential_data: Some(data.to_string()),
             priority: None,
+            temporary: None,
         }
     }
 
