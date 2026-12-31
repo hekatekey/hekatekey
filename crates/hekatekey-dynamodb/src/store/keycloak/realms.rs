@@ -10,10 +10,12 @@ use super::super::credential::credential_key;
 use super::super::group::group_key;
 use super::super::mfa::mfa_key;
 use super::super::oauth_client::{client_key, policy_key};
-use super::super::{from_json, in_live_org, live, opt_from_json, org_key, query_org, user_key};
+use super::super::{
+    from_json, in_live_org, live, lost_race, opt_from_json, org_key, query_org, user_key, MAX_RACES,
+};
 use super::DynamoKeycloakStore;
 use crate::item::Item;
-use crate::tx::{Expr, Tx};
+use crate::tx::{backoff, Expr, Tx};
 
 fn realm_from(item: &Item) -> Result<KeycloakRealm, Error> {
     Ok(KeycloakRealm {
@@ -138,6 +140,84 @@ impl DynamoKeycloakStore {
         }
     }
 
+    pub async fn move_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let items = query_org(&self.table, org_id, "GROUP#").await?;
+            let mut parents: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+            let mut revisions: HashMap<Uuid, i64> = HashMap::new();
+            for item in items {
+                let Some(item) = live(Some(item))? else {
+                    continue;
+                };
+                let id = item.uuid("group_id")?;
+                parents.insert(id, item.opt_uuid("parent_group_id")?);
+                revisions.insert(id, item.revision()?);
+            }
+            if !parents.contains_key(&group_id) {
+                return Err(Error::not_found("Group", group_id.to_string()));
+            }
+            if let Some(parent) = parent_group_id {
+                if !parents.contains_key(&parent) {
+                    return Err(Error::not_found("Group", parent.to_string()));
+                }
+                let mut cursor = Some(parent);
+                let mut steps = 0usize;
+                while let Some(id) = cursor {
+                    if id == group_id {
+                        return Err(Error::bad_request(
+                            "a group cannot be moved under itself or one of its sub-groups",
+                        ));
+                    }
+                    steps += 1;
+                    if steps > parents.len() {
+                        break;
+                    }
+                    cursor = parents.get(&id).copied().flatten();
+                }
+            }
+            let mut tx = Tx::new();
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            let unchanged = |rev: i64| {
+                Expr::new("v = :v AND attribute_not_exists(deleted_at)").value(":v", rev)
+            };
+            let update = match parent_group_id {
+                Some(parent) => Expr::new("SET parent_group_id = :parent, v = v + :one")
+                    .value(":parent", parent)
+                    .value(":one", 1),
+                None => Expr::new("REMOVE parent_group_id SET v = v + :one").value(":one", 1),
+            };
+            tx.update(
+                &self.table,
+                group_key(org_id, group_id),
+                update,
+                Some(unchanged(revisions[&group_id])),
+            );
+            if let Some(parent) = parent_group_id {
+                let bump = Expr::new("SET v = v + :one").value(":one", 1);
+                tx.update(
+                    &self.table,
+                    group_key(org_id, parent),
+                    bump,
+                    Some(unchanged(revisions[&parent])),
+                );
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(crate::TxError::Condition(_)) => {
+                    backoff(attempt).await;
+                    continue;
+                }
+                Err(e) => return Err(e.unexpected("move Keycloak group")),
+            }
+        }
+        Err(lost_race("group"))
+    }
+
     pub async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error> {
         let items = query_org(&self.table, org_id, "GROUP#").await?;
         let mut attributes = HashMap::new();
@@ -175,6 +255,49 @@ impl DynamoKeycloakStore {
             Ok(()) => Ok(()),
             Err(e) if e.failed_at(changed) => Ok(()),
             Err(e) => Err(e.unexpected("set Keycloak group attributes")),
+        }
+    }
+
+    pub async fn group_descriptions(&self, org_id: Uuid) -> Result<HashMap<Uuid, String>, Error> {
+        let items = query_org(&self.table, org_id, "GROUP#").await?;
+        let mut descriptions = HashMap::new();
+        for item in items {
+            let Some(item) = live(Some(item))? else {
+                continue;
+            };
+            if let Some(value) = item.opt_str("description")? {
+                if !value.is_empty() {
+                    descriptions.insert(item.uuid("group_id")?, value.to_string());
+                }
+            }
+        }
+        Ok(descriptions)
+    }
+
+    pub async fn set_group_description(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        description: Option<&str>,
+    ) -> Result<(), Error> {
+        let description = description.filter(|d| !d.is_empty());
+        let update = match description {
+            Some(text) => Expr::new("SET description = :description, v = v + :one")
+                .value(":description", text)
+                .value(":one", 1),
+            None => Expr::new("REMOVE description SET v = v + :one").value(":one", 1),
+        };
+        let mut tx = Tx::new();
+        let changed = tx.update(
+            &self.table,
+            group_key(org_id, group_id),
+            update,
+            Some(Expr::live()),
+        );
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.failed_at(changed) => Ok(()),
+            Err(e) => Err(e.unexpected("set Keycloak group description")),
         }
     }
 }

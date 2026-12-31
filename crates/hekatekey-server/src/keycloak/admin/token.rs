@@ -13,9 +13,12 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 
+use super::MASTER_ORG_ID;
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::token_routes::{operator_password_grant, OAuthError, TokenRouteError};
 use crate::mtls::PresentedCertificate;
@@ -24,15 +27,63 @@ use crate::HekatekeyState;
 /// The client id Keycloak's admin tools sign in with.
 pub const ADMIN_CLI: &str = "admin-cli";
 
+/// Resolve a Keycloak `clientId` registered in the `master` realm to its
+/// Hekatekey `wsc_…` id, leaving native client ids untouched.
+async fn resolve_master_client_id(state: &HekatekeyState, raw: &str) -> String {
+    if hekatekey_identity::oauth_client::looks_like_client_id(raw) {
+        return raw.to_string();
+    }
+    state
+        .keycloak()
+        .hekatekey_client_id(MASTER_ORG_ID, raw)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| raw.to_string())
+}
+
+async fn rewrite_master_basic_auth(state: &HekatekeyState, headers: &mut HeaderMap) {
+    let Some(raw) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+    else {
+        return;
+    };
+    let Ok(bytes) = STANDARD.decode(raw.trim()) else {
+        return;
+    };
+    let Ok(decoded) = String::from_utf8(bytes) else {
+        return;
+    };
+    let Some((user, pass)) = decoded.split_once(':') else {
+        return;
+    };
+    let raw_id = form_urlencoded::parse(format!("a={user}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| user.to_string());
+    let resolved = resolve_master_client_id(state, &raw_id).await;
+    if resolved == raw_id {
+        return;
+    }
+    let encoded_id: String = form_urlencoded::byte_serialize(resolved.as_bytes()).collect();
+    let combined = format!("{encoded_id}:{pass}");
+    let header_val = format!("Basic {}", STANDARD.encode(combined.as_bytes()));
+    if let Ok(value) = HeaderValue::from_str(&header_val) {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+}
+
 pub(super) async fn token(
     State(state): State<HekatekeyState>,
     client: ClientContext,
     certificate: PresentedCertificate,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, TokenRouteError> {
-    let pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(&body).map_err(|_| {
+    let mut pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(&body).map_err(|_| {
         OAuthError::invalid_request("the body is not valid application/x-www-form-urlencoded")
     })?;
     let param = |name: &str| {
@@ -84,6 +135,24 @@ pub(super) async fn token(
             .await
         }
         _ => {
+            rewrite_master_basic_auth(&state, &mut headers).await;
+            let mut changed = false;
+            for (k, v) in &mut pairs {
+                if k == "client_id" && !v.is_empty() {
+                    let resolved = resolve_master_client_id(&state, v).await;
+                    if resolved != *v {
+                        *v = resolved;
+                        changed = true;
+                    }
+                }
+            }
+            let body = if changed {
+                let encoded = serde_urlencoded::to_string(&pairs)
+                    .map_err(|e| OAuthError::server("re-encoding a token request", e))?;
+                Bytes::from(encoded)
+            } else {
+                body
+            };
             crate::auth::token_routes::token_endpoint(
                 State(state),
                 client,

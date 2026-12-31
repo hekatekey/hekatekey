@@ -401,7 +401,13 @@ pub(super) async fn export(
         if built_in.contains(&client.client_id) {
             continue;
         }
-        out.push(full(state, admin, realm, &client, ids.of(&client.client_id)).await?);
+        let mut shown = full(state, admin, realm, &client, ids.of(&client.client_id)).await?;
+        if let Some(settings) =
+            authz::export_settings(state, admin, realm, &client.client_id).await?
+        {
+            shown["authorizationSettings"] = settings;
+        }
+        out.push(shown);
     }
     let saml = saml_clients::all(state, realm).await?;
     out.extend(saml.iter().map(saml_clients::representation));

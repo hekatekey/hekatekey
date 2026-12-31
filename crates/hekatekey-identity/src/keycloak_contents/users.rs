@@ -3,9 +3,11 @@
 use super::*;
 use crate::keycloak_import::{
     password_hash_from_keycloak, totp_secret_from_keycloak, uuid_of, CredentialExport,
+    PlannedFederatedIdentity,
 };
 use crate::keycloak_representation::user;
 use crate::oauth_client::GRANT_CLIENT_CREDENTIALS;
+use crate::required_actions::{RealmActions, RequiredAction};
 use crate::role::Role;
 use crate::scim::precis::user_name_key;
 
@@ -19,10 +21,11 @@ pub(super) fn lists(attributes: &Value) -> BTreeMap<String, Vec<String>> {
 struct Credentials {
     password: Option<Zeroizing<String>>,
     password_hash: Option<String>,
+    temporary_password: bool,
     totp_secret_base32: Option<Zeroizing<String>>,
 }
 
-const KNOWN: [&str; 19] = [
+const KNOWN: [&str; 21] = [
     "id",
     "username",
     "email",
@@ -32,6 +35,8 @@ const KNOWN: [&str; 19] = [
     "lastName",
     "attributes",
     "credentials",
+    "requiredActions",
+    "federatedIdentities",
     "realmRoles",
     "clientRoles",
     "groups",
@@ -45,6 +50,9 @@ const KNOWN: [&str; 19] = [
     "userProfileMetadata",
 ];
 
+/// Maximum length for an external federated identity `userId` or `userName`.
+const MAX_EXTERNAL_FIELD_LEN: usize = 512;
+
 /// Reported: when they were made, and from when their tokens hold (none is
 /// carried over).
 const DROPPED: [&str; 2] = ["createdTimestamp", "notBefore"];
@@ -53,6 +61,7 @@ impl Reader<'_> {
     pub(super) fn users(&mut self) {
         let mut names = BTreeSet::new();
         let mut emails = BTreeSet::new();
+        let mut federated_keys: BTreeSet<(String, String)> = BTreeSet::new();
         let accounts: BTreeSet<String> = self
             .accounts
             .iter()
@@ -100,7 +109,7 @@ impl Reader<'_> {
                 self.refused
                     .conflict(&subject, "another user has this email");
             }
-            self.user(&subject, username, email, body);
+            self.user(&subject, username, email, body, &mut federated_keys);
         }
     }
 
@@ -110,6 +119,7 @@ impl Reader<'_> {
         username: String,
         email: Option<String>,
         body: &Map<String, Value>,
+        federated_keys: &mut BTreeSet<(String, String)>,
     ) {
         let credentials = self.credentials(subject, body);
         let mapped = self.mapped(subject, body, "realmRoles", "clientRoles", true);
@@ -124,6 +134,13 @@ impl Reader<'_> {
             .flatten()
             .map(String::as_str)
             .collect();
+        let required_actions = self.required_actions(
+            subject,
+            body,
+            email.is_some(),
+            credentials.temporary_password,
+        );
+        let federated_identities = self.federated_identities(subject, body, federated_keys);
         let user = PlannedUser {
             keycloak_id: id,
             username,
@@ -142,12 +159,128 @@ impl Reader<'_> {
             password_hash: credentials.password_hash,
             totp_secret_base32: credentials.totp_secret_base32,
             directory: None,
-            required_actions: Vec::new(),
+            required_actions,
+            federated_identities,
         };
         self.contents.users.push(NewUser {
             user,
             password: credentials.password,
         });
+    }
+
+    fn required_actions(
+        &mut self,
+        subject: &str,
+        body: &Map<String, Value>,
+        has_email: bool,
+        temporary_password: bool,
+    ) -> Vec<RequiredAction> {
+        let mut aliases = match user::required_actions(body) {
+            Ok(Some(aliases)) => aliases,
+            Ok(None) => Vec::new(),
+            Err(refusal) => {
+                self.refused.refusal(subject, &refusal);
+                Vec::new()
+            }
+        };
+        if temporary_password {
+            aliases.push(RequiredAction::UpdatePassword.alias().to_string());
+        }
+        if aliases.is_empty() {
+            return Vec::new();
+        }
+        let actions = RealmActions::new(Vec::new());
+        let demanded = match user::demandable(&actions, &aliases, &[]) {
+            Ok(demanded) => demanded,
+            Err(refusal) => {
+                self.refused.refusal(subject, &refusal);
+                return Vec::new();
+            }
+        };
+        if !has_email
+            && !demanded.contains(&RequiredAction::UpdateProfile)
+            && demanded.contains(&RequiredAction::VerifyEmail)
+        {
+            self.refused
+                .invalid(subject, "VERIFY_EMAIL: the user has no email");
+        }
+        demanded
+    }
+
+    fn federated_identities(
+        &mut self,
+        subject: &str,
+        body: &Map<String, Value>,
+        seen_global: &mut BTreeSet<(String, String)>,
+    ) -> Vec<PlannedFederatedIdentity> {
+        let mut links = Vec::new();
+        let mut seen_providers = BTreeSet::new();
+        for link in self.list(body, "federatedIdentities") {
+            let alias = string(link, "identityProvider")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(alias) = alias else {
+                self.refused
+                    .invalid(subject, "federatedIdentities: identityProvider is required");
+                continue;
+            };
+            let alias_lower = alias.to_lowercase();
+            if !self.providers.contains(&alias_lower) {
+                self.refused.invalid(
+                    subject,
+                    "federatedIdentities: no such identity provider in the realm",
+                );
+                continue;
+            }
+            if !seen_providers.insert(alias_lower.clone()) {
+                self.refused.conflict(
+                    subject,
+                    "federatedIdentities: linked twice to the same identity provider",
+                );
+                continue;
+            }
+            let ext_id = string(link, "userId").filter(|s| !s.trim().is_empty());
+            let Some(ext_id) = ext_id else {
+                self.refused
+                    .invalid(subject, "federatedIdentities: userId is required");
+                continue;
+            };
+            if ext_id.len() > MAX_EXTERNAL_FIELD_LEN || ext_id.chars().any(char::is_control) {
+                self.refused
+                    .invalid(subject, "federatedIdentities: userId is invalid");
+                continue;
+            }
+            let ext_name = match link.get("userName") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) if text.trim().is_empty() => None,
+                Some(Value::String(text)) => {
+                    if text.len() > MAX_EXTERNAL_FIELD_LEN || text.chars().any(char::is_control) {
+                        self.refused
+                            .invalid(subject, "federatedIdentities: userName is invalid");
+                        continue;
+                    }
+                    Some(text.clone())
+                }
+                Some(_) => {
+                    self.refused
+                        .invalid(subject, "federatedIdentities: userName must be a string");
+                    continue;
+                }
+            };
+            if !seen_global.insert((alias_lower, ext_id.to_string())) {
+                self.refused.conflict(
+                    subject,
+                    "federatedIdentities: another user has this federated identity",
+                );
+                continue;
+            }
+            links.push(PlannedFederatedIdentity {
+                identity_provider: alias.to_string(),
+                user_id: ext_id.to_string(),
+                user_name: ext_name,
+            });
+        }
+        links
     }
 
     /// Keycloak's id, kept when it is a UUID.
@@ -223,19 +356,27 @@ impl Reader<'_> {
             let text = |name: &str| string(credential, name).filter(|text| !text.is_empty());
             let kind = text("type").unwrap_or("password");
             let clear = text("value").map(|value| Zeroizing::new(value.to_string()));
+            let temporary = flag(credential, "temporary") == Some(true);
             let hashed = || CredentialExport {
                 kind: kind.to_string(),
                 secret_data: text("secretData").map(str::to_string),
                 credential_data: text("credentialData").map(str::to_string),
                 priority: None,
+                temporary: Some(temporary),
             };
             match kind {
                 "password" if own.password.is_some() || own.password_hash.is_some() => {
                     self.refused.invalid(subject, "more than one password");
                 }
-                "password" if clear.is_some() => own.password = clear,
+                "password" if clear.is_some() => {
+                    own.password = clear;
+                    own.temporary_password = temporary;
+                }
                 "password" => match password_hash_from_keycloak(&hashed()) {
-                    Ok(hash) => own.password_hash = Some(hash),
+                    Ok(hash) => {
+                        own.password_hash = Some(hash);
+                        own.temporary_password = temporary;
+                    }
                     // What it says quotes the credential.
                     Err(_) => {
                         let message = "a password hash that cannot be verified here";
@@ -275,8 +416,18 @@ impl Reader<'_> {
             return self.refused.invalid(subject, message);
         }
         let credentials = body.get("credentials").is_some_and(not_supported::holds);
-        if credentials || string(body, "email").is_some_and(|email| !email.is_empty()) {
-            let message = "an email or credentials of a service account";
+        let federated = body
+            .get("federatedIdentities")
+            .is_some_and(not_supported::holds);
+        let actions = body
+            .get("requiredActions")
+            .is_some_and(not_supported::holds);
+        if credentials
+            || federated
+            || actions
+            || string(body, "email").is_some_and(|email| !email.is_empty())
+        {
+            let message = "an email, credentials, required actions or federated identities of a service account";
             self.refused.unsupported(subject, message);
         }
         let mapped = self.mapped(subject, body, "realmRoles", "clientRoles", true);

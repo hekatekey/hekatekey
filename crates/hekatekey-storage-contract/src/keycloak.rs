@@ -565,3 +565,134 @@ pub async fn a_group_keeps_its_attributes_in_its_realm(stores: &Stores) {
     stores.groups.delete_group(acme, group).await.unwrap();
     assert!(read(acme).await.unwrap().is_empty());
 }
+
+/// Group descriptions persist per realm, can be cleared, and are isolated by org.
+pub async fn a_group_keeps_its_description_in_its_realm(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let group = stores
+        .groups
+        .create_group(acme, "ops", None)
+        .await
+        .unwrap()
+        .group_id;
+    assert!(store.group_descriptions(acme).await.unwrap().is_empty());
+
+    store
+        .set_group_description(acme, group, Some("Operations team"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .group_descriptions(acme)
+            .await
+            .unwrap()
+            .get(&group)
+            .map(String::as_str),
+        Some("Operations team")
+    );
+    // Foreign org write is ignored and never leaks.
+    store
+        .set_group_description(other, group, Some("Foreign"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .group_descriptions(acme)
+            .await
+            .unwrap()
+            .get(&group)
+            .map(String::as_str),
+        Some("Operations team")
+    );
+    assert!(store.group_descriptions(other).await.unwrap().is_empty());
+
+    // Clearing removes the stored description.
+    store
+        .set_group_description(acme, group, None)
+        .await
+        .unwrap();
+    assert!(store.group_descriptions(acme).await.unwrap().is_empty());
+
+    store
+        .set_group_description(acme, group, Some("Restored"))
+        .await
+        .unwrap();
+    stores.groups.delete_group(acme, group).await.unwrap();
+    assert!(store.group_descriptions(acme).await.unwrap().is_empty());
+}
+
+/// Moving a group updates its parent, rejects cycles and foreign parents, and supports top-level moves.
+pub async fn a_group_moves_within_its_realm_without_cycles(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let root = stores
+        .groups
+        .create_group(acme, "root", None)
+        .await
+        .unwrap()
+        .group_id;
+    let child = stores
+        .groups
+        .create_group(acme, "child", Some(root))
+        .await
+        .unwrap()
+        .group_id;
+    let grand = stores
+        .groups
+        .create_group(acme, "grand", Some(child))
+        .await
+        .unwrap()
+        .group_id;
+    let sibling = stores
+        .groups
+        .create_group(acme, "sibling", None)
+        .await
+        .unwrap()
+        .group_id;
+    let foreign = stores
+        .groups
+        .create_group(other, "foreign", None)
+        .await
+        .unwrap()
+        .group_id;
+
+    // Self-move and descendant moves are rejected as cycles (400).
+    let err = store.move_group(acme, root, Some(root)).await.unwrap_err();
+    assert_eq!(err.status_code(), 400);
+    let err = store.move_group(acme, root, Some(grand)).await.unwrap_err();
+    assert_eq!(err.status_code(), 400);
+
+    // Cross-org target or group is not found (404).
+    assert!(store
+        .move_group(acme, root, Some(foreign))
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(store
+        .move_group(other, root, Some(foreign))
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(store
+        .move_group(acme, Uuid::now_v7(), None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+
+    // Move `child` (with its `grand` descendant) under `sibling`.
+    store.move_group(acme, child, Some(sibling)).await.unwrap();
+    let moved = stores.groups.get_group(acme, child).await.unwrap();
+    assert_eq!(moved.parent_group_id, Some(sibling));
+    // Now moving `sibling` under `grand` must also be detected as a cycle.
+    let err = store
+        .move_group(acme, sibling, Some(grand))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), 400);
+
+    // Move `child` back to top level.
+    store.move_group(acme, child, None).await.unwrap();
+    let top = stores.groups.get_group(acme, child).await.unwrap();
+    assert_eq!(top.parent_group_id, None);
+}
