@@ -12,13 +12,19 @@ use rand_core::{OsRng, RngCore};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::db::{document_id, encode_document, Db, StoredDocument, CATALOG};
+use crate::db::{build_write, document_id, plan_native_query, Db, NativeQueryPlan, CATALOG};
 use crate::error::{db_error, invalid, is_contention, is_duplicate, DbError};
 use crate::plan::Plan;
 use crate::value::{uuids, IN};
 
 pub(crate) const MAX_ATTEMPTS: u32 = 32;
 pub(crate) const LOCKS: &str = "locks";
+
+/// Maximum number of document mutations in a single Firestore transaction
+/// commit for standalone `delete_many` / `update_many` / backfill batches.
+/// Kept well below Firestore's 500-write transaction ceiling so the
+/// `_hekate_collection_revisions` bump and retries always fit safely.
+pub(crate) const MAX_WRITE_BATCH: usize = 350;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Query {
@@ -157,7 +163,23 @@ impl ClientSession {
         query: &Query,
     ) -> Result<Vec<Document>, DbError> {
         let mut state = self.state.lock().await;
-        ensure_collection(&self.db, &mut state, collection).await?;
+        let can_push_limit =
+            query.sort.is_none() && query.skip == 0 && !has_uncommitted_changes(&state, collection);
+        let pushdown_limit = can_push_limit
+            .then(|| {
+                query
+                    .limit
+                    .and_then(|limit| usize::try_from(limit.max(0)).ok())
+            })
+            .flatten();
+        load_for_filter(
+            &self.db,
+            &mut state,
+            collection,
+            &query.filter,
+            pushdown_limit,
+        )
+        .await?;
         let Some(collection) = state.collections.get(collection) else {
             return Ok(Vec::new());
         };
@@ -202,19 +224,15 @@ impl ClientSession {
                 documents,
             } => {
                 let mut state = self.state.lock().await;
-                ensure_collection(&self.db, &mut state, &collection).await?;
                 let mut inserted = true;
                 for document in documents {
                     let id = document
                         .get("_id")
                         .cloned()
                         .ok_or_else(|| invalid("an inserted document has no _id"))?;
-                    let key = document_id(&id)?;
-                    let state = state
-                        .collections
-                        .get_mut(&collection)
-                        .expect("loaded collection");
-                    if state
+                    let key = load_by_id(&self.db, &mut state, &collection, &id).await?;
+                    let coll = state.collections.entry(collection.clone()).or_default();
+                    if coll
                         .documents
                         .get(&key)
                         .is_some_and(|versioned| versioned.current.is_some())
@@ -222,11 +240,11 @@ impl ClientSession {
                         inserted = false;
                         break;
                     }
-                    let base = state
+                    let base = coll
                         .documents
                         .get(&key)
                         .and_then(|versioned| versioned.base.clone());
-                    state.documents.insert(
+                    coll.documents.insert(
                         key,
                         Versioned {
                             base,
@@ -244,7 +262,9 @@ impl ClientSession {
                 many,
             } => {
                 let mut state = self.state.lock().await;
-                ensure_collection(&self.db, &mut state, &collection).await?;
+                let pushdown_limit =
+                    (!many && !has_uncommitted_changes(&state, &collection)).then_some(1);
+                load_for_filter(&self.db, &mut state, &collection, &filter, pushdown_limit).await?;
                 update_documents(
                     &mut state,
                     &collection,
@@ -263,7 +283,8 @@ impl ClientSession {
                 upsert,
             } => {
                 let mut state = self.state.lock().await;
-                ensure_collection(&self.db, &mut state, &collection).await?;
+                let pushdown_limit = (!has_uncommitted_changes(&state, &collection)).then_some(1);
+                load_for_filter(&self.db, &mut state, &collection, &filter, pushdown_limit).await?;
                 replace_document(&mut state, &collection, &filter, replacement, upsert)
                     .map(WriteOutcome::Updated)
             }
@@ -273,7 +294,9 @@ impl ClientSession {
                 many,
             } => {
                 let mut state = self.state.lock().await;
-                ensure_collection(&self.db, &mut state, &collection).await?;
+                let pushdown_limit =
+                    (!many && !has_uncommitted_changes(&state, &collection)).then_some(1);
+                load_for_filter(&self.db, &mut state, &collection, &filter, pushdown_limit).await?;
                 let keys = matching_keys(&state, &collection, &filter, None, many)?;
                 let mut deleted_count = 0_u64;
                 for key in keys {
@@ -298,7 +321,9 @@ impl ClientSession {
                 after,
             } => {
                 let mut state = self.state.lock().await;
-                ensure_collection(&self.db, &mut state, &collection).await?;
+                let pushdown_limit =
+                    (sort.is_none() && !has_uncommitted_changes(&state, &collection)).then_some(1);
+                load_for_filter(&self.db, &mut state, &collection, &filter, pushdown_limit).await?;
                 let keys = matching_keys(&state, &collection, &filter, sort.as_ref(), false)?;
                 let before = keys.first().and_then(|key| {
                     state
@@ -345,7 +370,9 @@ impl ClientSession {
                 sort,
             } => {
                 let mut state = self.state.lock().await;
-                ensure_collection(&self.db, &mut state, &collection).await?;
+                let pushdown_limit =
+                    (sort.is_none() && !has_uncommitted_changes(&state, &collection)).then_some(1);
+                load_for_filter(&self.db, &mut state, &collection, &filter, pushdown_limit).await?;
                 let keys = matching_keys(&state, &collection, &filter, sort.as_ref(), false)?;
                 let Some(key) = keys.first() else {
                     return Ok(WriteOutcome::Document(None));
@@ -361,31 +388,105 @@ impl ClientSession {
     }
 }
 
-async fn ensure_collection(
+fn has_uncommitted_changes(state: &SessionState, collection: &str) -> bool {
+    state.collections.get(collection).is_some_and(|coll| {
+        coll.documents
+            .values()
+            .any(|versioned| versioned.base != versioned.current)
+    })
+}
+
+async fn load_by_id(
     db: &Db,
     state: &mut SessionState,
     collection: &str,
+    id: &Bson,
+) -> Result<String, DbError> {
+    let key = document_id(id)?;
+    let entry = state.collections.entry(collection.to_string()).or_default();
+    if entry.documents.contains_key(&key) {
+        return Ok(key);
+    }
+    let found = db.get_native(collection, id).await?;
+    entry.documents.insert(
+        key.clone(),
+        Versioned {
+            base: found.clone(),
+            current: found,
+        },
+    );
+    Ok(key)
+}
+
+async fn load_for_filter(
+    db: &Db,
+    state: &mut SessionState,
+    collection: &str,
+    filter: &Document,
+    pushdown_limit: Option<usize>,
 ) -> Result<(), DbError> {
-    if state.collections.contains_key(collection) {
-        return Ok(());
+    let native_collection = db.native_collection(collection);
+    let plan = plan_native_query(&native_collection, filter, pushdown_limit);
+    let coll = state.collections.entry(collection.to_string()).or_default();
+    match plan {
+        NativeQueryPlan::Empty => Ok(()),
+        NativeQueryPlan::GetOne { id } => {
+            let key = document_id(&id)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = coll.documents.entry(key) {
+                let found = db.get_native(collection, &id).await?;
+                entry.insert(Versioned {
+                    base: found.clone(),
+                    current: found,
+                });
+            }
+            Ok(())
+        }
+        NativeQueryPlan::GetMany { ids } => {
+            let mut missing = Vec::new();
+            for id in ids {
+                let key = document_id(&id)?;
+                if !coll.documents.contains_key(&key) {
+                    missing.push(id);
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let fetched = db.get_many_native(collection, &missing).await?;
+            for document in fetched {
+                let id = document
+                    .get("_id")
+                    .ok_or_else(|| invalid("a stored document has no _id"))?;
+                let key = document_id(id)?;
+                coll.documents.entry(key).or_insert_with(|| Versioned {
+                    base: Some(document.clone()),
+                    current: Some(document),
+                });
+            }
+            for id in missing {
+                let key = document_id(&id)?;
+                coll.documents.entry(key).or_insert(Versioned {
+                    base: None,
+                    current: None,
+                });
+            }
+            Ok(())
+        }
+        NativeQueryPlan::Structured { .. } => {
+            let documents = db.query_native(collection, filter, pushdown_limit).await?;
+            for document in documents {
+                let id = document
+                    .get("_id")
+                    .ok_or_else(|| invalid("a stored document has no _id"))?;
+                let key = document_id(id)?;
+                coll.documents.entry(key).or_insert_with(|| Versioned {
+                    base: Some(document.clone()),
+                    current: Some(document),
+                });
+            }
+            Ok(())
+        }
     }
-    let documents = db.list_native(collection).await?;
-    let mut loaded = CollectionState::default();
-    for document in documents {
-        let id = document
-            .get("_id")
-            .ok_or_else(|| invalid("a stored document has no _id"))?;
-        let key = document_id(id)?;
-        loaded.documents.insert(
-            key,
-            Versioned {
-                base: Some(document.clone()),
-                current: Some(document),
-            },
-        );
-    }
-    state.collections.insert(collection.to_string(), loaded);
-    Ok(())
 }
 
 fn matching_keys(
@@ -597,6 +698,33 @@ fn upsert_seed(filter: &Document) -> Result<Document, DbError> {
     Ok(seed)
 }
 
+async fn bump_catalog_revision(
+    transaction: &mut firestore::FirestoreTransaction<'_>,
+    transaction_db: &Db,
+    db: &Db,
+    collection: &str,
+) -> Result<(), DbError> {
+    let native_catalog = db.native_collection(CATALOG);
+    let catalog_id = Bson::String(collection.to_string());
+    let catalog = transaction_db.get_native(CATALOG, &catalog_id).await?;
+    let revision = catalog
+        .as_ref()
+        .and_then(|document| document.get_i64("revision").ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    let catalog = doc! { "_id": collection, "revision": revision };
+    let documents_path = transaction.get_documents_path().clone();
+    let write = build_write(
+        &documents_path,
+        native_catalog.as_str(),
+        &document_id(&catalog_id)?,
+        &catalog,
+        None,
+    )?;
+    transaction.add(write)?;
+    Ok(())
+}
+
 async fn commit(db: &Db, state: SessionState) -> Result<(), DbError> {
     let changed = state.collections.iter().any(|(_, collection)| {
         collection
@@ -614,31 +742,13 @@ async fn commit(db: &Db, state: SessionState) -> Result<(), DbError> {
                 transaction.transaction_id().clone(),
             ));
     let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
+    let documents_path = transaction.get_documents_path().clone();
 
     for (collection, documents) in &state.collections {
-        let native_catalog = db.native_collection(CATALOG);
         let native_collection = db.native_collection(collection);
-        let catalog_id = Bson::String(collection.clone());
-        let catalog = transaction_db.get_native(CATALOG, &catalog_id).await?;
-        let revision = catalog
-            .as_ref()
-            .and_then(|document| document.get_i64("revision").ok())
-            .unwrap_or(0)
-            .saturating_add(1);
-        let catalog = doc! { "_id": collection, "revision": revision };
-        let stored = StoredDocument {
-            payload: encode_document(&catalog)?,
-        };
-        transaction.update_object(
-            native_catalog.as_str(),
-            document_id(&catalog_id)?,
-            &stored,
-            None,
-            None,
-            Vec::new(),
-        )?;
+        bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
 
-        for (key, versioned) in &documents.documents {
+        for versioned in documents.documents.values() {
             if versioned.base == versioned.current {
                 continue;
             }
@@ -654,46 +764,266 @@ async fn commit(db: &Db, state: SessionState) -> Result<(), DbError> {
                 transaction.rollback().await.ok();
                 return Err(DbError::Contention);
             }
+            let doc_id = document_id(&id)?;
             match &versioned.current {
                 Some(next) if versioned.base.is_none() => {
-                    let stored = StoredDocument {
-                        payload: encode_document(next)?,
-                    };
-                    transaction.create_object(
+                    let write = build_write(
+                        &documents_path,
                         native_collection.as_str(),
-                        Some(document_id(&id)?),
-                        &stored,
+                        &doc_id,
+                        next,
+                        Some(FirestoreWritePrecondition::Exists(false)),
                     )?;
+                    transaction.add(write)?;
                 }
                 Some(next) => {
-                    let stored = StoredDocument {
-                        payload: encode_document(next)?,
-                    };
-                    transaction.update_object(
+                    let write = build_write(
+                        &documents_path,
                         native_collection.as_str(),
-                        document_id(&id)?,
-                        &stored,
-                        None,
+                        &doc_id,
+                        next,
                         Some(FirestoreWritePrecondition::Exists(true)),
-                        Vec::new(),
                     )?;
+                    transaction.add(write)?;
                 }
                 None => {
                     transaction.delete_by_id(
                         native_collection.as_str(),
-                        document_id(&id)?,
+                        doc_id,
                         Some(FirestoreWritePrecondition::Exists(true)),
                     )?;
                 }
             }
-            let _ = key;
         }
     }
     transaction.commit().await?;
     Ok(())
 }
 
-pub(crate) async fn run_write(db: &Db, operation: WriteOp) -> Result<WriteOutcome, DbError> {
+/// Partition `ids` into bounded write batches strictly below Firestore's
+/// 500-write transaction ceiling.
+pub(crate) fn chunk_ids(ids: &[Bson], chunk_size: usize) -> Vec<&[Bson]> {
+    let size = chunk_size.clamp(1, MAX_WRITE_BATCH);
+    ids.chunks(size).collect()
+}
+
+/// Run `delete_many` outside an explicit caller transaction in bounded
+/// `< 400`-write Firestore transactions so large purges never hit the 500-write
+/// transaction limit.
+async fn run_chunked_delete_many(
+    db: &Db,
+    collection: &str,
+    filter: &Document,
+) -> Result<WriteOutcome, DbError> {
+    let native_collection = db.native_collection(collection);
+    let exact_limit = matches!(
+        plan_native_query(&native_collection, filter, Some(MAX_WRITE_BATCH)),
+        NativeQueryPlan::Structured { exact: true, .. }
+    );
+    let mut total_deleted = 0_u64;
+
+    loop {
+        let candidates = db
+            .query_native(collection, filter, exact_limit.then_some(MAX_WRITE_BATCH))
+            .await?;
+        let mut ids = Vec::new();
+        for document in candidates {
+            if crate::plan::matches(&document, filter)
+                .map_err(|error| invalid(error.to_string()))?
+            {
+                if let Some(id) = document.get("_id") {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        if ids.is_empty() {
+            break;
+        }
+        let fetched = ids.len();
+        let mut pass_deleted = 0_u64;
+        for chunk in chunk_ids(&ids, MAX_WRITE_BATCH) {
+            pass_deleted += delete_chunk(db, collection, filter, chunk).await?;
+        }
+        total_deleted += pass_deleted;
+        if !exact_limit || fetched < MAX_WRITE_BATCH || pass_deleted == 0 {
+            break;
+        }
+    }
+
+    Ok(WriteOutcome::Deleted(DeleteResult {
+        deleted_count: total_deleted,
+    }))
+}
+
+async fn delete_chunk(
+    db: &Db,
+    collection: &str,
+    filter: &Document,
+    chunk: &[Bson],
+) -> Result<u64, DbError> {
+    let native_collection = db.native_collection(collection);
+    for _ in 0..MAX_ATTEMPTS {
+        let mut transaction = db.native().begin_transaction().await?;
+        let transaction_db =
+            db.native()
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    transaction.transaction_id().clone(),
+                ));
+        let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
+
+        let docs = transaction_db.get_many_native(collection, chunk).await?;
+        let mut deleted = 0_u64;
+        for doc in docs {
+            if crate::plan::matches(&doc, filter).map_err(|error| invalid(error.to_string()))? {
+                if let Some(id) = doc.get("_id") {
+                    transaction.delete_by_id(
+                        native_collection.as_str(),
+                        document_id(id)?,
+                        Some(FirestoreWritePrecondition::Exists(true)),
+                    )?;
+                    deleted += 1;
+                }
+            }
+        }
+        if deleted == 0 {
+            transaction.rollback().await.ok();
+            return Ok(0);
+        }
+        bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
+        match transaction.commit().await {
+            Ok(_) => return Ok(deleted),
+            Err(error) => {
+                let error: DbError = error.into();
+                if is_contention(&error) {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(DbError::Contention)
+}
+
+/// Run `update_many` outside an explicit caller transaction in bounded
+/// `< 400`-write Firestore transactions.
+async fn run_chunked_update_many(
+    db: &Db,
+    collection: &str,
+    filter: &Document,
+    update: &Document,
+    upsert: bool,
+) -> Result<WriteOutcome, DbError> {
+    let candidates = db.query_native(collection, filter, None).await?;
+    let mut ids = Vec::new();
+    for document in candidates {
+        if crate::plan::matches(&document, filter).map_err(|error| invalid(error.to_string()))? {
+            if let Some(id) = document.get("_id") {
+                ids.push(id.clone());
+            }
+        }
+    }
+    if ids.is_empty() {
+        if upsert {
+            return run_single_write(
+                db,
+                WriteOp::Update {
+                    collection: collection.to_string(),
+                    filter: filter.clone(),
+                    update: update.clone(),
+                    upsert: true,
+                    many: false,
+                },
+            )
+            .await;
+        }
+        return Ok(WriteOutcome::Updated(UpdateResult::default()));
+    }
+
+    let mut matched_count = 0_u64;
+    let mut modified_count = 0_u64;
+    for chunk in chunk_ids(&ids, MAX_WRITE_BATCH) {
+        let result = update_chunk(db, collection, filter, update, chunk).await?;
+        matched_count += result.matched_count;
+        modified_count += result.modified_count;
+    }
+    Ok(WriteOutcome::Updated(UpdateResult {
+        matched_count,
+        modified_count,
+    }))
+}
+
+async fn update_chunk(
+    db: &Db,
+    collection: &str,
+    filter: &Document,
+    update: &Document,
+    chunk: &[Bson],
+) -> Result<UpdateResult, DbError> {
+    let native_collection = db.native_collection(collection);
+    for _ in 0..MAX_ATTEMPTS {
+        let mut transaction = db.native().begin_transaction().await?;
+        let transaction_db =
+            db.native()
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    transaction.transaction_id().clone(),
+                ));
+        let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
+        let documents_path = transaction.get_documents_path().clone();
+
+        let docs = transaction_db.get_many_native(collection, chunk).await?;
+        let mut matched_count = 0_u64;
+        let mut modified_count = 0_u64;
+        for doc in docs {
+            if !crate::plan::matches(&doc, filter).map_err(|error| invalid(error.to_string()))? {
+                continue;
+            }
+            matched_count += 1;
+            let mut next = doc.clone();
+            crate::plan::change_with_insert(&mut next, update, false)
+                .map_err(|error| invalid(error.to_string()))?;
+            if next != doc {
+                let id = next
+                    .get("_id")
+                    .ok_or_else(|| invalid("an updated document has no _id"))?;
+                let write = build_write(
+                    &documents_path,
+                    native_collection.as_str(),
+                    &document_id(id)?,
+                    &next,
+                    Some(FirestoreWritePrecondition::Exists(true)),
+                )?;
+                transaction.add(write)?;
+                modified_count += 1;
+            }
+        }
+        if modified_count == 0 {
+            transaction.rollback().await.ok();
+            return Ok(UpdateResult {
+                matched_count,
+                modified_count: 0,
+            });
+        }
+        bump_catalog_revision(&mut transaction, &transaction_db, db, collection).await?;
+        match transaction.commit().await {
+            Ok(_) => {
+                return Ok(UpdateResult {
+                    matched_count,
+                    modified_count,
+                });
+            }
+            Err(error) => {
+                let error: DbError = error.into();
+                if is_contention(&error) {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(DbError::Contention)
+}
+
+async fn run_single_write(db: &Db, operation: WriteOp) -> Result<WriteOutcome, DbError> {
     for _ in 0..MAX_ATTEMPTS {
         let mut session = ClientSession::new(db.clone());
         session.start_transaction().await?;
@@ -711,6 +1041,24 @@ pub(crate) async fn run_write(db: &Db, operation: WriteOp) -> Result<WriteOutcom
         }
     }
     Err(DbError::Contention)
+}
+
+pub(crate) async fn run_write(db: &Db, operation: WriteOp) -> Result<WriteOutcome, DbError> {
+    match operation {
+        WriteOp::Delete {
+            collection,
+            filter,
+            many: true,
+        } => run_chunked_delete_many(db, &collection, &filter).await,
+        WriteOp::Update {
+            collection,
+            filter,
+            update,
+            upsert,
+            many: true,
+        } => run_chunked_update_many(db, &collection, &filter, &update, upsert).await,
+        other => run_single_write(db, other).await,
+    }
 }
 
 #[derive(Debug)]
@@ -1313,5 +1661,73 @@ mod tests {
             .map(|(_, document)| document.get_i64("created_at").unwrap())
             .collect();
         assert_eq!(ordered, [3, 2, 1]);
+    }
+
+    #[test]
+    fn chunk_ids_bounds_large_delete_and_update_batches_below_firestore_500_limit() {
+        use super::{chunk_ids, MAX_WRITE_BATCH};
+
+        const FIRESTORE_TX_LIMIT: usize = 500;
+        let ids: Vec<bson::Bson> = (0..1_055)
+            .map(|i| bson::Bson::String(format!("doc-{i}")))
+            .collect();
+
+        let chunks = chunk_ids(&ids, MAX_WRITE_BATCH);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![350, 350, 350, 5]
+        );
+        for chunk in &chunks {
+            // Each chunk adds at most 1 `_hekate_collection_revisions` write.
+            assert!(
+                chunk.len() + 1 < FIRESTORE_TX_LIMIT,
+                "chunk write count {} must stay below {FIRESTORE_TX_LIMIT}",
+                chunk.len() + 1
+            );
+        }
+
+        // Simulate chunked update_many & delete_many over 1,055 docs.
+        let mut store: std::collections::HashMap<String, bson::Document> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let key = id.as_str().unwrap().to_string();
+                (key, doc! { "_id": id, "expired": true, "idx": i as i64 })
+            })
+            .collect();
+
+        // Chunked update_many: mark all 1,055 docs processed.
+        let mut updated = 0usize;
+        for chunk in chunk_ids(&ids, MAX_WRITE_BATCH) {
+            assert!(chunk.len() <= MAX_WRITE_BATCH);
+            for id in chunk {
+                let doc = store.get_mut(id.as_str().unwrap()).unwrap();
+                crate::plan::change_with_insert(doc, &doc! { "$set": { "marked": true } }, false)
+                    .unwrap();
+                updated += 1;
+            }
+        }
+        assert_eq!(updated, 1_055);
+        assert!(store
+            .values()
+            .all(|d| d.get_bool("marked").unwrap_or(false)));
+
+        // Chunked delete_many: purge all 1,055 docs.
+        let mut deleted = 0usize;
+        for chunk in chunk_ids(&ids, MAX_WRITE_BATCH) {
+            assert!(chunk.len() <= MAX_WRITE_BATCH);
+            for id in chunk {
+                if store.remove(id.as_str().unwrap()).is_some() {
+                    deleted += 1;
+                }
+            }
+        }
+        assert_eq!(deleted, 1_055);
+        assert!(store.is_empty());
+
+        // Oversized caller-requested chunk size is still clamped to MAX_WRITE_BATCH.
+        let clamped = chunk_ids(&ids, 999);
+        assert!(clamped.iter().all(|c| c.len() <= MAX_WRITE_BATCH));
     }
 }

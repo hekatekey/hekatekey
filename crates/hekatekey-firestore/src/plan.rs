@@ -12,7 +12,7 @@
 //! what must not be seen before the rest is there with [`Tx::begin_build`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bson::{doc, serialize_to_vec, Bson, Document};
 use futures_util::TryStreamExt;
@@ -21,9 +21,10 @@ use hekatekey_identity::storage::SettingsScope;
 use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
-use crate::store::{ORGANIZATIONS, SETTINGS};
+use crate::store::{MEMBERSHIPS, ORGANIZATIONS, SCIM_USERS, SETTINGS};
 use crate::tx::{Attempts, Tx, TxError, LOCKS};
-use crate::value::{now, uuid};
+use crate::unique::{IMPORT_ORG_ID, UNIQUE};
+use crate::value::{as_uuid, now, uuid};
 use crate::work::{Job, Pending};
 
 /// The most writes in one transaction. Firestore allows 500; the rest is for
@@ -543,7 +544,11 @@ impl Plan {
         Ok(Ok(self.writes(packs)))
     }
 
-    /// `piece`, one document at a time if it does not fit in a transaction.
+    /// Split `piece` when it does not fit in a single transaction, keeping
+    /// every `unique` sentinel atomically grouped with its owner document(s)
+    /// (such as `USERS` + `SCIM_USERS` + `MEMBERSHIPS` or `OAUTH_CLIENTS`) so
+    /// a `unique` claim is never committed in a separate transaction from its
+    /// owner.
     fn split(&self, piece: Piece) -> Result<Vec<Piece>, Error> {
         if piece.fits() {
             return Ok(vec![piece]);
@@ -553,14 +558,75 @@ impl Plan {
             ..Piece::default()
         });
         let mut pieces: Vec<Piece> = touched.collect();
-        for key in piece.keys {
-            pieces.push(Piece {
-                bytes: self.now(&key).map_or(Ok(0), size)?,
-                keys: BTreeSet::from([key]),
-                ..Piece::default()
-            });
+
+        // Collect every owner referenced by a `unique` sentinel in this piece.
+        let mut claimed_owners = HashSet::new();
+        for key in &piece.keys {
+            if key.0 == UNIQUE {
+                if let Some(owner) = self
+                    .document_for(key)
+                    .and_then(|doc| doc.get_str("owner").ok())
+                {
+                    claimed_owners.insert(owner.to_string());
+                }
+            }
         }
+
+        let mut owner_groups: BTreeMap<String, Piece> = BTreeMap::new();
+        let mut standalone = Vec::new();
+        for key in piece.keys {
+            let doc_bytes = self.now(&key).map_or(Ok(0), size)?;
+            if let Some(owner) = self.owner_group_for(&key, &claimed_owners) {
+                let group = owner_groups.entry(owner).or_default();
+                group.bytes += doc_bytes;
+                group.keys.insert(key);
+            } else {
+                standalone.push(Piece {
+                    bytes: doc_bytes,
+                    keys: BTreeSet::from([key]),
+                    ..Piece::default()
+                });
+            }
+        }
+        pieces.extend(owner_groups.into_values());
+        pieces.extend(standalone);
         Ok(pieces)
+    }
+
+    fn document_for(&self, key: &Key) -> Option<&Document> {
+        self.now(key).or_else(|| {
+            self.written
+                .get(key)
+                .and_then(|(before, _)| before.as_ref())
+        })
+    }
+
+    fn owner_group_for(&self, key: &Key, claimed_owners: &HashSet<String>) -> Option<String> {
+        if claimed_owners.is_empty() {
+            return None;
+        }
+        let document = self.document_for(key)?;
+        if key.0 == UNIQUE {
+            return document.get_str("owner").ok().map(str::to_string);
+        }
+        if let Some(id) = document.get("_id") {
+            let owner = match id {
+                Bson::String(text) => Some(text.clone()),
+                other => as_uuid(other).map(|id| id.to_string()),
+            };
+            if let Some(owner) = owner.filter(|owner| claimed_owners.contains(owner)) {
+                return Some(owner);
+            }
+        }
+        if matches!(key.0.as_str(), SCIM_USERS | MEMBERSHIPS) {
+            if let Some(user_id) = document.get("user_id").and_then(as_uuid) {
+                let owner = user_id.to_string();
+                if claimed_owners.contains(&owner) {
+                    return Some(owner);
+                }
+            }
+        }
+        None
     }
 
     fn writes(&self, packs: Vec<(Piece, Option<Place>)>) -> Vec<Batch> {
@@ -568,6 +634,10 @@ impl Plan {
         let mut left: HashMap<Key, Option<Document>> = HashMap::new();
         let mut batches = Vec::new();
         for (piece, place) in packs {
+            let import_org = place.as_ref().and_then(|place| match place.job {
+                Job::Import(org_id, _) => Some(org_id),
+                _ => None,
+            });
             let mut writes = Vec::new();
             let mut keys: BTreeSet<&Key> = piece.keys.union(&piece.touched).collect();
             keys.extend(&self.organization);
@@ -579,15 +649,20 @@ impl Plan {
                 let before = self.written.get(key).map(|(before, _)| before);
                 let base = left.get(key).or(before).unwrap_or(&known.now).clone();
                 let is_organization = self.organization.as_ref() == Some(key);
-                let next = if piece.keys.contains(key) || is_organization && !left.contains_key(key)
-                {
-                    with_rev_after(base.as_ref(), known.now.clone())
-                } else {
-                    let Some(next) = touched(&key.0, &known.id, base.as_ref()) else {
-                        continue;
+                let mut next =
+                    if piece.keys.contains(key) || is_organization && !left.contains_key(key) {
+                        with_rev_after(base.as_ref(), known.now.clone())
+                    } else {
+                        let Some(next) = touched(&key.0, &known.id, base.as_ref()) else {
+                            continue;
+                        };
+                        Some(next)
                     };
-                    Some(next)
-                };
+                if let (Some(org_id), Some(next_doc)) = (import_org, next.as_mut()) {
+                    if key.0 == UNIQUE && base.is_none() && !next_doc.contains_key(IMPORT_ORG_ID) {
+                        next_doc.insert(IMPORT_ORG_ID, uuid(org_id));
+                    }
+                }
                 left.insert(key.clone(), next.clone());
                 writes.push(Write {
                     collection: key.0.clone(),
@@ -1132,5 +1207,105 @@ mod tests {
             (rev(second.base.as_ref()), rev(second.next.as_ref())),
             (Some(1), Some(2))
         );
+    }
+
+    #[test]
+    fn large_filling_split_keeps_unique_claims_with_their_owner_documents() {
+        let org_id = Uuid::new_v4();
+        let mut plan = Plan {
+            builds: vec![Job::Import(org_id, "acme".into())],
+            ..Plan::default()
+        };
+        let pub_part = plan.begin(Kind::Publishing(0));
+        let org_key = (ORGANIZATIONS.to_string(), bytes(&uuid(org_id)).unwrap());
+        plan.written.insert(org_key, (None, pub_part));
+        plan.collection(ORGANIZATIONS)
+            .set(uuid(org_id), Some(doc! { "_id": uuid(org_id) }))
+            .unwrap();
+
+        // Single oversized Filling part with 150 users x 5 docs = 750 writes (> MAX_WRITES).
+        let fill_part = plan.begin(Kind::Filling(0));
+        let mut user_ids = Vec::new();
+        for idx in 0..150 {
+            let user_id = Uuid::now_v7();
+            let owner = user_id.to_string();
+            user_ids.push(user_id);
+
+            let email_claim = Bson::String(format!("email:h-{idx}"));
+            let uname_claim = Bson::String(format!("user_name:h-{idx}"));
+            let member_id = Bson::String(format!("{org_id}:{user_id}"));
+
+            for (coll, id, doc) in [
+                (
+                    UNIQUE,
+                    email_claim.clone(),
+                    doc! { "_id": &email_claim, "owner": &owner },
+                ),
+                (
+                    UNIQUE,
+                    uname_claim.clone(),
+                    doc! { "_id": &uname_claim, "owner": &owner },
+                ),
+                (
+                    crate::store::USERS,
+                    uuid(user_id),
+                    doc! { "_id": uuid(user_id), "email": format!("u{idx}@example.com") },
+                ),
+                (
+                    SCIM_USERS,
+                    member_id.clone(),
+                    doc! { "_id": &member_id, "org_id": uuid(org_id), "user_id": uuid(user_id) },
+                ),
+                (
+                    MEMBERSHIPS,
+                    member_id.clone(),
+                    doc! { "_id": &member_id, "org_id": uuid(org_id), "user_id": uuid(user_id) },
+                ),
+            ] {
+                let key = (coll.to_string(), bytes(&id).unwrap());
+                plan.written.insert(key, (None, fill_part));
+                plan.collection(coll).set(id, Some(doc)).unwrap();
+            }
+        }
+
+        let batches = plan.batches().unwrap().unwrap();
+        assert!(batches.len() >= 2, "expected split across multiple batches");
+        assert!(batches.iter().all(|b| b.writes.len() <= MAX_WRITES));
+
+        // Every user's unique claims, USERS, SCIM_USERS, and MEMBERSHIPS must land in the SAME batch,
+        // and every newly-inserted UNIQUE sentinel must be stamped with `import_org_id`.
+        for (idx, user_id) in user_ids.iter().enumerate() {
+            let email_id = Bson::String(format!("email:h-{idx}"));
+            let uname_id = Bson::String(format!("user_name:h-{idx}"));
+            let member_id = Bson::String(format!("{org_id}:{user_id}"));
+
+            let find_batch = |coll: &str, id: &Bson| -> usize {
+                batches
+                    .iter()
+                    .position(|b| b.writes.iter().any(|w| w.collection == coll && &w.id == id))
+                    .expect("write must appear in a batch")
+            };
+
+            let b_email = find_batch(UNIQUE, &email_id);
+            let b_uname = find_batch(UNIQUE, &uname_id);
+            let b_user = find_batch(crate::store::USERS, &uuid(*user_id));
+            let b_scim = find_batch(SCIM_USERS, &member_id);
+            let b_member = find_batch(MEMBERSHIPS, &member_id);
+
+            assert_eq!(b_email, b_user, "email sentinel split from USERS");
+            assert_eq!(b_uname, b_user, "user_name sentinel split from USERS");
+            assert_eq!(b_scim, b_user, "SCIM_USERS split from USERS");
+            assert_eq!(b_member, b_user, "MEMBERSHIPS split from USERS");
+
+            let email_write = batches[b_email]
+                .writes
+                .iter()
+                .find(|w| w.collection == UNIQUE && w.id == email_id)
+                .unwrap();
+            assert_eq!(
+                email_write.next.as_ref().and_then(|d| d.get(IMPORT_ORG_ID)),
+                Some(&uuid(org_id))
+            );
+        }
     }
 }
