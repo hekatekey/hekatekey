@@ -231,16 +231,20 @@ pub(super) async fn execute(
             let mut query = Vec::new();
             push_opt_str(args, "clientId", "clientId", &mut query)?;
             push_pagination(args, &mut query)?;
-            client
+            let mut value = client
                 .get_json(&format!("/admin/realms/{realm}/clients"), &query)
-                .await
+                .await?;
+            scrub_client_credentials(&mut value);
+            Ok(value)
         }
         "hekatekey_get_client" => {
             let realm = req_segment(args, "realm")?;
             let client_uuid = req_segment(args, "clientUuid")?;
-            client
+            let mut value = client
                 .get_json(&format!("/admin/realms/{realm}/clients/{client_uuid}"), &[])
-                .await
+                .await?;
+            scrub_client_credentials(&mut value);
+            Ok(value)
         }
         "hekatekey_create_client" => {
             let realm = req_segment(args, "realm")?;
@@ -558,9 +562,7 @@ async fn health(client: &AdminClient) -> Result<Value, McpError> {
     let livez = client.probe("/healthz", false).await?;
     let readyz = client.probe("/readyz", false).await?;
     let seal = client.probe("/admin/seal", true).await.ok();
-    let healthy = livez.status == 200
-        || readyz.status == 200
-        || seal.as_ref().is_some_and(|s| s.status == 200);
+    let healthy = (200..300).contains(&livez.status) && (200..300).contains(&readyz.status);
     Ok(json!({
         "baseUrl": client.base_url(),
         "healthy": healthy,
@@ -568,6 +570,27 @@ async fn health(client: &AdminClient) -> Result<Value, McpError> {
         "readyz": { "status": readyz.status, "body": readyz.body },
         "seal": seal.map(|s| json!({ "status": s.status, "body": s.body })),
     }))
+}
+
+/// Remove embedded client secret / credential fields from client representations
+/// returned by `hekatekey_list_clients` and `hekatekey_get_client`.
+fn scrub_client_credentials(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                scrub_client_credentials(item);
+            }
+        }
+        Value::Object(map) => {
+            map.remove("secret");
+            map.remove("credentials");
+            if let Some(Value::Object(attrs)) = map.get_mut("attributes") {
+                attrs.remove("client.secret");
+                attrs.remove("clientSecret");
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn update_pqc_settings(
@@ -644,18 +667,25 @@ async fn assign_user_realm_roles(
             reason: "every item must be an object with `name`".into(),
         })?;
         let name = req_str(obj, "name")?;
-        if let Some(id) = opt_str(obj, "id")? {
-            resolved.push(json!({ "id": id, "name": name }));
-        } else {
-            let encoded_name = validate_path_segment("role_name", name)?;
-            let role = client
-                .get_json(&format!("/admin/realms/{realm}/roles/{encoded_name}"), &[])
-                .await?;
-            let id = role.get("id").and_then(Value::as_str).ok_or_else(|| {
-                McpError::Transport(format!("role `{name}` response missing `id`"))
-            })?;
-            resolved.push(json!({ "id": id, "name": name }));
+        let encoded_name = validate_path_segment("role_name", name)?;
+        let role = client
+            .get_json(&format!("/admin/realms/{realm}/roles/{encoded_name}"), &[])
+            .await?;
+        let looked_up_id = role
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::Transport(format!("role `{name}` response missing `id`")))?;
+        if let Some(supplied_id) = opt_str(obj, "id")? {
+            if supplied_id != looked_up_id {
+                return Err(McpError::InvalidArgument {
+                    field: "roles".into(),
+                    reason: format!(
+                        "supplied `id` `{supplied_id}` does not match realm role `{name}` (expected `{looked_up_id}`)"
+                    ),
+                });
+            }
         }
+        resolved.push(json!({ "id": looked_up_id, "name": name }));
     }
 
     client

@@ -64,9 +64,9 @@ fn resolve_config(args: McpArgs) -> Result<McpConfig, String> {
         (None, None, None) => AuthMode::None,
     };
 
-    let read_only = args.read_only || env_truthy("HEKATEKEY_MCP_READ_ONLY");
+    let read_only = args.read_only || parse_env_bool("HEKATEKEY_MCP_READ_ONLY")?;
     let allow_insecure_http =
-        args.allow_insecure_http || env_truthy("HEKATEKEY_MCP_ALLOW_INSECURE_HTTP");
+        args.allow_insecure_http || parse_env_bool("HEKATEKEY_MCP_ALLOW_INSECURE_HTTP")?;
     let timeout_secs = match args.timeout_secs {
         Some(secs) => secs,
         None => match env_non_empty("HEKATEKEY_MCP_TIMEOUT_SECS") {
@@ -97,8 +97,43 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn env_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+fn parse_env_bool(name: &str) -> Result<bool, String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "invalid `{name}`: value is not valid UTF-8 (expected true/false)"
+        )),
+        Ok(raw) => parse_bool_str(name, &raw),
+    }
+}
+
+fn parse_bool_str(name: &str, raw: &str) -> Result<bool, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(format!(
+            "invalid `{name}` value `{}`: expected one of `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`",
+            raw.trim()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_str_is_strict_and_fails_closed() {
+        for truthy in ["1", "true", "TRUE", " yes ", "on", "ON"] {
+            assert_eq!(parse_bool_str("HEKATEKEY_MCP_READ_ONLY", truthy), Ok(true));
+        }
+        for falsy in ["", "  ", "0", "false", "FALSE", "no", "off"] {
+            assert_eq!(parse_bool_str("HEKATEKEY_MCP_READ_ONLY", falsy), Ok(false));
+        }
+        for invalid in ["enabled", "maybe", "2", "truthy", "y"] {
+            let err = parse_bool_str("HEKATEKEY_MCP_READ_ONLY", invalid).unwrap_err();
+            assert!(err.contains("HEKATEKEY_MCP_READ_ONLY"), "{err}");
+        }
+    }
 }

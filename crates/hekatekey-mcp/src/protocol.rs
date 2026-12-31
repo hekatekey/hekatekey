@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::client::AdminClient;
 use crate::error::McpError;
-use crate::security::MAX_RPC_LINE_BYTES;
+use crate::security::{MAX_RPC_LINE_BYTES, MAX_TOOL_OUTPUT_BYTES};
 use crate::tools::ToolRegistry;
 
 /// Latest MCP protocol version supported by this server.
@@ -268,7 +268,22 @@ impl McpServer {
         tracing::debug!(tool = %name, "executing MCP tool");
         match self.registry.call(&self.client, name, arguments).await {
             Ok(data) => {
-                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                let raw = serde_json::to_string(&data).unwrap_or_else(|_| data.to_string());
+                let text = self.client.redact_text(&raw).await;
+                if text.len() > MAX_TOOL_OUTPUT_BYTES {
+                    return JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": format!("tool output exceeded the {MAX_TOOL_OUTPUT_BYTES} byte limit")
+                                }
+                            ],
+                            "isError": true
+                        }),
+                    );
+                }
                 JsonRpcResponse::ok(
                     id,
                     json!({
@@ -286,16 +301,20 @@ impl McpServer {
                 e @ (McpError::UnknownTool(_)
                 | McpError::ReadOnlyViolation(_)
                 | McpError::InvalidArgument { .. }),
-            ) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, e.to_string()),
+            ) => {
+                let msg = self.client.redact_text(&e.to_string()).await;
+                JsonRpcResponse::err(id, ERR_INVALID_PARAMS, msg)
+            }
             Err(e) => {
-                tracing::warn!(tool = %name, error = %e, "MCP tool execution failed");
+                let msg = self.client.redact_text(&e.to_string()).await;
+                tracing::warn!(tool = %name, error = %msg, "MCP tool execution failed");
                 JsonRpcResponse::ok(
                     id,
                     json!({
                         "content": [
                             {
                                 "type": "text",
-                                "text": e.to_string()
+                                "text": msg
                             }
                         ],
                         "isError": true

@@ -31,6 +31,24 @@ fn mcp_cli_refuses_missing_url_and_non_loopback_http() {
     let stderr = String::from_utf8_lossy(&insecure.stderr);
     assert!(stderr.contains("non-loopback"), "{stderr}");
     assert!(insecure.stdout.is_empty(), "stdout must stay clean");
+
+    // M2: fail closed on unrecognized HEKATEKEY_MCP_READ_ONLY values instead of
+    // silently enabling write tools.
+    for bad in ["enabled", "maybe"] {
+        let invalid_ro = Command::new(BIN)
+            .args(["mcp", "--url", "http://127.0.0.1:8080"])
+            .env_clear()
+            .env("HEKATEKEY_MCP_READ_ONLY", bad)
+            .output()
+            .expect("run hekatekey mcp");
+        assert!(
+            !invalid_ro.status.success(),
+            "expected startup failure for HEKATEKEY_MCP_READ_ONLY={bad}"
+        );
+        let stderr = String::from_utf8_lossy(&invalid_ro.stderr);
+        assert!(stderr.contains("HEKATEKEY_MCP_READ_ONLY"), "{stderr}");
+        assert!(invalid_ro.stdout.is_empty(), "stdout must stay clean");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

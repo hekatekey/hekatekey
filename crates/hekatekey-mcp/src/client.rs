@@ -416,6 +416,18 @@ impl AdminClient {
         }
     }
 
+    /// Scrub all known credentials (configured Bearer token, OAuth2 client
+    /// secret, and any currently cached access token) from `input`.
+    pub async fn redact_text(&self, input: &str) -> String {
+        let cached = self
+            .token_cache
+            .lock()
+            .await
+            .as_ref()
+            .map(|entry| entry.access_token.clone());
+        self.redact_with(input, cached.as_deref().map(String::as_str))
+    }
+
     fn redact_sync(&self, message: &str) -> String {
         self.redact_with(message, None)
     }

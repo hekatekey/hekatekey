@@ -12,6 +12,9 @@ pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum incoming JSON-RPC line size accepted on stdio (4 MiB).
 pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum serialized tool output size written to stdio (4 MiB).
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum byte length allowed for a single path segment identifier.
 pub const MAX_SEGMENT_BYTES: usize = 256;
 

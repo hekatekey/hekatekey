@@ -61,7 +61,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_update_pqc_settings",
-            description: "Update deployment-wide post-quantum cryptography token settings (`tokens.pqcOnly`, `tokens.signingAlgorithm`, `tokens.responseSigningAlgorithm`) via read-modify-write on `/admin/settings`. Requires a platform operator credential.",
+            description: "Update deployment-wide post-quantum cryptography token settings (`tokens.pqcOnly`, `tokens.signingAlgorithm`, `tokens.responseSigningAlgorithm`) via read-modify-write on `/admin/settings`. Requires a platform operator credential (not a realm client_credentials token or org API key); serialize concurrent global settings updates externally.",
             input_schema: schema(
                 json!({
                     "pqcOnly": { "type": "boolean", "description": "When true, enforce strict PQC-only mode (rejects classical JWS algorithms in issuance, verification, and registration)." },
@@ -70,7 +70,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &[],
             ),
-            annotations: ToolAnnotations::mutating(true),
+            annotations: ToolAnnotations::destructive(true),
         },
 
         // ── 2. Realms (6) ────────────────────────────────────────────────────
@@ -125,7 +125,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["realm", "representation"],
             ),
-            annotations: ToolAnnotations::mutating(true),
+            annotations: ToolAnnotations::destructive(true),
         },
         ToolDefinition {
             name: "hekatekey_delete_realm",
@@ -212,7 +212,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["realm", "userId", "representation"],
             ),
-            annotations: ToolAnnotations::mutating(true),
+            annotations: ToolAnnotations::destructive(true),
         },
         ToolDefinition {
             name: "hekatekey_delete_user",
@@ -292,7 +292,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         // ── 4. Clients & Scopes (7) ──────────────────────────────────────────
         ToolDefinition {
             name: "hekatekey_list_clients",
-            description: "List OAuth2/OIDC/SAML clients in a realm (`GET /admin/realms/{realm}/clients`).",
+            description: "List OAuth2/OIDC/SAML clients in a realm (`GET /admin/realms/{realm}/clients`). Client secrets and credential fields are stripped from returned objects.",
             input_schema: schema(
                 json!({
                     "realm": { "type": "string", "description": "Realm name." },
@@ -306,7 +306,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_get_client",
-            description: "Fetch a client by its internal UUID (`GET /admin/realms/{realm}/clients/{client_uuid}`).",
+            description: "Fetch a client by its internal UUID (`GET /admin/realms/{realm}/clients/{client_uuid}`). Client secrets and credential fields are stripped from the returned object.",
             input_schema: schema(
                 json!({
                     "realm": { "type": "string", "description": "Realm name." },
@@ -347,7 +347,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["realm", "clientUuid", "representation"],
             ),
-            annotations: ToolAnnotations::mutating(true),
+            annotations: ToolAnnotations::destructive(true),
         },
         ToolDefinition {
             name: "hekatekey_delete_client",
@@ -363,7 +363,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_get_client_secret",
-            description: "Read the current client secret for a confidential client (`GET /admin/realms/{realm}/clients/{client_uuid}/client-secret`).",
+            description: "Read the current client secret for a confidential client (`GET /admin/realms/{realm}/clients/{client_uuid}/client-secret`). Disabled in `--read-only` mode.",
             input_schema: schema(
                 json!({
                     "realm": { "type": "string", "description": "Realm name." },
@@ -371,7 +371,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["realm", "clientUuid"],
             ),
-            annotations: ToolAnnotations::read_only(),
+            annotations: ToolAnnotations::sensitive_read(),
         },
         ToolDefinition {
             name: "hekatekey_list_client_scopes",
@@ -438,7 +438,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["realm", "userId", "roles"],
             ),
-            annotations: ToolAnnotations::mutating(true),
+            annotations: ToolAnnotations::destructive(true),
         },
         ToolDefinition {
             name: "hekatekey_list_groups",

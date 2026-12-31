@@ -30,6 +30,17 @@ impl ToolAnnotations {
         }
     }
 
+    /// Credential-reading tool blocked in `--read-only` mode so read-only
+    /// sessions cannot exfiltrate writable secrets.
+    pub const fn sensitive_read() -> Self {
+        Self {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        }
+    }
+
     pub const fn mutating(idempotent: bool) -> Self {
         Self {
             read_only_hint: false,
@@ -298,6 +309,25 @@ mod tests {
         }
         assert!(ro.list().iter().any(|t| t.name == "hekatekey_health"));
         assert!(ro.list().iter().any(|t| t.name == "hekatekey_list_realms"));
+        assert!(
+            !ro.list()
+                .iter()
+                .any(|t| t.name == "hekatekey_get_client_secret"),
+            "read-only catalog must hide hekatekey_get_client_secret"
+        );
+        for name in [
+            "hekatekey_update_user",
+            "hekatekey_update_realm",
+            "hekatekey_update_client",
+            "hekatekey_assign_user_realm_roles",
+            "hekatekey_update_pqc_settings",
+        ] {
+            let tool = full.find(name).expect("tool exists");
+            assert!(
+                tool.annotations.destructive_hint,
+                "{name} must advertise destructiveHint=true"
+            );
+        }
         assert!(!ro.list().iter().any(|t| t.name == "hekatekey_create_realm"));
         assert!(!ro.list().iter().any(|t| t.name == "hekatekey_delete_user"));
         assert!(!ro

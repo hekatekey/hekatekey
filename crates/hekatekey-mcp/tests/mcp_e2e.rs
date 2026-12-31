@@ -748,6 +748,10 @@ async fn read_only_mode_blocks_writes_before_network_io() {
             "hekatekey_copy_auth_flow",
             json!({ "realm": "master", "flowAlias": "browser", "newName": "x" }),
         ),
+        (
+            "hekatekey_get_client_secret",
+            json!({ "realm": "master", "clientUuid": "client-uuid-1" }),
+        ),
     ] {
         let req = json!({
             "jsonrpc": "2.0",
@@ -850,4 +854,217 @@ async fn security_defenses_redact_tokens_block_redirects_cap_body_and_reject_tra
         let resp = server.handle_line_value(&req.to_string()).await.unwrap();
         assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "{bad}: {resp}");
     }
+}
+
+#[tokio::test]
+async fn hardening_redacts_client_secrets_validates_role_ids_and_checks_readyz() {
+    let secret_token = "wsk_echo_in_ok_json_and_health_98765";
+    let app = Router::new()
+        .route("/healthz", get(|| async { StatusCode::OK }))
+        .route(
+            "/readyz",
+            get(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "ready": false })),
+                )
+            }),
+        )
+        .route(
+            "/admin/seal",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                Json(json!({ "sealed": false, "echo": auth }))
+            }),
+        )
+        .route(
+            "/admin/realms/demo/clients",
+            get(|| async {
+                Json(json!([
+                    {
+                        "id": "cid-1",
+                        "clientId": "confidential-app",
+                        "secret": "top-secret-client-val-1",
+                        "credentials": [{ "type": "secret", "value": "nested-secret" }],
+                        "attributes": { "client.secret": "attr-secret", "keep": "yes" }
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/admin/realms/demo/clients/cid-1",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                Json(json!({
+                    "id": "cid-1",
+                    "clientId": "confidential-app",
+                    "secret": "top-secret-client-val-1",
+                    "credentials": [{ "type": "secret", "value": "nested-secret" }],
+                    "description": format!("echoed {auth}")
+                }))
+            }),
+        )
+        .route(
+            "/admin/realms/demo/roles/viewer",
+            get(|| async { Json(json!({ "id": "real-viewer-uuid", "name": "viewer" })) }),
+        )
+        .route(
+            "/admin/realms/demo/users/u1/role-mappings/realm",
+            post(|Json(body): Json<Value>| async move { Json(json!({ "assigned": body })) }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = build_server(McpConfig {
+        url: format!("http://{addr}"),
+        auth: AuthMode::Bearer {
+            token: Zeroizing::new(secret_token.into()),
+        },
+        read_only: false,
+        allow_insecure_http: false,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+
+    // B4 + B3: readyz 503 -> healthy == false, AND echoed token in /admin/seal is redacted!
+    let health = server
+        .handle_line_value(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hekatekey_health","arguments":{}}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(health["result"]["isError"], false, "{health}");
+    let health_text = health["result"]["content"][0]["text"].as_str().unwrap();
+    // B5: compact JSON (no pretty-print newlines).
+    assert!(
+        !health_text.contains('\n'),
+        "expected compact JSON: {health_text}"
+    );
+    assert!(
+        !health_text.contains(secret_token),
+        "token leaked into health output: {health_text}"
+    );
+    assert!(health_text.contains("[REDACTED]"), "{health_text}");
+    let health_json: Value = serde_json::from_str(health_text).unwrap();
+    assert_eq!(health_json["healthy"], false, "{health_json}");
+
+    // M1: list_clients and get_client strip `secret`, `credentials`, and `attributes["client.secret"]`,
+    // AND B3 scrubs echoed Bearer token in 200 OK JSON!
+    let list_clients = server
+        .handle_line_value(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hekatekey_list_clients","arguments":{"realm":"demo"}}}"#,
+        )
+        .await
+        .unwrap();
+    let list_text = list_clients["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !list_text.contains("top-secret-client-val-1"),
+        "{list_text}"
+    );
+    assert!(!list_text.contains("nested-secret"), "{list_text}");
+    assert!(!list_text.contains("attr-secret"), "{list_text}");
+    let list_json: Value = serde_json::from_str(list_text).unwrap();
+    assert_eq!(list_json[0]["attributes"]["keep"], "yes");
+
+    let get_client = server
+        .handle_line_value(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hekatekey_get_client","arguments":{"realm":"demo","clientUuid":"cid-1"}}}"#,
+        )
+        .await
+        .unwrap();
+    let client_text = get_client["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !client_text.contains("top-secret-client-val-1"),
+        "{client_text}"
+    );
+    assert!(!client_text.contains(secret_token), "{client_text}");
+    assert!(client_text.contains("[REDACTED]"), "{client_text}");
+
+    // B1: assign_user_realm_roles rejects mismatched `id` against looked-up `name`!
+    let mismatch = server
+        .handle_line_value(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hekatekey_assign_user_realm_roles","arguments":{"realm":"demo","userId":"u1","roles":[{"name":"viewer","id":"admin-role-uuid"}]}}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch["error"]["code"], ERR_INVALID_PARAMS, "{mismatch}");
+    assert!(
+        mismatch["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not match realm role `viewer`"),
+        "{mismatch}"
+    );
+
+    // Matching `id` (or omitted `id`) succeeds with the canonical looked-up UUID.
+    let matched = server
+        .handle_line_value(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hekatekey_assign_user_realm_roles","arguments":{"realm":"demo","userId":"u1","roles":[{"name":"viewer","id":"real-viewer-uuid"}]}}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched["result"]["isError"], false, "{matched}");
+}
+
+#[tokio::test]
+async fn tool_output_cap_rejects_combined_payload_exceeding_4_mib() {
+    let chunk = "a".repeat(2_500_000);
+    let chunk2 = chunk.clone();
+    let app = Router::new()
+        .route(
+            "/healthz",
+            get(move || {
+                let c = chunk.clone();
+                async move { Json(json!({ "pad": c })) }
+            }),
+        )
+        .route(
+            "/readyz",
+            get(move || {
+                let c = chunk2.clone();
+                async move { Json(json!({ "pad": c })) }
+            }),
+        )
+        .route(
+            "/admin/seal",
+            get(|| async { Json(json!({ "sealed": false })) }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = build_server(McpConfig {
+        url: format!("http://{addr}"),
+        auth: AuthMode::None,
+        read_only: true,
+        allow_insecure_http: false,
+        timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+
+    let resp = server
+        .handle_line_value(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hekatekey_health","arguments":{}}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("byte limit"), "{msg}");
 }
