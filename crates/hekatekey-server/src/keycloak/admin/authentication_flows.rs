@@ -2179,6 +2179,37 @@ pub(crate) async fn browser_login_methods(
     })
 }
 
+/// Whether `registration-password-action` requires a password during initial
+/// self-registration in `org_id`'s bound `registrationFlow`.
+///
+/// Defaults to `true`. Returns `false` when the bound `registrationFlow`
+/// disables (or omits) `registration-password-action`, enabling passwordless
+/// registration ("set password after email verification").
+pub(crate) async fn registration_password_required(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<bool, crate::ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(true);
+    };
+    let document = keycloak
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading authentication flows", e))?;
+    let binding = document
+        .get("registrationFlow")
+        .and_then(Value::as_str)
+        .unwrap_or("registration");
+    let all = merged_flows(org_id, &document);
+    let executions = collect_runtime_executions(&all, binding);
+    if executions.is_empty() {
+        return Ok(true);
+    }
+    Ok(executions.iter().any(|exec| {
+        exec.provider == "registration-password-action" && exec.requirement != "DISABLED"
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

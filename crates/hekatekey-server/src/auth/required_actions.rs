@@ -74,6 +74,24 @@ pub(crate) async fn barriers(
     let link = link_of(state, user_id).await.map_err(failed)?;
     if actions.iter().any(|action| action.changes_credentials()) {
         let own = link.is_some() || has_credentials(state, user_id).await.map_err(failed)?;
+        let has_federated = if !own {
+            !state
+                .storage
+                .broker_identities
+                .list_for_account(org_id, user_id)
+                .await
+                .map_err(failed)?
+                .is_empty()
+                || !state
+                    .storage
+                    .saml_identities
+                    .list_for_account(org_id, user_id)
+                    .await
+                    .map_err(failed)?
+                    .is_empty()
+        } else {
+            false
+        };
         // One directory's password opens no other organization.
         let takes_passwords = match &link {
             Some(link) if link.org_id == org_id => {
@@ -86,7 +104,7 @@ pub(crate) async fn barriers(
                 if *action != RequiredAction::UpdatePassword || !takes_passwords {
                     found.push((*action, Barrier::Directory));
                 }
-            } else if !own {
+            } else if !own && (*action != RequiredAction::UpdatePassword || has_federated) {
                 found.push((*action, Barrier::NoCredentials));
             }
         }
@@ -251,6 +269,18 @@ async fn demanded(
         {
             let verify = demands.asked.remove(at);
             demands.asked.push(verify);
+        }
+    }
+    // For accounts setting their initial password after email verification
+    // (passwordless registration), always verify email before choosing the
+    // initial password regardless of configured action priorities.
+    if let (Some(verify_at), Some(pwd_at)) = (
+        position(&demands.asked, RequiredAction::VerifyEmail),
+        position(&demands.asked, RequiredAction::UpdatePassword),
+    ) {
+        if verify_at > pwd_at && !has_credentials(state, user_id).await.map_err(failed)? {
+            let verify = demands.asked.remove(verify_at);
+            demands.asked.insert(pwd_at, verify);
         }
     }
     Ok(demands)

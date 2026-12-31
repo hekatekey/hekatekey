@@ -26,6 +26,7 @@ pub mod admin;
 pub mod assets;
 pub mod css;
 pub(crate) mod email_code;
+pub(crate) mod email_templates;
 pub mod i18n;
 pub(crate) mod letters;
 pub(crate) mod password_errors;

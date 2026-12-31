@@ -3,7 +3,11 @@
 {% block content %}
 <h1 class="ws-title" id="broker-confirm-link-heading">{{ t["broker.confirm_link.heading"] }}</h1>
 <p class="ws-subtitle">{{ t["broker.confirm_link.subtitle"] }} <strong>{{ broker.email }}</strong> ({{ broker.provider_name }})</p>
+{% if broker.override_link %}
+<div class="ws-alert" role="alert" id="broker-override-link-warning">This account is already linked to a different identity on {{ broker.provider_name }}. Continuing will replace the existing link.</div>
+{% endif %}
 {% if form.error %}<div class="ws-alert" role="alert" id="broker-confirm-link-error">{{ form.error }}</div>{% endif %}
+{% if broker.has_password is not defined or broker.has_password %}
 <form class="ws-form" method="post" action="{{ urls.action }}">
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -26,6 +30,31 @@
   <input type="hidden" id="signature" name="signature" value="">
   <input type="hidden" id="user-handle" name="user-handle" value="">
   {% endif %}
+  {% if broker.override_link %}
+  <div class="ws-field">
+    <label class="ws-label" for="confirm-override">
+      <input id="confirm-override" name="confirm_override" type="checkbox" value="1" required>
+      Replace the existing {{ broker.provider_name }} link for this account
+    </label>
+  </div>
+  {% endif %}
   <button class="ws-button" id="broker-confirm-link-submit" type="submit">{{ t["broker.confirm_link.submit"] }}</button>
 </form>
+{% endif %}
+{% if broker.email_verification_available %}
+<form class="ws-form" id="broker-email-link-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="method" value="email">
+  {% if broker.override_link %}
+  <div class="ws-field">
+    <label class="ws-label" for="confirm-override-email">
+      <input id="confirm-override-email" name="confirm_override" type="checkbox" value="1" required>
+      Replace the existing {{ broker.provider_name }} link for this account
+    </label>
+  </div>
+  {% endif %}
+  <button class="ws-button" id="broker-send-email-link" type="submit">Send verification email</button>
+</form>
+{% endif %}
 {% endblock %}

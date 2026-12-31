@@ -92,7 +92,8 @@ pub(crate) async fn request(
         .await
         .map_err(|e| crate::internal_error("signing an email confirmation", e))?;
     let link = public_link(&issuer, &format!("/login/update-email?token={token}"));
-    let letters = Letters::of(state, Some(org_id), crate::ui::i18n::Locale::En).await;
+    let locale = crate::ui::letters::language_of(state, &settings, Some(user_id)).await;
+    let letters = Letters::of(state, Some(org_id), locale).await;
     let message = letters.update_email(&email, &link, settings.user_link_ttl.num_minutes());
     let mailer = mail::mailer_of(state, org_id, &settings)
         .await

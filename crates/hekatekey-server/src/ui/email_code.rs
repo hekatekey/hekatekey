@@ -110,11 +110,14 @@ pub(crate) async fn send(
         return Ok(Some("action.error.email_limit"));
     }
     let code = generate();
-    let settings = state.global_settings().await?;
-    let locale = language_of(state, &settings, Some(user_id)).await;
     let sender = sender_about(state, user_id)
         .await
         .map_err(|e| internal_error("verification email: sender", e))?;
+    let settings = match sender {
+        Some(org_id) => state.org_settings(org_id).await?,
+        None => state.global_settings().await?,
+    };
+    let locale = language_of(state, &settings, Some(user_id)).await;
     let message =
         Letters::of(state, sender, locale)
             .await

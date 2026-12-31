@@ -15,23 +15,26 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
-    AccountResolutionPolicy, IdentityProvider, ProviderVersion, UpdateProfileMode,
-    VerifiedUpstreamIdentity,
+    AccountResolutionPolicy, FederatedIdentityLink, IdentityProvider, ProviderVersion,
+    UpdateProfileMode, VerifiedUpstreamIdentity,
 };
 use hekatekey_identity::lockout::FailedFactor;
+use hekatekey_identity::mailer::public_link;
 use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::org_store::usable_email;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::webauthn::{
     build_authentication_options, generate_challenge, verify_authentication,
     AuthenticationResponse, WebAuthnChallengeKind,
 };
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -41,15 +44,111 @@ use crate::auth::federated::AMR_FEDERATED;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::routes::SignedIn;
 use crate::auth::sign_in_name;
+use crate::keycloak::admin::organizations;
+use crate::keycloak::mail;
 use crate::ldap::sign_in::{self, Checked};
 use crate::oauth::authorize::{self, InteractionQuery};
 use crate::oauth::interaction::{self, Interaction, PendingBrokerKind, PendingBrokerLogin};
 use crate::oauth::pages;
+use crate::ui::email_code::{self, Unverified};
+use crate::ui::letters::{language_of, Letters};
+use crate::ui::render;
 use crate::ui::templates::Page;
 use crate::{internal_error, ApiError, HekatekeyState};
 
 pub(crate) const REVIEW_PATH: &str = "/login/broker-review";
 pub(crate) const CONFIRM_LINK_PATH: &str = "/login/broker-confirm-link";
+pub(crate) const VERIFY_LINK_PATH: &str = "/login/broker-verify-link";
+
+const VERIFY_LINK_TYPE: &str = "idp-verify-link+jwt";
+const VERIFY_LINK_TTL_MINUTES: i64 = 15;
+const VERIFY_LINK_SENDS_PER_HOUR: u32 = 5;
+
+fn is_truthy(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+async fn existing_provider_link(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    provider_id: Uuid,
+    new_subject: &str,
+) -> Result<Option<FederatedIdentityLink>, ApiError> {
+    let links = state
+        .storage
+        .broker_identities
+        .list_for_account(org_id, user_id)
+        .await
+        .map_err(|e| internal_error("listing federated identity links", e))?;
+    Ok(links
+        .into_iter()
+        .find(|l| l.provider_id == provider_id && l.external_subject != new_subject))
+}
+
+/// Return the existing user's canonical email if it matches `expected_email`
+/// (case-insensitively) AND is already verified in `org_id`. Fail-closed: an
+/// unverified or mismatched email cannot confirm linking by email token.
+async fn verified_matching_email(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    expected_email: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(expected) = expected_email.and_then(usable_email) else {
+        return Ok(None);
+    };
+    let user = match state.orgs.get_user(user_id).await {
+        Ok(user) => user,
+        Err(e) if e.is_not_found() => return Ok(None),
+        Err(e) => {
+            return Err(internal_error(
+                "loading user for email link verification",
+                e,
+            ))
+        }
+    };
+    let Some(current) = user.email.as_deref().and_then(usable_email) else {
+        return Ok(None);
+    };
+    if !current.eq_ignore_ascii_case(&expected) {
+        return Ok(None);
+    }
+    match email_code::unverified_address(state, org_id, user_id).await? {
+        Unverified::Nothing => Ok(Some(current.to_ascii_lowercase())),
+        Unverified::Address { .. } | Unverified::NoAddress => Ok(None),
+    }
+}
+
+fn verify_link_issuer(
+    org_id: Uuid,
+    settings: &crate::settings::EffectiveSettings,
+) -> Result<String, ApiError> {
+    let base = settings.issuer.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "email link verification requires an issuer",
+        )
+    })?;
+    Ok(match crate::keycloak::current() {
+        Some(realm) if realm.org_id == org_id => realm.issuer_under(base),
+        _ => base.to_string(),
+    })
+}
+
+fn signing_algorithm_for(settings: &crate::settings::EffectiveSettings) -> SigningAlgorithm {
+    let alg = settings.tokens.signing_algorithm;
+    if settings.tokens.pqc_only && !alg.is_post_quantum() {
+        SigningAlgorithm::MlDsa65
+    } else {
+        alg
+    }
+}
 
 fn claim_str(claims: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     for key in keys {
@@ -183,12 +282,26 @@ pub(crate) async fn maybe_pause(
 
     // Existing account matched by email.
     if let Some(existing) = same_email {
-        // Silent auto-link is permitted when email is verified and enabled.
-        if verified.email_verified && provider.link_by_verified_email {
+        let has_existing_provider_link = existing_provider_link(
+            state,
+            org_id,
+            existing.user_id,
+            provider.id,
+            &verified.subject,
+        )
+        .await?
+        .is_some();
+
+        // Silent auto-link is permitted only when email is verified, enabled,
+        // and the account is not already linked to a different subject on this
+        // provider (`idp-confirm-override-link`).
+        if verified.email_verified && provider.link_by_verified_email && !has_existing_provider_link
+        {
             return Ok(None);
         }
         // Hard security invariants: never offer confirm-link for non-members,
-        // platform operators, blocked/locked accounts, or passwordless accounts.
+        // platform operators, blocked/locked accounts, or accounts excluded by
+        // organization `requiresUserMembership`.
         if !existing.is_member_of_org || existing.is_platform_operator {
             return Ok(None);
         }
@@ -198,7 +311,24 @@ pub(crate) async fn maybe_pause(
         {
             return Ok(None);
         }
-        if !has_password_factor(state, org_id, existing.user_id).await {
+        if organizations::enforce_broker_membership_for_user(
+            state,
+            org_id,
+            &provider.alias,
+            existing.user_id,
+            verified.email.as_deref(),
+        )
+        .await
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let has_password = has_password_factor(state, org_id, existing.user_id).await;
+        let can_verify_by_email =
+            verified_matching_email(state, org_id, existing.user_id, verified.email.as_deref())
+                .await?
+                .is_some();
+        if !has_password && !can_verify_by_email {
             return Ok(None);
         }
 
@@ -887,6 +1017,36 @@ pub async fn confirm_link_page(
     } else {
         None
     };
+    let has_password = has_password_factor(&state, pending.org_id, existing_user_id).await;
+    let override_link = match existing_provider_link(
+        &state,
+        pending.org_id,
+        existing_user_id,
+        pending.provider_id,
+        &pending.subject,
+    )
+    .await
+    {
+        Ok(existing) => existing.is_some(),
+        Err(e) => return e.into_response(),
+    };
+    let has_issuer = state
+        .org_settings(pending.org_id)
+        .await
+        .ok()
+        .and_then(|s| s.issuer.clone())
+        .is_some();
+    let email_verification_available = has_issuer
+        && verified_matching_email(
+            &state,
+            pending.org_id,
+            existing_user_id,
+            pending.email.as_deref(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some();
     pages::render_step_page(
         &state,
         &headers,
@@ -898,6 +1058,9 @@ pub async fn confirm_link_page(
                 "broker": {
                     "provider_name": pending.provider_name,
                     "email": pending.email,
+                    "has_password": has_password,
+                    "override_link": override_link,
+                    "email_verification_available": email_verification_available,
                     "requires_totp": requires_totp,
                     "webauthn": webauthn,
                 }
@@ -987,6 +1150,147 @@ pub async fn confirm_link_submit(
         )
         .into_response();
     }
+    if let Err(e) = organizations::enforce_broker_membership_for_user(
+        &state,
+        pending.org_id,
+        &provider.alias,
+        existing_user_id,
+        pending.email.as_deref(),
+    )
+    .await
+    {
+        return e.into_response();
+    }
+    let override_link = match existing_provider_link(
+        &state,
+        pending.org_id,
+        existing_user_id,
+        provider.id,
+        &pending.subject,
+    )
+    .await
+    {
+        Ok(existing) => existing.is_some(),
+        Err(e) => return e.into_response(),
+    };
+    let confirm_override = is_truthy(params.get("confirm_override").ok().flatten());
+    if override_link && !confirm_override {
+        return pages::back_to(
+            &state,
+            &mut interaction,
+            CONFIRM_LINK_PATH,
+            "broker.error.confirm_override_required",
+        )
+        .await;
+    }
+
+    // Email link verification path (`idp-email-verification` / `IdpVerifyAccountLink`).
+    if params.get("method").ok().flatten() == Some("email") {
+        let user_key = existing_user_id.to_string();
+        if login_hardening::count_request(
+            &state,
+            "broker_link_email",
+            &user_key,
+            &client_ctx,
+            email_code::an_hour(VERIFY_LINK_SENDS_PER_HOUR),
+        )
+        .await
+        .is_err()
+        {
+            return pages::back_to(
+                &state,
+                &mut interaction,
+                CONFIRM_LINK_PATH,
+                "login.error.rate_limited",
+            )
+            .await;
+        }
+        let verified_email = match verified_matching_email(
+            &state,
+            pending.org_id,
+            existing_user_id,
+            pending.email.as_deref(),
+        )
+        .await
+        {
+            Ok(Some(email)) => email,
+            Ok(None) => {
+                return pages::back_to(
+                    &state,
+                    &mut interaction,
+                    CONFIRM_LINK_PATH,
+                    "broker.error.email_not_verified",
+                )
+                .await;
+            }
+            Err(e) => return e.into_response(),
+        };
+        let settings = match state.org_settings(pending.org_id).await {
+            Ok(settings) => settings,
+            Err(e) => return e.into_response(),
+        };
+        let issuer = match verify_link_issuer(pending.org_id, &settings) {
+            Ok(issuer) => issuer,
+            Err(e) => return e.into_response(),
+        };
+        let now = Utc::now();
+        let expires = now + Duration::minutes(VERIFY_LINK_TTL_MINUTES);
+        let jti = Uuid::new_v4().to_string();
+        let claims = json!({
+            "iss": issuer,
+            "sub": existing_user_id,
+            "org": pending.org_id,
+            "provider_id": provider.id,
+            "provider_alias": provider.alias,
+            "provider_version": provider.updated_at.to_rfc3339(),
+            "external_subject": pending.subject,
+            "email": verified_email,
+            "override": override_link,
+            "interaction": interaction.id,
+            "jti": jti,
+            "iat": now.timestamp(),
+            "exp": expires.timestamp(),
+            "typ": VERIFY_LINK_TYPE,
+        });
+        let token = match state
+            .tokens
+            .sign(
+                signing_algorithm_for(&settings),
+                Some(VERIFY_LINK_TYPE),
+                &claims,
+            )
+            .await
+        {
+            Ok(token) => token,
+            Err(e) => {
+                return internal_error("signing an identity provider link token", e).into_response()
+            }
+        };
+        let link = public_link(&issuer, &format!("{VERIFY_LINK_PATH}?token={token}"));
+        let locale = language_of(&state, &settings, Some(existing_user_id)).await;
+        let letters = Letters::of(&state, Some(pending.org_id), locale).await;
+        let message = letters.identity_provider_link(
+            &verified_email,
+            &provider.display_name,
+            &link,
+            VERIFY_LINK_TTL_MINUTES,
+        );
+        let mailer = match mail::mailer_of(&state, pending.org_id, &settings).await {
+            Ok(mailer) => mailer,
+            Err(e) => return internal_error("loading the realm mailer", e).into_response(),
+        };
+        if let Err(e) = mailer.send(&message).await {
+            return internal_error("sending an identity provider link email", e).into_response();
+        }
+        return pages::back_to(
+            &state,
+            &mut interaction,
+            CONFIRM_LINK_PATH,
+            "broker.confirm_link.email_sent",
+        )
+        .await;
+    }
+
     let existing_user = match state.orgs.get_user(existing_user_id).await {
         Ok(user) => user,
         Err(e) => return internal_error("loading existing user", e).into_response(),
@@ -1274,6 +1578,16 @@ pub async fn confirm_link_submit(
             without_email: provider.provider_preset.may_lack_email(),
         },
     };
+    if override_link {
+        if let Err(e) = state
+            .storage
+            .broker_identities
+            .unlink(pending.org_id, existing_user_id, provider.id)
+            .await
+        {
+            return internal_error("replacing existing federated identity link", e).into_response();
+        }
+    }
     let link = match voucher
         .link(
             &state,
@@ -1293,7 +1607,7 @@ pub async fn confirm_link_submit(
             &client_ctx,
             AuditEventType::BrokerIdentityLinked,
             existing_user_id,
-            json!({ "via": "confirm_link" }),
+            json!({ "via": "confirm_link", "override": override_link }),
         )
         .await;
     if let Err(e) = super::mappers::apply_oidc(
@@ -1359,4 +1673,550 @@ pub async fn confirm_link_submit(
         Ok(resp) => resp,
         Err(e) => e.into_response(),
     }
+}
+
+// ── IdpVerifyAccountLink (`idp-email-verification`) ──────────────────────
+
+#[derive(Deserialize)]
+pub struct VerifyLinkQuery {
+    pub token: String,
+}
+
+struct VerifyLinkClaims {
+    user_id: Uuid,
+    provider_id: Uuid,
+    provider_alias: String,
+    provider_version: DateTime<Utc>,
+    external_subject: String,
+    email: String,
+    override_link: bool,
+    interaction_id: Option<Uuid>,
+    jti: String,
+    expires: DateTime<Utc>,
+}
+
+struct ValidatedVerifyLink {
+    claims: VerifyLinkClaims,
+    provider: IdentityProvider,
+    has_existing_link: bool,
+}
+
+async fn verify_link_realm(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<Option<Uuid>, ApiError> {
+    if let Some(org_id) = crate::keycloak::current().map(|realm| realm.org_id) {
+        return Ok(Some(org_id));
+    }
+    authorize::host_org(state, headers).await
+}
+
+async fn invalid_verify_link(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    org_id: Uuid,
+) -> Response {
+    let locale = render::locale_for(headers, &[], None);
+    render::error_page(
+        state,
+        headers,
+        Some(org_id),
+        locale,
+        "invalid_request",
+        "error.invalid_request",
+    )
+    .await
+}
+
+async fn parse_verify_link_claims(
+    state: &HekatekeyState,
+    token: &str,
+    issuer: &str,
+    org_id: Uuid,
+    pqc_only: bool,
+) -> Result<Option<VerifyLinkClaims>, ApiError> {
+    if !hekatekey_identity::token::looks_like_jwt(token) {
+        return Ok(None);
+    }
+    let jwks = state
+        .tokens
+        .jwks()
+        .await
+        .map_err(|e| internal_error("reading token signing keys", e))?;
+    let Ok(verified) = hekatekey_identity::token::verify_jws_with_pqc(token, &jwks, pqc_only)
+    else {
+        return Ok(None);
+    };
+    if !verified
+        .typ
+        .as_deref()
+        .is_some_and(|typ| hekatekey_identity::token::typ_matches(typ, VERIFY_LINK_TYPE))
+    {
+        return Ok(None);
+    }
+    let Ok(claims) = serde_json::from_slice::<Map<String, Value>>(&verified.payload) else {
+        return Ok(None);
+    };
+    let text = |name: &str| claims.get(name).and_then(Value::as_str);
+    let exp = claims.get("exp").and_then(Value::as_i64);
+    let iat = claims.get("iat").and_then(Value::as_i64);
+    let now_ts = Utc::now().timestamp();
+    let org_str = org_id.to_string();
+    let valid_window = match (iat, exp) {
+        (Some(iat), Some(exp)) => {
+            exp > now_ts && exp >= iat && (exp - iat) <= (VERIFY_LINK_TTL_MINUTES * 60 + 60)
+        }
+        _ => false,
+    };
+    if text("typ") != Some(VERIFY_LINK_TYPE)
+        || text("iss") != Some(issuer)
+        || text("org") != Some(org_str.as_str())
+        || !valid_window
+    {
+        return Ok(None);
+    }
+    let user_id = text("sub").and_then(|raw| Uuid::parse_str(raw).ok());
+    let provider_id = text("provider_id").and_then(|raw| Uuid::parse_str(raw).ok());
+    let provider_alias = text("provider_alias")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let provider_version = text("provider_version")
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let external_subject = text("external_subject")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let email = text("email")
+        .and_then(usable_email)
+        .map(|s| s.to_ascii_lowercase());
+    let override_link = claims
+        .get("override")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let interaction_id = text("interaction").and_then(|raw| Uuid::parse_str(raw).ok());
+    let jti = text("jti").filter(|s| !s.is_empty()).map(str::to_string);
+    let expires = exp.and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+
+    Ok(
+        match (
+            user_id,
+            provider_id,
+            provider_alias,
+            provider_version,
+            external_subject,
+            email,
+            jti,
+            expires,
+        ) {
+            (
+                Some(user_id),
+                Some(provider_id),
+                Some(provider_alias),
+                Some(provider_version),
+                Some(external_subject),
+                Some(email),
+                Some(jti),
+                Some(expires),
+            ) => Some(VerifyLinkClaims {
+                user_id,
+                provider_id,
+                provider_alias,
+                provider_version,
+                external_subject,
+                email,
+                override_link,
+                interaction_id,
+                jti,
+                expires,
+            }),
+            _ => None,
+        },
+    )
+}
+
+async fn load_valid_verify_link(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    org_id: Uuid,
+    token: &str,
+) -> Result<Option<ValidatedVerifyLink>, ApiError> {
+    let settings = state.org_settings(org_id).await?;
+    let issuer = match verify_link_issuer(org_id, &settings) {
+        Ok(issuer) => issuer,
+        Err(_) => return Ok(None),
+    };
+    let Some(claims) =
+        parse_verify_link_claims(state, token, &issuer, org_id, settings.tokens.pqc_only).await?
+    else {
+        return Ok(None);
+    };
+    let Some(provider) = state
+        .storage
+        .identity_providers
+        .get_by_id(claims.provider_id)
+        .await
+        .map_err(|e| internal_error("loading identity provider", e))?
+        .filter(|p| {
+            p.enabled
+                && p.org_id == org_id
+                && p.alias == claims.provider_alias
+                && p.updated_at == claims.provider_version
+        })
+    else {
+        return Ok(None);
+    };
+    let is_operator = state
+        .storage
+        .admin
+        .is_platform_admin(claims.user_id)
+        .await
+        .map_err(|e| internal_error("checking platform operator", e))?;
+    if is_operator {
+        return Ok(None);
+    }
+    if account::may_sign_in(state, client_ctx, org_id, claims.user_id)
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if organizations::enforce_broker_membership_for_user(
+        state,
+        org_id,
+        &provider.alias,
+        claims.user_id,
+        Some(&claims.email),
+    )
+    .await
+    .is_err()
+    {
+        return Ok(None);
+    }
+    if verified_matching_email(state, org_id, claims.user_id, Some(&claims.email))
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    // Refuse if the external subject is already linked to a different account.
+    if let Some(existing_sub) = state
+        .storage
+        .broker_identities
+        .find_by_subject(provider.id, &claims.external_subject)
+        .await
+        .map_err(|e| internal_error("checking existing federated subject", e))?
+    {
+        if existing_sub.account_id != claims.user_id {
+            return Ok(None);
+        }
+    }
+    let has_existing_link = existing_provider_link(
+        state,
+        org_id,
+        claims.user_id,
+        provider.id,
+        &claims.external_subject,
+    )
+    .await?
+    .is_some();
+    // Fail-closed: an override cannot proceed unless the token itself
+    // explicitly authorized overriding an existing link.
+    if has_existing_link && !claims.override_link {
+        return Ok(None);
+    }
+    Ok(Some(ValidatedVerifyLink {
+        claims,
+        provider,
+        has_existing_link,
+    }))
+}
+
+/// First broker login: display the email account-link confirmation page
+/// (`idp-email-verification` / `IdpVerifyAccountLink`).
+#[utoipa::path(
+    get,
+    path = "/login/broker-verify-link",
+    security(()),
+    tag = "oauth",
+    params(("token" = String, Query, description = "The signed single-use account-link verification token")),
+    responses(
+        (status = 200, description = "Confirmation page", content_type = "text/html", body = String),
+        (status = 400, description = "Invalid, expired, or ineligible token", content_type = "text/html", body = String)
+    )
+)]
+pub async fn verify_link_page(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Query(query): Query<VerifyLinkQuery>,
+) -> Response {
+    let org_id = match verify_link_realm(&state, &headers).await {
+        Ok(Some(org_id)) => org_id,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return e.into_response(),
+    };
+    match load_valid_verify_link(&state, &client_ctx, org_id, &query.token).await {
+        Ok(Some(validated)) => {
+            let locale = render::locale_for(&headers, &[], None);
+            let action = format!("{}{VERIFY_LINK_PATH}", render::base_path(&state).await);
+            render::render_page(
+                &state,
+                Some(org_id),
+                locale,
+                Page::BrokerVerifyLink,
+                json!({
+                    "broker_verify": {
+                        "token": query.token,
+                        "provider_name": validated.provider.display_name,
+                        "email": validated.claims.email,
+                        "override_link": validated.has_existing_link || validated.claims.override_link,
+                        "completed": false,
+                    },
+                    "urls": { "action": action },
+                }),
+                StatusCode::OK,
+            )
+            .await
+        }
+        Ok(None) => invalid_verify_link(&state, &headers, org_id).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// First broker login: atomically consume an `IdpVerifyAccountLink` action
+/// token, link the external identity (replacing any prior link when confirmed),
+/// and resume the matching browser interaction (or render a standalone
+/// confirmation without minting a session).
+#[utoipa::path(
+    post,
+    path = "/login/broker-verify-link",
+    security(()),
+    tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "token, optional confirm_override"),
+    responses(
+        (status = 303, description = "Resumes the active OAuth interaction with the linked federated session"),
+        (status = 200, description = "Account linked (no standalone session issued)", content_type = "text/html", body = String),
+        (status = 400, description = "Invalid, expired, replayed, or unconfirmed override token", content_type = "text/html", body = String)
+    )
+)]
+pub async fn verify_link_submit(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let org_id = match verify_link_realm(&state, &headers).await {
+        Ok(Some(org_id)) => org_id,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = crate::auth::routes::require_same_origin(&headers) {
+        return e.into_response();
+    }
+    if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
+        .await
+        .is_some()
+    {
+        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
+    }
+    let params = pages::form(&body);
+    let Some(token) = params
+        .get("token")
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+    else {
+        return invalid_verify_link(&state, &headers, org_id).await;
+    };
+    let confirm_override = is_truthy(params.get("confirm_override").ok().flatten());
+    let validated = match load_valid_verify_link(&state, &client_ctx, org_id, &token).await {
+        Ok(Some(validated)) => validated,
+        Ok(None) => return invalid_verify_link(&state, &headers, org_id).await,
+        Err(e) => return e.into_response(),
+    };
+    let needs_override = validated.has_existing_link || validated.claims.override_link;
+    if needs_override && !confirm_override {
+        return invalid_verify_link(&state, &headers, org_id).await;
+    }
+
+    // Consume the token's `jti` atomically before performing any state mutation.
+    let namespace = format!("idp-verify-link:{org_id}");
+    let first = match state
+        .storage
+        .jwt_replay
+        .record(&namespace, &validated.claims.jti, validated.claims.expires)
+        .await
+    {
+        Ok(first) => first,
+        Err(e) => return internal_error("consuming an account-link token", e).into_response(),
+    };
+    if !first {
+        return invalid_verify_link(&state, &headers, org_id).await;
+    }
+
+    let began_at = match evidence::begin(&state).await {
+        Ok(at) => at,
+        Err(e) => return e.into_response(),
+    };
+    let provider = validated.provider;
+    let claims = validated.claims;
+    if validated.has_existing_link {
+        if let Err(e) = state
+            .storage
+            .broker_identities
+            .unlink(org_id, claims.user_id, provider.id)
+            .await
+        {
+            return internal_error("replacing existing federated identity link", e).into_response();
+        }
+    }
+    let voucher = Voucher {
+        org_id,
+        provider: provider.version(),
+        alias: &provider.alias,
+        issuer: &provider.issuer_url,
+        protocol: Protocol::Oidc,
+        policy: AccountResolutionPolicy {
+            jit_provisioning: provider.jit_provisioning,
+            link_by_verified_email: provider.link_by_verified_email,
+            without_email: provider.provider_preset.may_lack_email(),
+        },
+    };
+    let link = match voucher
+        .link(
+            &state,
+            claims.user_id,
+            &claims.external_subject,
+            Some(&claims.email),
+        )
+        .await
+    {
+        Ok(Some(link)) if link.account_id == claims.user_id => link,
+        Ok(_) => return account::provider_changed().error.into_response(),
+        Err(e) => return e.into_response(),
+    };
+    voucher
+        .record(
+            &state,
+            &client_ctx,
+            AuditEventType::BrokerIdentityLinked,
+            claims.user_id,
+            json!({
+                "via": "email_verification",
+                "override": validated.has_existing_link,
+            }),
+        )
+        .await;
+
+    // If the user confirmed from the same browser holding the active OAuth
+    // interaction, apply mappers/stored tokens and resume the OAuth flow.
+    if let Some(interaction_id) = claims.interaction_id {
+        if let Ok(Some(interaction)) = interaction::load(&state, interaction_id, &headers).await {
+            if let Some(pending) = interaction.state.pending_broker.clone().filter(|p| {
+                p.kind == PendingBrokerKind::ConfirmLink
+                    && p.org_id == org_id
+                    && p.provider_id == provider.id
+                    && p.existing_user_id == Some(claims.user_id)
+                    && p.subject == claims.external_subject
+            }) {
+                if account::can_continue(&interaction, org_id) {
+                    if let Err(e) = super::mappers::apply_oidc(
+                        &state,
+                        &client_ctx,
+                        super::mappers::Context {
+                            org_id,
+                            provider_id: provider.id,
+                            alias: &provider.alias,
+                            sync_mode: provider.settings.sync_mode,
+                            user_id: claims.user_id,
+                            first_login: true,
+                        },
+                        &VerifiedUpstreamIdentity {
+                            subject: pending.subject.clone(),
+                            former_subject: None,
+                            email: pending.email.clone(),
+                            email_verified: true,
+                            display_name: pending.display_name.clone(),
+                            username: pending.username.clone(),
+                            raw_claims: pending.raw_claims.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        return e.into_response();
+                    }
+                    if provider.settings.store_tokens {
+                        if let Some(sealed) = pending.sealed_tokens.as_ref() {
+                            match open_pending_tokens(
+                                &state,
+                                org_id,
+                                provider.id,
+                                interaction.id,
+                                sealed,
+                            ) {
+                                Ok(tokens) => {
+                                    if let Err(e) = super::token::keep(
+                                        &state,
+                                        &provider,
+                                        claims.user_id,
+                                        link.id,
+                                        tokens,
+                                    )
+                                    .await
+                                    {
+                                        return e.into_response();
+                                    }
+                                }
+                                Err(e) => return e.into_response(),
+                            }
+                        }
+                    }
+                    return match finish_broker_interaction(
+                        &state,
+                        &client_ctx,
+                        &headers,
+                        interaction,
+                        FinishedBroker {
+                            provider: &provider,
+                            pending: &pending,
+                            user_id: claims.user_id,
+                            began_at,
+                            resolution: "confirmed_link_email",
+                        },
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp,
+                        Err(e) => e.into_response(),
+                    };
+                }
+            }
+        }
+    }
+
+    // Standalone confirmation (no active matching browser interaction):
+    // never mint a standalone session cookie here so pending required actions,
+    // MFA, and post-login IdP mappers cannot be bypassed. The user signs in
+    // normally through the realm/IdP flow with the newly created link.
+    let locale = render::locale_for(&headers, &[], None);
+    render::render_page(
+        &state,
+        Some(org_id),
+        locale,
+        Page::BrokerVerifyLink,
+        json!({
+            "broker_verify": {
+                "token": "",
+                "provider_name": provider.display_name,
+                "email": claims.email,
+                "override_link": validated.has_existing_link,
+                "completed": true,
+            },
+            "urls": { "action": "" },
+        }),
+        StatusCode::OK,
+    )
+    .await
 }

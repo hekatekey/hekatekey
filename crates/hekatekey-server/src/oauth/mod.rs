@@ -154,6 +154,7 @@ pub fn authenticates_itself(path: &str) -> bool {
             | "/login/mfa"
             | "/login/broker-review"
             | "/login/broker-confirm-link"
+            | "/login/broker-verify-link"
             | "/login/organization"
             | "/login/action"
             | "/login/reset-password"

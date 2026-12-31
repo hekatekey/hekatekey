@@ -386,6 +386,10 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             broker::first_login::confirm_link_submit
         ))
         .routes(routes!(
+            broker::first_login::verify_link_page,
+            broker::first_login::verify_link_submit
+        ))
+        .routes(routes!(
             pages::organization_page,
             pages::organization_submit
         ))
