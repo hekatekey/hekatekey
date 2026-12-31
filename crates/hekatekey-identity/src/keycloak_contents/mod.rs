@@ -117,6 +117,8 @@ pub struct Contents {
     pub service_accounts: Vec<PlannedServiceAccount>,
     pub scope_mappings: Vec<PlannedScopeMapping>,
     pub identity_providers: Vec<NewProvider>,
+    /// Normalized identity provider mapper records stored under `_hkIdpMappers`.
+    pub identity_provider_mappers: Vec<Value>,
     /// The configuration of its user profile, when it is not Keycloak's.
     pub user_profile: Option<Value>,
     pub left_out: LeftOut,
@@ -252,8 +254,9 @@ struct Reader<'a> {
     /// Those the realm has already.
     known_roles: BTreeSet<roles::RoleKey>,
     groups: BTreeSet<String>,
-    /// Identity provider aliases (lowercase) present in the realm or being created.
+    /// Identity provider aliases (lowercase -> canonical) present in the realm or being created.
     providers: BTreeSet<String>,
+    provider_aliases: BTreeMap<String, String>,
 }
 
 /// Read what `body`, the representation of a new realm, holds. Its own
@@ -267,6 +270,7 @@ pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Ref
     reader.roles();
     reader.groups();
     reader.identity_providers();
+    reader.identity_provider_mappers();
     reader.users();
     reader.role_cycles();
     reader.scope_mappings();
@@ -348,6 +352,7 @@ impl<'a> Reader<'a> {
             known_roles: BTreeSet::new(),
             groups: BTreeSet::new(),
             providers: BTreeSet::new(),
+            provider_aliases: BTreeMap::new(),
         }
     }
 }

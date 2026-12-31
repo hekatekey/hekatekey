@@ -158,6 +158,7 @@ pub mod custom_domain;
 pub mod delegation;
 pub mod device;
 pub mod group;
+pub mod idp_mapper;
 pub mod install;
 pub mod invitation;
 pub mod jose;

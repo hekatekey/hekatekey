@@ -1,13 +1,17 @@
 //! Identity-provider mapper records on a realm.
 //!
-//! The objects live on the realm document under `_hkIdpMappers`. Creating
-//! one does not apply it at broker sign-in: that is a separate behaviour.
+//! The objects live on the realm document under `_hkIdpMappers` and are
+//! evaluated at broker sign-in according to each provider's and mapper's
+//! `syncMode`.
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_core::Error;
+use hekatekey_identity::idp_mapper::{
+    is_known_kind, validate_config, KINDS, MAX_MAPPERS, MAX_NAME_LEN, REALM_DOC_FIELD,
+};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -15,66 +19,72 @@ use super::organizations::known_provider;
 use super::{absolute, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
-const MAPPERS: &str = "_hkIdpMappers";
-const MAX_MAPPERS: usize = 1_000;
+const MAPPERS: &str = REALM_DOC_FIELD;
 
-struct Kind {
-    id: &'static str,
-    name: &'static str,
-    category: &'static str,
-    help: &'static str,
+pub(super) async fn all(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<Value>> {
+    let doc = state.keycloak().realm_document(org_id).await?;
+    Ok(read(&doc))
 }
 
-const KINDS: &[Kind] = &[
-    Kind {
-        id: "oidc-user-attribute-idp-mapper",
-        name: "Attribute Importer",
-        category: "Attribute Importer",
-        help: "Imports a claim from the identity provider token into a user attribute.",
-    },
-    Kind {
-        id: "hardcoded-attribute-idp-mapper",
-        name: "Hardcoded Attribute",
-        category: "Attribute Importer",
-        help: "Sets a user attribute to a fixed value when the user signs in through the provider.",
-    },
-    Kind {
-        id: "oidc-hardcoded-role-idp-mapper",
-        name: "Hardcoded Role",
-        category: "Role Importer",
-        help: "Grants a fixed role when the user signs in through the provider.",
-    },
-    Kind {
-        id: "oidc-role-idp-mapper",
-        name: "Claim to Role",
-        category: "Role Importer",
-        help: "Grants a role when a claim in the identity provider token has a given value.",
-    },
-    Kind {
-        id: "oidc-hardcoded-group-idp-mapper",
-        name: "Hardcoded Group",
-        category: "Group Importer",
-        help: "Adds the user to a fixed group when they sign in through the provider.",
-    },
-    Kind {
-        id: "oidc-advanced-group-idp-mapper",
-        name: "Advanced Claim to Group",
-        category: "Group Importer",
-        help: "Adds the user to a group when claims in the identity provider token match.",
-    },
-    Kind {
-        id: "saml-user-attribute-idp-mapper",
-        name: "SAML Attribute Importer",
-        category: "Attribute Importer",
-        help: "Imports a SAML attribute into a user attribute.",
-    },
-    Kind {
-        id: "saml-role-idp-mapper",
-        name: "SAML Attribute to Role",
-        category: "Role Importer",
-        help: "Grants a role when a SAML attribute has a given value.",
-    },
-];
+/// Remove every mapper belonging to `alias` (case-insensitive) when an IdP is deleted.
+pub(super) async fn purge_for_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> KcResult<()> {
+    let alias = alias.to_string();
+    state
+        .keycloak()
+        .update_realm_document(org_id, &move |doc| {
+            let mut mappers = read(doc);
+            let before = mappers.len();
+            mappers.retain(|mapper| {
+                !text(mapper, "identityProviderAlias")
+                    .is_some_and(|given| given.eq_ignore_ascii_case(&alias))
+            });
+            if mappers.len() != before {
+                write(doc, mappers);
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn apply_imported(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    replaced_ids: &[String],
+    added: &[Value],
+) -> KcResult<()> {
+    if replaced_ids.is_empty() && added.is_empty() {
+        return Ok(());
+    }
+    let replaced: Vec<String> = replaced_ids.to_vec();
+    let incoming: Vec<Value> = added.to_vec();
+    state
+        .keycloak()
+        .update_realm_document(org_id, &move |doc| {
+            let mut mappers = read(doc);
+            if !replaced.is_empty() {
+                mappers
+                    .retain(|m| !text(m, "id").is_some_and(|id| replaced.iter().any(|r| r == &id)));
+            }
+            for item in &incoming {
+                if let Some(id) = text(item, "id") {
+                    mappers.retain(|m| text(m, "id").as_deref() != Some(id.as_str()));
+                }
+                if mappers.len() >= MAX_MAPPERS {
+                    return Err(Error::bad_request("too many identity provider mappers"));
+                }
+                mappers.push(item.clone());
+            }
+            write(doc, mappers);
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
 
 pub(super) async fn types(
     State(state): State<HekatekeyState>,
@@ -108,7 +118,10 @@ pub(super) async fn list(
     let found = load(&state, &realm)
         .await?
         .into_iter()
-        .filter(|mapper| text(mapper, "identityProviderAlias").as_deref() == Some(alias.as_str()))
+        .filter(|mapper| {
+            text(mapper, "identityProviderAlias")
+                .is_some_and(|given| given.eq_ignore_ascii_case(&alias))
+        })
         .collect();
     Ok(Json(found))
 }
@@ -120,6 +133,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let alias = known_provider(&state, realm.org_id, &alias).await?;
     let body = super::object(body)?;
     check_alias(&body, &alias)?;
@@ -151,6 +165,7 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let alias = known_provider(&state, realm.org_id, &alias).await?;
     let body = super::object(body)?;
     check_alias(&body, &alias)?;
@@ -167,6 +182,7 @@ pub(super) async fn delete(
     Path((realm, alias, id)): Path<(String, String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let alias = known_provider(&state, realm.org_id, &alias).await?;
     state
         .keycloak()
@@ -203,7 +219,9 @@ fn revise(doc: &mut Value, id: &str, alias: &str, body: &Map<String, Value>) -> 
     let Some(index) = position(&mappers, id) else {
         return Err(Error::not_found("Identity provider mapper", id));
     };
-    if text(&mappers[index], "identityProviderAlias").as_deref() != Some(alias) {
+    if !text(&mappers[index], "identityProviderAlias")
+        .is_some_and(|given| given.eq_ignore_ascii_case(alias))
+    {
         return Err(Error::not_found("Identity provider mapper", id));
     }
     let mut mapper = mappers[index].clone();
@@ -220,7 +238,9 @@ fn remove(doc: &mut Value, id: &str, alias: &str) -> Result<(), Error> {
     let Some(index) = position(&mappers, id) else {
         return Err(Error::not_found("Identity provider mapper", id));
     };
-    if text(&mappers[index], "identityProviderAlias").as_deref() != Some(alias) {
+    if !text(&mappers[index], "identityProviderAlias")
+        .is_some_and(|given| given.eq_ignore_ascii_case(alias))
+    {
         return Err(Error::not_found("Identity provider mapper", id));
     }
     mappers.remove(index);
@@ -274,7 +294,7 @@ fn unique_name(
 }
 
 fn known_kind(id: &str) -> Result<(), Error> {
-    if KINDS.iter().any(|kind| kind.id == id) {
+    if is_known_kind(id) {
         return Ok(());
     }
     Err(Error::bad_request(format!("unknown mapper type `{id}`")))
@@ -282,20 +302,16 @@ fn known_kind(id: &str) -> Result<(), Error> {
 
 fn required(body: &Map<String, Value>, key: &str) -> Result<String, Error> {
     match body.get(key).and_then(Value::as_str) {
-        Some(value) if !value.is_empty() && value.len() <= 255 => Ok(value.to_string()),
+        Some(value) if !value.is_empty() && value.len() <= MAX_NAME_LEN => Ok(value.to_string()),
         Some(_) => Err(Error::bad_request(format!(
-            "{key} must be 1 to 255 characters"
+            "{key} must be 1 to {MAX_NAME_LEN} characters"
         ))),
         None => Err(Error::bad_request(format!("{key} is required"))),
     }
 }
 
 fn config(value: Option<&Value>) -> Result<Value, Error> {
-    match value {
-        None | Some(Value::Null) => Ok(json!({})),
-        Some(Value::Object(map)) => Ok(Value::Object(map.clone())),
-        Some(_) => Err(Error::bad_request("config must be an object")),
-    }
+    validate_config(value).map_err(Error::bad_request)
 }
 
 fn check_alias(body: &Map<String, Value>, alias: &str) -> Result<(), KcError> {
@@ -309,7 +325,8 @@ fn check_alias(body: &Map<String, Value>, alias: &str) -> Result<(), KcError> {
 }
 
 fn same_provider(mapper: &Value, alias: &str) -> Result<(), KcError> {
-    if text(mapper, "identityProviderAlias").as_deref() == Some(alias) {
+    if text(mapper, "identityProviderAlias").is_some_and(|given| given.eq_ignore_ascii_case(alias))
+    {
         return Ok(());
     }
     Err(KcError::not_found("Identity provider mapper not found"))
