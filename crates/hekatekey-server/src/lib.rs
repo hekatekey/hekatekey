@@ -378,6 +378,21 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(pages::login_page, pages::login_submit))
         .routes(routes!(pages::register_page, pages::register_submit))
         .routes(routes!(pages::mfa_page, pages::mfa_submit))
+        .routes(routes!(pages::mfa_otp_send))
+        .routes(routes!(pages::otp_login_page, pages::otp_login_send))
+        .routes(routes!(pages::otp_login_verify))
+        .route(
+            "/login/otp",
+            axum::routing::get(pages::otp_login_page).post(pages::otp_login_send),
+        )
+        .route(
+            "/login/otp/verify",
+            axum::routing::post(pages::otp_login_verify),
+        )
+        .route(
+            "/login/mfa/otp/send",
+            axum::routing::post(pages::mfa_otp_send),
+        )
         .routes(routes!(
             broker::first_login::review_page,
             broker::first_login::review_submit
@@ -420,6 +435,9 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(crate::logout::session::check_session_origins))
         .routes(routes!(headless::get_interaction))
         .routes(routes!(headless::post_step))
+        .routes(routes!(headless::post_otp_send))
+        .routes(routes!(headless::post_otp_verify))
+        .routes(routes!(headless::post_mfa_otp_send))
         .route(
             "/interaction/{id}",
             axum::routing::options(headless::preflight),
@@ -428,8 +446,42 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             "/interaction/{id}/{step}",
             axum::routing::options(headless::preflight_step),
         )
+        .route(
+            "/interaction/{id}/otp/send",
+            axum::routing::options(headless::preflight),
+        )
+        .route(
+            "/interaction/{id}/otp/verify",
+            axum::routing::options(headless::preflight),
+        )
+        .route(
+            "/interaction/{id}/mfa/otp/send",
+            axum::routing::options(headless::preflight),
+        )
+        .route(
+            "/oauth/interactions/{id}",
+            axum::routing::get(headless::get_interaction).options(headless::preflight),
+        )
+        .route(
+            "/oauth/interactions/{id}/{step}",
+            axum::routing::post(headless::post_step).options(headless::preflight_step),
+        )
+        .route(
+            "/oauth/interactions/{id}/otp/send",
+            axum::routing::post(headless::post_otp_send).options(headless::preflight),
+        )
+        .route(
+            "/oauth/interactions/{id}/otp/verify",
+            axum::routing::post(headless::post_otp_verify).options(headless::preflight),
+        )
+        .route(
+            "/oauth/interactions/{id}/mfa/otp/send",
+            axum::routing::post(headless::post_mfa_otp_send).options(headless::preflight),
+        )
         .routes(routes!(userinfo::userinfo_get, userinfo::userinfo_post))
         .routes(routes!(profile::get_profile, profile::put_profile))
+        .routes(routes!(profile::send_phone_verification_code))
+        .routes(routes!(profile::verify_phone_verification_code))
         .routes(routes!(profile::admin_put_profile))
         .routes(routes!(
             resources::admin_create_resource,

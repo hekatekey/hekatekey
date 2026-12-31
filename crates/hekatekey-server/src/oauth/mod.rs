@@ -52,6 +52,7 @@ pub mod discovery;
 pub mod grant_settings;
 pub mod headless;
 pub mod interaction;
+pub mod otp;
 pub mod pages;
 pub mod par;
 pub mod params;
@@ -152,6 +153,12 @@ pub fn authenticates_itself(path: &str) -> bool {
             | "/oauth/userinfo"
             | "/login"
             | "/login/mfa"
+            | "/login/otp"
+            | "/login/otp/verify"
+            | "/login/mfa/otp/send"
+            | "/oauth/login/otp"
+            | "/oauth/login/otp/verify"
+            | "/oauth/mfa/otp/send"
             | "/login/broker-review"
             | "/login/broker-confirm-link"
             | "/login/broker-verify-link"
@@ -165,6 +172,7 @@ pub fn authenticates_itself(path: &str) -> bool {
             | "/oauth/check_session"
             | "/oauth/check_session/origins"
     ) || path.starts_with("/interaction/")
+        || path.starts_with("/oauth/interactions/")
         || path.starts_with("/approve/")
         || path.starts_with("/ui/")
         || path.starts_with("/auth/broker/")

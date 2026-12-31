@@ -959,6 +959,12 @@ pub(crate) async fn advance(
                 challenge_hash: hash,
                 federated_org: identity.federated_org,
                 evidence: Some(evidence),
+                primary_amr: identity
+                    .amr
+                    .first()
+                    .filter(|m| m.as_str() == "otp")
+                    .cloned(),
+                primary_otp_channel: None,
             };
             if let Some(interaction) = flow.interaction.as_mut() {
                 interaction.state.authenticated = None;

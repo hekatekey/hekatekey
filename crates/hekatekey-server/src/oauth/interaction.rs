@@ -21,6 +21,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::otp_channel::{OtpChallenge, OtpChannel};
 use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::MemberStatus;
 use rand_core::{OsRng, RngCore};
@@ -65,7 +66,7 @@ pub struct Authenticated {
     pub evidence: Option<Evidence>,
 }
 
-/// A password that checked out, waiting for the second factor.
+/// A primary factor that checked out, waiting for the second factor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSecondFactor {
     pub user_id: Uuid,
@@ -78,6 +79,14 @@ pub struct PendingSecondFactor {
     /// See [`Authenticated::evidence`].
     #[serde(default)]
     pub evidence: Option<Evidence>,
+    /// Primary AMR established before MFA (`None` defaults to `"pwd"`;
+    /// `"otp"` for passwordless OTP primary login).
+    #[serde(default)]
+    pub primary_amr: Option<String>,
+    /// When the primary factor was an OTP login, the channel used (must not
+    /// be reused as the second factor).
+    #[serde(default)]
+    pub primary_otp_channel: Option<OtpChannel>,
 }
 
 /// Which first-broker-login step is awaiting user input.
@@ -219,6 +228,10 @@ pub struct InteractionState {
     /// The code the user was mailed to prove an address.
     #[serde(default)]
     pub email_code: Option<EmailCode>,
+    /// Active multi-channel OTP challenge (salted SHA-256 digest only; never
+    /// stores the plaintext code) for passwordless login or second-factor MFA.
+    #[serde(default)]
+    pub otp_challenge: Option<OtpChallenge>,
     /// The action whose page was opened from a session, and that session: it
     /// was recent enough then, and is for as long as the page takes.
     #[serde(default)]
@@ -257,6 +270,7 @@ impl InteractionState {
             kc_action_status: None,
             action_opened: None,
             email_code: None,
+            otp_challenge: None,
         }
     }
 

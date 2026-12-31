@@ -55,6 +55,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ),
     ("login.html", include_str!("../../templates/login.html")),
     (
+        "login_otp.html",
+        include_str!("../../templates/login_otp.html"),
+    ),
+    (
         "register.html",
         include_str!("../../templates/register.html"),
     ),
@@ -116,6 +120,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Login,
+    OtpLogin,
     Register,
     Mfa,
     Organization,
@@ -173,6 +178,7 @@ impl Page {
     pub fn template(self) -> &'static str {
         match self {
             Page::Login => "login.html",
+            Page::OtpLogin => "login_otp.html",
             Page::Register => "register.html",
             Page::Mfa => "mfa.html",
             Page::Organization => "organization.html",
@@ -200,6 +206,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Login => "login",
+            Page::OtpLogin => "otp_login",
             Page::Register => "register",
             Page::Mfa => "mfa",
             Page::Organization => "organization",
@@ -254,6 +261,7 @@ impl PageTemplates {
                 | Page::BrokerVerifyLink
                 | Page::Account
                 | Page::AccountLogin
+                | Page::OtpLogin
         );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
@@ -436,6 +444,22 @@ pub fn fixture_context(page: Page) -> Value {
                 ],
             })
         }
+        Page::OtpLogin => json!({
+            "form": {"identifier": "ada@fixture.example", "error": null},
+            "otp_channels": [
+                {"channel": "email", "label": "Email"},
+                {"channel": "sms", "label": "SMS"},
+                {"channel": "whatsapp", "label": "WhatsApp"},
+                {"channel": "telegram", "label": "Telegram"},
+            ],
+            "selected_channel": "email",
+            "otp_pending": null,
+            "urls": {
+                "action": "/login/otp",
+                "verify_action": "/login/otp/verify",
+                "restart": "/login?interaction=fixture",
+            },
+        }),
         Page::Register => json!({
             "form": {"username": "ada", "error": null},
             "email_as_username": false,
@@ -604,6 +628,7 @@ pub fn contract(page: Page) -> &'static [&'static str] {
             "input[name=password]",
             "button#login-submit",
         ],
+        Page::OtpLogin => &["form#otp-send-form", "button#otp-send-submit"],
         Page::Register => &[
             "input[name=email]",
             "input[name=password]",

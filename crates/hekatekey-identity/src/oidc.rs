@@ -124,17 +124,17 @@ pub const ACR_TWO_FACTOR: &str = "urn:hekatekey:acr:2fa";
 pub const ACR_VALUES: [&str; 2] = [ACR_ONE_FACTOR, ACR_TWO_FACTOR];
 
 /// RFC 8176 `amr` for a sign-in: `pwd`, plus `otp` and `mfa` for a TOTP
-/// code, `hwk` and `mfa` for a WebAuthn passkey second factor, or `mfa` for
-/// a backup code (a second factor, but not a one-time password in RFC 8176's
-/// sense).
+/// or single-use OTP code, `hwk` and `mfa` for a WebAuthn passkey second
+/// factor, or `mfa` for a backup code (a second factor, but not a one-time
+/// password in RFC 8176's sense).
 pub fn amr_for(second_factor: Option<&str>) -> Vec<String> {
     let mut amr = vec!["pwd".to_string()];
     match second_factor {
-        Some("totp") => {
+        Some("totp" | "otp" | "email_otp" | "sms_otp" | "whatsapp_otp" | "telegram_otp") => {
             amr.push("otp".to_string());
             amr.push("mfa".to_string());
         }
-        Some("passkey") | Some("webauthn") => {
+        Some("passkey" | "webauthn") => {
             amr.push("hwk".to_string());
             amr.push("mfa".to_string());
         }
@@ -142,6 +142,21 @@ pub fn amr_for(second_factor: Option<&str>) -> Vec<String> {
         None => {}
     }
     amr
+}
+
+/// RFC 8176 `amr` for a passwordless single-factor OTP sign-in (email, SMS,
+/// WhatsApp, or Telegram): `["otp"]`, earning [`ACR_ONE_FACTOR`] (LoA 1).
+pub fn amr_for_otp() -> Vec<String> {
+    vec!["otp".to_string()]
+}
+
+/// RFC 8176 `amr` when the primary factor was passwordless OTP (`"otp"`) and a
+/// distinct second factor completed MFA, earning [`ACR_TWO_FACTOR`] (LoA 2).
+pub fn amr_for_otp_with_second_factor(second_factor: &str) -> Vec<String> {
+    match second_factor {
+        "passkey" | "webauthn" => vec!["otp".to_string(), "hwk".to_string(), "mfa".to_string()],
+        _ => vec!["otp".to_string(), "mfa".to_string()],
+    }
 }
 
 /// RFC 8176 `amr` for a passwordless WebAuthn / passkey sign-in: `hwk`

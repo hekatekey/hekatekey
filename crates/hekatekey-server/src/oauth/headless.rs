@@ -43,12 +43,14 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::otp_channel::OtpPurpose;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::authorize::{self, Step};
 use super::interaction::{self, Interaction};
+use super::otp::{self, OtpSendOutcome};
 use super::pages::{self, Outcome};
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::sign_in_name;
@@ -161,6 +163,8 @@ async fn describe(
         ),
         Err(_) => String::new(),
     };
+    let otp_challenge_snapshot = interaction.state.otp_challenge.clone();
+    let pending_mfa_snapshot = interaction.state.pending_second_factor.clone();
     let mut flow = match authorize::flow_for(state, headers, interaction, false).await {
         Ok(flow) => flow,
         Err(_) => {
@@ -186,12 +190,34 @@ async fn describe(
                 Ok(org) => sign_in_name::asked_for(state, org).await,
                 Err(e) => Err(e),
             };
+            let otp_channels: Vec<&'static str> = state
+                .otp_sender
+                .enabled_channels()
+                .into_iter()
+                .map(|c| c.as_str())
+                .collect();
+            let otp_pending = otp_challenge_snapshot
+                .as_ref()
+                .filter(|c| c.purpose == OtpPurpose::Login && !c.consumed)
+                .map(|c| {
+                    json!({
+                        "channel": c.channel.as_str(),
+                        "recipient": otp::redacted_recipient(c.channel, &c.recipient),
+                    })
+                });
             match asked_for {
-                Ok(asked_for) => json!({
-                    "step": "login",
-                    "requiredInputs": ["email", "password"],
-                    "signInWith": asked_for,
-                }),
+                Ok(asked_for) => {
+                    let mut map = json!({
+                        "step": "login",
+                        "requiredInputs": ["email", "password"],
+                        "signInWith": asked_for,
+                        "otpChannels": otp_channels,
+                    });
+                    if let (Some(obj), Some(pending)) = (map.as_object_mut(), otp_pending) {
+                        obj.insert("otpPending".into(), pending);
+                    }
+                    map
+                }
                 Err(e) => return e.into_response(),
             }
         }
@@ -199,7 +225,39 @@ async fn describe(
             "step": "register",
             "requiredInputs": ["email", "password", "password-confirm"],
         }),
-        Ok(Step::SecondFactor) => json!({ "step": "mfa", "requiredInputs": ["code"] }),
+        Ok(Step::SecondFactor) => {
+            let mfa_methods = match pending_mfa_snapshot.as_ref() {
+                Some(pending) => match otp::available_mfa_methods(
+                    state,
+                    pending.user_id,
+                    pending.primary_otp_channel,
+                )
+                .await
+                {
+                    Ok(methods) => methods,
+                    Err(e) => return e.into_response(),
+                },
+                None => Vec::new(),
+            };
+            let otp_pending = otp_challenge_snapshot
+                .as_ref()
+                .filter(|c| c.purpose == OtpPurpose::SecondFactor && !c.consumed)
+                .map(|c| {
+                    json!({
+                        "channel": c.channel.as_str(),
+                        "recipient": otp::redacted_recipient(c.channel, &c.recipient),
+                    })
+                });
+            let mut map = json!({
+                "step": "mfa",
+                "requiredInputs": ["code"],
+                "mfaMethods": mfa_methods,
+            });
+            if let (Some(obj), Some(pending)) = (map.as_object_mut(), otp_pending) {
+                obj.insert("otpPending".into(), pending);
+            }
+            map
+        }
         Ok(Step::Organization {
             choices,
             not_member,
@@ -271,8 +329,31 @@ pub struct StepInput {
     pub password: Option<String>,
     pub remember_me: bool,
     pub code: Option<String>,
+    pub channel: Option<String>,
     pub organization_id: Option<String>,
     pub decision: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OtpSendInput {
+    pub csrf: String,
+    pub channel: String,
+    pub identifier: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OtpVerifyInput {
+    pub csrf: String,
+    pub code: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MfaOtpSendInput {
+    pub csrf: String,
+    pub channel: String,
 }
 
 /// Submit one step (`login`, `mfa`, `organization` or `consent`) as JSON.
@@ -320,11 +401,19 @@ pub async fn post_step(
             .await
         }
         "mfa" => {
-            pages::second_factor(
+            let channel = match input.channel.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => match otp::parse_channel(raw) {
+                    Ok(c) => Some(c),
+                    Err(e) => return cors(e.into_response(), origin),
+                },
+                _ => None,
+            };
+            otp::verify_second_factor(
                 &state,
                 &client_ctx,
                 &mut interaction,
                 input.code.as_deref().unwrap_or_default(),
+                channel,
             )
             .await
         }
@@ -403,6 +492,245 @@ pub async fn post_step(
         }
         Err(e) => e.into_response(),
     };
+    cors(response, origin)
+}
+
+/// Send a passwordless one-time login code over `email`, `sms`, `whatsapp`, or `telegram`.
+#[utoipa::path(post, path = "/interaction/{id}/otp/send", security(()), tag = "oauth",
+    params(("id" = Uuid, Path, description = "The interaction id")),
+    request_body(content = String, content_type = "application/json",
+                 description = "{csrf, channel: \"email\"|\"sms\"|\"whatsapp\"|\"telegram\", identifier}"),
+    responses((status = 200, description = "Anti-enumerating OTP challenge response (`step: \"otp_verify\"`, redacted recipient)"),
+              (status = 400, description = "Unsupported channel, invalid identifier, or bad CSRF"),
+              (status = 429, description = "Too many attempts")))]
+pub async fn post_otp_send(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    let (mut interaction, client, origin) = match load(&state, &headers, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Ok(input) = serde_json::from_slice::<OtpSendInput>(&body) else {
+        return cors(
+            refuse(StatusCode::BAD_REQUEST, "the body must be a JSON object"),
+            origin,
+        );
+    };
+    if !interaction.csrf_matches(&input.csrf) {
+        return cors(
+            refuse(StatusCode::BAD_REQUEST, "invalid CSRF token"),
+            origin,
+        );
+    }
+    let channel = match otp::parse_channel(&input.channel) {
+        Ok(channel) => channel,
+        Err(e) => return cors(e.into_response(), origin),
+    };
+    let locale = crate::ui::render::locale_for(
+        &headers,
+        &interaction.state.request.ui_locales,
+        interaction.state.locale.as_deref(),
+    );
+    let response = match otp::send_login_otp(
+        &state,
+        &client_ctx,
+        &mut interaction,
+        channel,
+        &input.identifier,
+        locale,
+    )
+    .await
+    {
+        Ok(OtpSendOutcome::Sent { channel, redacted }) => Json(json!({
+            "interaction": interaction.id,
+            "csrf": interaction.state.csrf,
+            "locale": locale.tag(),
+            "client": { "id": client.client_id, "name": client.display_name(Some(locale.tag())) },
+            "step": "otp_verify",
+            "requiredInputs": ["code"],
+            "channel": channel.as_str(),
+            "recipient": redacted,
+            "otpPending": {
+                "channel": channel.as_str(),
+                "recipient": redacted,
+            },
+        }))
+        .into_response(),
+        Ok(OtpSendOutcome::BadRequest(key)) => {
+            let mut r = describe(
+                &state,
+                &headers,
+                &client_ctx,
+                interaction,
+                &client,
+                Some(key),
+            )
+            .await;
+            *r.status_mut() = StatusCode::BAD_REQUEST;
+            r
+        }
+        Ok(OtpSendOutcome::RateLimited) => {
+            let mut r = describe(
+                &state,
+                &headers,
+                &client_ctx,
+                interaction,
+                &client,
+                Some("login.error.rate_limited"),
+            )
+            .await;
+            *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            r
+        }
+        Err(e) => e.into_response(),
+    };
+    cors(response, origin)
+}
+
+/// Verify a passwordless login one-time code and advance the interaction.
+#[utoipa::path(post, path = "/interaction/{id}/otp/verify", security(()), tag = "oauth",
+    params(("id" = Uuid, Path, description = "The interaction id")),
+    request_body(content = String, content_type = "application/json",
+                 description = "{csrf, code}"),
+    responses((status = 200, description = "The new state (as GET)"),
+              (status = 400, description = "Invalid, expired, or exhausted code"),
+              (status = 429, description = "Too many attempts")))]
+pub async fn post_otp_verify(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    let (mut interaction, client, origin) = match load(&state, &headers, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Ok(input) = serde_json::from_slice::<OtpVerifyInput>(&body) else {
+        return cors(
+            refuse(StatusCode::BAD_REQUEST, "the body must be a JSON object"),
+            origin,
+        );
+    };
+    if !interaction.csrf_matches(&input.csrf) {
+        return cors(
+            refuse(StatusCode::BAD_REQUEST, "invalid CSRF token"),
+            origin,
+        );
+    }
+    let response =
+        match otp::verify_login_otp(&state, &client_ctx, &mut interaction, &input.code).await {
+            Ok(Outcome::Advanced) => {
+                describe(&state, &headers, &client_ctx, interaction, &client, None).await
+            }
+            Ok(Outcome::Refused(key)) => {
+                let mut r = describe(
+                    &state,
+                    &headers,
+                    &client_ctx,
+                    interaction,
+                    &client,
+                    Some(key),
+                )
+                .await;
+                *r.status_mut() = StatusCode::BAD_REQUEST;
+                r
+            }
+            Ok(Outcome::RateLimited) => {
+                let mut r = describe(
+                    &state,
+                    &headers,
+                    &client_ctx,
+                    interaction,
+                    &client,
+                    Some("login.error.rate_limited"),
+                )
+                .await;
+                *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                r
+            }
+            Err(e) => e.into_response(),
+        };
+    cors(response, origin)
+}
+
+/// Send a second-factor one-time code over an eligible channel (`email`, `sms`, `whatsapp`, `telegram`).
+#[utoipa::path(post, path = "/interaction/{id}/mfa/otp/send", security(()), tag = "oauth",
+    params(("id" = Uuid, Path, description = "The interaction id")),
+    request_body(content = String, content_type = "application/json",
+                 description = "{csrf, channel: \"email\"|\"sms\"|\"whatsapp\"|\"telegram\"}"),
+    responses((status = 200, description = "Updated MFA state with `otpPending`"),
+              (status = 400, description = "Channel not eligible, expired challenge, or bad CSRF"),
+              (status = 429, description = "Too many attempts")))]
+pub async fn post_mfa_otp_send(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    let (mut interaction, client, origin) = match load(&state, &headers, id).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let Ok(input) = serde_json::from_slice::<MfaOtpSendInput>(&body) else {
+        return cors(
+            refuse(StatusCode::BAD_REQUEST, "the body must be a JSON object"),
+            origin,
+        );
+    };
+    if !interaction.csrf_matches(&input.csrf) {
+        return cors(
+            refuse(StatusCode::BAD_REQUEST, "invalid CSRF token"),
+            origin,
+        );
+    }
+    let channel = match otp::parse_channel(&input.channel) {
+        Ok(channel) => channel,
+        Err(e) => return cors(e.into_response(), origin),
+    };
+    let locale = crate::ui::render::locale_for(
+        &headers,
+        &interaction.state.request.ui_locales,
+        interaction.state.locale.as_deref(),
+    );
+    let response =
+        match otp::send_mfa_otp(&state, &client_ctx, &mut interaction, channel, locale).await {
+            Ok(OtpSendOutcome::Sent { .. }) => {
+                describe(&state, &headers, &client_ctx, interaction, &client, None).await
+            }
+            Ok(OtpSendOutcome::BadRequest(key)) => {
+                let mut r = describe(
+                    &state,
+                    &headers,
+                    &client_ctx,
+                    interaction,
+                    &client,
+                    Some(key),
+                )
+                .await;
+                *r.status_mut() = StatusCode::BAD_REQUEST;
+                r
+            }
+            Ok(OtpSendOutcome::RateLimited) => {
+                let mut r = describe(
+                    &state,
+                    &headers,
+                    &client_ctx,
+                    interaction,
+                    &client,
+                    Some("login.error.rate_limited"),
+                )
+                .await;
+                *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                r
+            }
+            Err(e) => e.into_response(),
+        };
     cors(response, origin)
 }
 
