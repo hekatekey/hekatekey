@@ -161,4 +161,30 @@ mod tests {
         assert!(INDEX_HTML.contains("/console/console.css"));
         assert!(INDEX_HTML.contains("/console/console.js"));
     }
+
+    #[test]
+    fn console_covers_all_provider_presets_and_desktop_panels() {
+        for preset in hekatekey_identity::broker::ProviderPreset::ALL {
+            let marker = format!("id: \"{}\"", preset.as_str());
+            assert!(
+                CONSOLE_JS.contains(&marker),
+                "console.js preset gallery is missing ProviderPreset::{}",
+                preset.as_str()
+            );
+        }
+        for section in [
+            "id=\"tab-overview\"",
+            "id=\"tab-tenants\"",
+            "id=\"tab-clients\"",
+            "id=\"tab-connections\"",
+            "id=\"tab-security\"",
+            "id=\"inspector-drawer\"",
+            "id=\"cmd-dialog\"",
+        ] {
+            assert!(
+                INDEX_HTML.contains(section),
+                "console index.html missing {section}"
+            );
+        }
+    }
 }
