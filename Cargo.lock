@@ -2170,7 +2170,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hekatekey"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2212,14 +2212,14 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "hekatekey-dynamodb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-firestore"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2268,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-identity"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-lambda"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-mongodb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-postgres"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2396,7 +2396,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-resource"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "hekatekey-storage-contract"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "futures-util",

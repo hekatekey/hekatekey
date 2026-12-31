@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/hekatekey/hekatekey/compare/v0.3.0...v0.4.0) - 2026-12-31
+
+### Added
+- **Native Google Cloud Firestore Storage Backend (`hekatekey-firestore`)**: Full 63-trait native Firestore storage bundle (`firestore://<project>/<database>`) with native top-level `ttl` (`TimestampValue`) support, promoted scalar/origin-array fields with single-field `StructuredQuery` pushdown (zero composite-index requirements), chunked bulk writes (`<= 350` writes/tx staying safely below Firestore's 500-write transaction limit), idempotent schema v25 backfill migration, and atomic `unique` claim/owner grouping with orphan sentinel cleanup ([#331](https://github.com/hekatekey/hekatekey/pull/331), [#492](https://github.com/hekatekey/hekatekey/pull/492)).
+- **Configurable Strict Post-Quantum (`PQC-Only`) Mode**:
+  - `tokens.pqcOnly` (default `false`): enforces NIST FIPS 204 `ML-DSA-65`/`ML-DSA-87` across access/ID/JARM/UserInfo/introspection/logout token signing, OIDC discovery metadata, client registration/updates, and all inbound asymmetric JWS verifiers (JAR, `private_key_jwt`, RFC 7523 `jwt-bearer`, CIBA signed requests, DPoP, RFC 8693 token exchange, UMA tickets, realm refresh wrappers, and `id_token_hint`), rejecting classical overrides and incompatible FAPI profiles while retaining post-quantum-safe symmetric HMAC for `client_secret_jwt` ([#490](https://github.com/hekatekey/hekatekey/pull/490)).
+  - `--tls-pqc-only` / `HEKATEKEY_TLS_PQC_ONLY` (default `false`): restricts native TLS termination to TLS 1.3 with `X25519MLKEM768` hybrid key exchange only ([#490](https://github.com/hekatekey/hekatekey/pull/490)).
+- **Keycloak Self-Registration, Mandatory 2FA/WebAuthn, `UPDATE_EMAIL`, and Authentication Flows Admin API**: Cross-org-safe self-registration (`UserWrite.allow_existing_account` enforced across PostgreSQL, MongoDB, DynamoDB, and Firestore), browser-flow mandatory TOTP/WebAuthn enrollment and lockout bounds, same-origin POST `UPDATE_EMAIL` confirmation with dedicated `update-email+jwt` single-use tokens and session revocation, and `/admin/realms/{realm}/authentication/flows*` CRUD ([#481](https://github.com/hekatekey/hekatekey/pull/481)).
+- **Keycloak 26.8.4 Differential Interop & Black-Box Security/PQC Verification Harness (`interop/`)**: Side-by-side Keycloak 26.8.4 differential suite and 232-check black-box security & PQC probe ([#489](https://github.com/hekatekey/hekatekey/pull/489)).
+
+### Security & Hardening
+- Automatic `Strict-Transport-Security: max-age=31536000; includeSubDomains` emission on HTTPS deployments and HTTPS AWS Lambda Function URL responses without clobbering realm-custom HSTS or emitting on plain `http://` ([#488](https://github.com/hekatekey/hekatekey/pull/488)).
+- Verified client peer IP extraction from the rightmost valid `X-Forwarded-For` entry on AWS ALB Lambda events (`RequestContext::Alb`) ([#488](https://github.com/hekatekey/hekatekey/pull/488)).
+- Clean RFC 9101 JAR cross-realm error mapping (`JarError::InvalidRequest`) and `sam validate --lint`-clean AWS SAM template ([#488](https://github.com/hekatekey/hekatekey/pull/488)).
+
 ## [0.3.0](https://github.com/hekatekey/hekatekey/compare/v0.2.2...v0.3.0) - 2026-12-31
 
 ### Added
