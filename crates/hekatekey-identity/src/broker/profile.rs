@@ -186,6 +186,7 @@ pub fn identity_from_profile(
             .get("items")
             .and_then(|items| items.get(0)?.as_object().cloned()),
         ProviderPreset::Bitbucket if text(profile.get("type")).as_deref() != Some("user") => None,
+        ProviderPreset::Slack if profile.get("ok").and_then(Value::as_bool) == Some(false) => None,
         ProviderPreset::Tiktok => {
             let api_error = profile
                 .get("error")
@@ -295,7 +296,7 @@ pub fn identity_from_profile(
         }
         ProviderPreset::Tiktok => {
             subject_path = "open_id";
-            subject = at("open_id").or_else(|| at("union_id"));
+            subject = at("open_id");
             username = at("username");
             display_name = at("display_name");
             email = None;
@@ -640,14 +641,34 @@ mod tests {
             Some("https://p16.tiktokcdn.example/avatar.jpg")
         );
 
-        let union_only = identity(
+        let union_only = json!({
+            "data": { "user": { "union_id": "union-only", "display_name": "Union User" } },
+            "error": { "code": "ok" }
+        });
+        let missing_open_id = identity_from_profile(
             ProviderPreset::Tiktok,
-            json!({
-                "data": { "user": { "union_id": "union-only", "display_name": "Union User" } },
-                "error": { "code": "ok" }
-            }),
+            &ProviderSettings::default(),
+            union_only.as_object().unwrap().clone(),
+            None,
         );
-        assert_eq!(union_only.subject, "union-only");
+        assert!(matches!(
+            missing_open_id,
+            Err(BrokerError::InvalidProfile(_))
+        ));
+
+        let slack_err = json!({
+            "ok": false,
+            "error": "invalid_auth",
+            "sub": "U0R7JM",
+            "email": "spoof@acme.test",
+        });
+        let slack_refused = identity_from_profile(
+            ProviderPreset::Slack,
+            &ProviderSettings::default(),
+            slack_err.as_object().unwrap().clone(),
+            None,
+        );
+        assert!(matches!(slack_refused, Err(BrokerError::InvalidProfile(_))));
 
         let api_err = json!({
             "data": { "user": { "open_id": "open-123" } },

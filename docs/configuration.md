@@ -742,7 +742,7 @@ filter) and names the others in the `Hekatekey-Without-Effect` header.
 | `claimFilter` | `{"name", "value"}`: only users who have the claim, with a value that the regular expression matches whole. |
 | `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's, `{baseUrl}/api/v3` unless given. |
 | `confirmsEmails` | GitHub Enterprise Server and a GitLab of one's own: the installation confirms the emails of its accounts. |
-| `sandbox` | PayPal (sandbox) and Gov.br (staging `https://sso.staging.acesso.gov.br`, which is also selected when `issuerUrl` names the staging issuer). |
+| `sandbox` | PayPal (sandbox) and Gov.br (staging `https://sso.staging.acesso.gov.br/`, which is also selected when `issuerUrl` names the staging issuer). |
 | `requestKey` | Stack Overflow, which requires it. |
 | `profileFields` | Facebook: more fields to ask for. |
 | `storeTokens` | Keep the tokens the provider issues, sealed under the root key. |

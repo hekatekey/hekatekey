@@ -156,5 +156,13 @@ pub(super) async fn read_json(
             "upstream userinfo endpoint answered HTTP {status}"
         )));
     }
-    serde_json::from_slice(&body).map_err(|_| bad_gateway("upstream userinfo response is not JSON"))
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| bad_gateway("upstream userinfo response is not JSON"))?;
+    // Slack returns errors with HTTP 200 and `{"ok": false}`.
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(bad_gateway(
+            "upstream userinfo endpoint refused the request",
+        ));
+    }
+    Ok(value)
 }

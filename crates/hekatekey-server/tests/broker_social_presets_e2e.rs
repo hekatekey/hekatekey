@@ -423,6 +423,10 @@ async fn govbr_oidc_supports_discovery_staging_pkce_basic_auth_and_cpf_subject()
         )
         .await;
     assert_eq!(staging.status, 201, "{}", staging.text);
+    assert_eq!(
+        staging.body["issuerUrl"],
+        "https://sso.staging.acesso.gov.br/"
+    );
     assert_eq!(staging.body["issuerUrl"], GOVBR_STAGING_ISSUER);
     assert_eq!(
         staging.body["authorizationEndpoint"],
@@ -459,6 +463,7 @@ async fn govbr_oidc_supports_discovery_staging_pkce_basic_auth_and_cpf_subject()
         )
         .await;
     assert_eq!(prod.status, 201, "{}", prod.text);
+    assert_eq!(prod.body["issuerUrl"], "https://sso.acesso.gov.br/");
     assert_eq!(prod.body["issuerUrl"], GOVBR_ISSUER);
     assert_eq!(
         prod.body["authorizationEndpoint"],
@@ -609,6 +614,53 @@ async fn slack_oidc_verifies_id_token_enriches_userinfo_and_rejects_ok_false() {
     net.issues(json!({ "ok": false, "error": "invalid_code" }));
     let page_err = net.answer(&browser_err, &params_err).await;
     refused(&browser_err, &page_err, 502).await;
+
+    // 3. Slack userinfo HTTP 200 error response (`{"ok": false}`) is rejected:
+    //    it never supplies a spoofed email or enriches display_name.
+    net.up.set(
+        "/api/openid.connect.userInfo",
+        Route::json(&json!({
+            "ok": false,
+            "error": "invalid_auth",
+            "sub": "U0R7JM_ERR",
+            "email": "spoof@acme.test",
+            "email_verified": true,
+            "name": "Spoofed Name",
+        })),
+    );
+    let browser_ui_err = Browser::new(&net.world.app);
+    let params_ui_err = net.start(&browser_ui_err).await;
+    let id_token_ui_err = net.id_token(&params_ui_err, json!({ "sub": "U0R7JM_ERR" }));
+    net.issues(json!({
+        "ok": true,
+        "access_token": "xoxp-slack-bad",
+        "token_type": "Bearer",
+        "id_token": id_token_ui_err,
+    }));
+    let page_ui_err = net.answer(&browser_ui_err, &params_ui_err).await;
+    refused(&browser_ui_err, &page_ui_err, 400).await;
+
+    // Even when the ID token carries email, `{"ok": false}` userinfo does not enrich name.
+    let browser_ui_name = Browser::new(&net.world.app);
+    let params_ui_name = net.start(&browser_ui_name).await;
+    let id_token_ui_name = net.id_token(
+        &params_ui_name,
+        json!({
+            "sub": "U0R7JM_ERR",
+            "email": "real.slack@acme.test",
+            "email_verified": true,
+        }),
+    );
+    net.issues(json!({
+        "ok": true,
+        "access_token": "xoxp-slack-bad-2",
+        "token_type": "Bearer",
+        "id_token": id_token_ui_name,
+    }));
+    signed_in(&net.answer(&browser_ui_name, &params_ui_name).await);
+    let user_ui_name = net.user(&browser_ui_name).await;
+    assert_eq!(user_ui_name["email"], "real.slack@acme.test");
+    assert_ne!(user_ui_name["displayName"], "Spoofed Name");
 
     net.done().await;
 }

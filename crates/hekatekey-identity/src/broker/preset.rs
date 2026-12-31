@@ -86,16 +86,20 @@ impl Endpoints {
 const MICROSOFT_ANY_TENANT: &str = "common";
 
 /// Gov.br production OIDC issuer.
-pub const GOVBR_ISSUER: &str = "https://sso.acesso.gov.br";
+pub const GOVBR_ISSUER: &str = "https://sso.acesso.gov.br/";
 
 /// Gov.br staging OIDC issuer.
-pub const GOVBR_STAGING_ISSUER: &str = "https://sso.staging.acesso.gov.br";
+pub const GOVBR_STAGING_ISSUER: &str = "https://sso.staging.acesso.gov.br/";
 
-fn govbr_endpoints(base: &str) -> Endpoints {
-    let base = base.trim_end_matches('/');
-    endpoints(base, &format!("{base}/authorize"), &format!("{base}/token"))
-        .jwks(&format!("{base}/jwk"))
-        .userinfo(&format!("{base}/userinfo"))
+fn govbr_endpoints(issuer: &str) -> Endpoints {
+    let base = issuer.trim_end_matches('/');
+    endpoints(
+        issuer,
+        &format!("{base}/authorize"),
+        &format!("{base}/token"),
+    )
+    .jwks(&format!("{base}/jwk"))
+    .userinfo(&format!("{base}/userinfo"))
 }
 
 impl ProviderPreset {
@@ -688,6 +692,7 @@ mod tests {
             ClientAuthMethod::ClientSecretBasic
         );
         let prod = govbr.endpoints(&none);
+        assert_eq!(prod.issuer.as_deref(), Some("https://sso.acesso.gov.br/"));
         assert_eq!(prod.issuer.as_deref(), Some(GOVBR_ISSUER));
         assert_eq!(
             prod.authorization.as_deref(),
@@ -705,7 +710,15 @@ mod tests {
         let staging_by_issuer = govbr.endpoints_for_issuer(&none, Some(GOVBR_STAGING_ISSUER));
         assert_eq!(
             staging_by_issuer.issuer.as_deref(),
+            Some("https://sso.staging.acesso.gov.br/")
+        );
+        assert_eq!(
+            staging_by_issuer.issuer.as_deref(),
             Some(GOVBR_STAGING_ISSUER)
+        );
+        assert_eq!(
+            govbr.endpoints_for_issuer(&none, Some("https://sso.staging.acesso.gov.br")),
+            staging_by_issuer
         );
         assert_eq!(
             staging_by_issuer.authorization.as_deref(),
