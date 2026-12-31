@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use hekatekey_dynamodb::store::{
     DynamoKeycloakStore, DynamoOAuthClientStore, DynamoOrganizationStore,
 };
-use hekatekey_identity::keycloak_storage::{BuiltinScope, MapperContainer, MapperWrite};
+use hekatekey_identity::keycloak_storage::{
+    BuiltinScope, KeycloakRole, MapperContainer, MapperWrite, RoleName, ScopeMappings,
+};
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
 };
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::role::Role;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -60,6 +63,16 @@ fn audience(name: &str, client: &str) -> ProtocolMapper {
             ("included.client.audience".to_string(), client.to_string()),
             ("access.token.claim".to_string(), "true".to_string()),
         ]),
+    }
+}
+
+fn role(name: &str, client_id: Option<&str>) -> KeycloakRole {
+    KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: client_id.map(str::to_string),
+        name: name.to_string(),
+        description: None,
+        attributes: json!({}),
     }
 }
 
@@ -166,11 +179,116 @@ async fn tokens_are_made_from_the_clients_scopes_and_mappers() {
     assert_eq!(found.mappers, own);
     assert_eq!(found.known_audiences, ["api"]);
 
+    let reader = role("reader", None);
+    let writer = role("writer", None);
+    let caller = role("call", Some("web-id"));
+    for role in [&reader, &writer, &caller] {
+        assert!(store.create_role(acme, role).await.unwrap());
+    }
+    store
+        .add_composite(writer.role_id, reader.role_id)
+        .await
+        .unwrap();
+    let scope = MapperContainer::Scope(spare);
+    let scoped = ScopeMappings {
+        roles: vec![reader.role_id],
+        membership: vec![Role::Admin],
+    };
+    for _ in 0..2 {
+        store
+            .change_scope_mappings(acme, &scope, &scoped, true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.scope_mappings(acme, &scope).await.unwrap(), scoped);
+    let found = store.token_configuration(acme, "web-id").await.unwrap();
+    assert_eq!(
+        found.scopes[0].roles,
+        [
+            RoleName {
+                name: "admin".to_string(),
+                client: None,
+            },
+            RoleName {
+                name: "reader".to_string(),
+                client: None,
+            },
+        ]
+    );
+
+    let own_scope = ScopeMappings {
+        roles: vec![writer.role_id],
+        membership: vec![Role::Owner],
+    };
+    store
+        .change_scope_mappings(acme, &container, &own_scope, true)
+        .await
+        .unwrap();
+    store
+        .set_client_extras("web-id", &json!({ "fullScopeAllowed": false }))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.client_extras("web-id").await.unwrap(),
+        Some(json!({ "fullScopeAllowed": false }))
+    );
+    let found = store.token_configuration(acme, "web-id").await.unwrap();
+    assert!(found.restricted);
+    assert_eq!(
+        found.roles,
+        [
+            RoleName {
+                name: "owner".to_string(),
+                client: None,
+            },
+            RoleName {
+                name: "reader".to_string(),
+                client: None,
+            },
+            RoleName {
+                name: "writer".to_string(),
+                client: None,
+            },
+            RoleName {
+                name: "call".to_string(),
+                client: Some("web".to_string()),
+            },
+        ]
+    );
+
+    store.delete_role(acme, writer.role_id).await.unwrap();
+    let found = store.token_configuration(acme, "web-id").await.unwrap();
+    assert!(!found.roles.iter().any(|role| role.name == "writer"));
+    assert!(!found.roles.iter().any(|role| role.name == "reader"));
+    store
+        .change_scope_mappings(acme, &scope, &scoped, false)
+        .await
+        .unwrap();
+    assert!(store
+        .scope_mappings(acme, &scope)
+        .await
+        .unwrap()
+        .roles
+        .is_empty());
+
     let foreign = store.token_configuration(other, "web-id").await.unwrap();
     assert_eq!(foreign.client_id, "web-id");
     assert!(foreign.scopes.is_empty());
     assert!(foreign.mappers.is_empty());
     assert_eq!(foreign.redirect_uris, ["https://app.test/cb"]);
+
+    // Client policy web_origins and first_party are reflected in token_configuration.
+    let policy_key = hekatekey_dynamodb::Key::new(
+        format!("CLIENT#{}", hekatekey_dynamodb::key::hashed(&["web-id"])),
+        "POLICY",
+    );
+    let policy = hekatekey_dynamodb::Item::new(policy_key, "oauth_client_policy")
+        .with("web_origins", &json!(["https://spa.test", "+"]))
+        .with("first_party", true);
+    table.put(policy, None).await.unwrap();
+    let configured = store.token_configuration(acme, "web-id").await.unwrap();
+    assert_eq!(configured.web_origins, ["https://spa.test", "+"]);
+    assert!(!configured.asks_consent);
 
     support::drop_table(table).await;
 }

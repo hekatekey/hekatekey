@@ -70,7 +70,7 @@ use crate::work::{Job, Pending};
 /// ownership queries.
 const SCIM_USERS_COLLECTION: &str = "scim_users";
 
-const DELETED_BATCH: i64 = 50;
+const DELETED_BATCH: i64 = 30;
 
 /// Clients given a scope by one transaction, with two writes each.
 const LINKED_BATCH: usize = 150;
@@ -1238,7 +1238,8 @@ pub(crate) async fn delete_org_keycloak(
             Ok(())
         })?;
     }
-    // 2. Roles.
+    // 2. Roles (child composites and mappings are swept in bounded batches by
+    // `Job::Organization`).
     loop {
         let batch: Vec<Document> = db
             .collection::<Document>(KEYCLOAK_ROLES)
@@ -1264,13 +1265,18 @@ pub(crate) async fn delete_org_keycloak(
                     .find(KEYCLOAK_ROLES, doc! { "_id": uuid(*role_id) })
                     .await?
                 {
-                    delete_role_in(tx, org_id, &role).await?;
+                    let client_id = role.opt_text("client_id")?;
+                    let name = role.text("name")?;
+                    release_role_name(tx, org_id, client_id.as_deref(), &name, *role_id).await?;
+                    tx.delete(KEYCLOAK_ROLES, doc! { "_id": uuid(*role_id) })
+                        .await?;
                 }
             }
             Ok(())
         })?;
     }
-    // 3. Service accounts.
+    // 3. Service accounts (child group links and role mappings are swept in
+    // bounded batches by `Job::Organization`).
     loop {
         let batch: Vec<Document> = db
             .collection::<Document>(SERVICE_ACCOUNTS)
@@ -1291,12 +1297,23 @@ pub(crate) async fn delete_org_keycloak(
             .collect::<Result<_, _>>()?;
         transaction!(db, |tx| {
             work.require(tx).await?;
+            let org = org_id.to_string();
             for user_id in &ids {
                 if let Some(account) = tx
                     .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(*user_id) })
                     .await?
                 {
-                    delete_service_account_in(tx, org_id, &account).await?;
+                    let client_id = account.text("client_id")?;
+                    let username = account.text("username")?;
+                    let owner = user_id.to_string();
+                    service_account_client_value(&[client_id.as_str()])
+                        .release(tx, &owner)
+                        .await?;
+                    service_account_username_value(&[org.as_str(), username.as_str()])
+                        .release(tx, &owner)
+                        .await?;
+                    tx.delete(SERVICE_ACCOUNTS, doc! { "_id": uuid(*user_id) })
+                        .await?;
                 }
             }
             Ok(())
@@ -3264,13 +3281,71 @@ impl KeycloakStore for MongoKeycloakStore {
                 return Ok(());
             };
             authorization_changed(tx, org_id).await?;
-            let update = if group.get_document("scim").is_ok() {
+            let update = if group.get("scim_revision").is_some() {
                 doc! {
-                    "$set": { "name": name, "scim.updated_at": micros(now()) },
-                    "$inc": { "scim.revision": 1_i64 },
+                    "$set": { "name": name, "scim_updated_at": micros(now()) },
+                    "$inc": { "scim_revision": 1_i64 },
                 }
             } else {
                 doc! { "$set": { "name": name } }
+            };
+            tx.update(GROUPS, uuid(group_id), update).await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id, ?parent_group_id))]
+    async fn move_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let docs = tx.list(GROUPS, doc! { "org_id": uuid(org_id) }).await?;
+            let mut parents = HashMap::with_capacity(docs.len());
+            let mut has_scim_rev = false;
+            for doc in &docs {
+                let id = doc.uuid("_id")?;
+                if id == group_id {
+                    has_scim_rev = doc.get("scim_revision").is_some();
+                }
+                parents.insert(id, doc.opt_uuid("parent_group_id")?);
+            }
+            if !parents.contains_key(&group_id) {
+                return Err(Error::not_found("Group", group_id.to_string()).into());
+            }
+            if let Some(parent) = parent_group_id {
+                if !parents.contains_key(&parent) {
+                    return Err(Error::not_found("Group", parent.to_string()).into());
+                }
+                let mut cursor = Some(parent);
+                let mut steps = 0usize;
+                while let Some(id) = cursor {
+                    if id == group_id {
+                        return Err(Error::bad_request(
+                            "a group cannot be moved under itself or one of its sub-groups",
+                        )
+                        .into());
+                    }
+                    steps += 1;
+                    if steps > parents.len() {
+                        break;
+                    }
+                    cursor = parents.get(&id).copied().flatten();
+                }
+            }
+            authorization_changed(tx, org_id).await?;
+            let update = if has_scim_rev {
+                doc! {
+                    "$set": {
+                        "parent_group_id": parent_group_id.map(uuid),
+                        "scim_updated_at": micros(now()),
+                    },
+                    "$inc": { "scim_revision": 1_i64 },
+                }
+            } else {
+                doc! { "$set": { "parent_group_id": parent_group_id.map(uuid) } }
             };
             tx.update(GROUPS, uuid(group_id), update).await?;
             Ok(())
@@ -3329,6 +3404,63 @@ impl KeycloakStore for MongoKeycloakStore {
                 doc! { "$set": { "attributes": &encoded } },
             )
             .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn group_descriptions(&self, org_id: Uuid) -> Result<HashMap<Uuid, String>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db.list_projected(
+                GROUPS,
+                doc! { "org_id": uuid(org_id) },
+                doc! { "_id": 1, "description": 1 },
+            ),
+        )
+        .await?;
+        if !live {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for doc in &docs {
+            if let Some(description) = doc.opt_text("description")? {
+                if !description.is_empty() {
+                    out.insert(doc.uuid("_id")?, description);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self, description), fields(%org_id, %group_id))]
+    async fn set_group_description(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        description: Option<&str>,
+    ) -> Result<(), Error> {
+        let description = description.filter(|d| !d.is_empty());
+        transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+                || tx
+                    .find(
+                        GROUPS,
+                        doc! { "_id": uuid(group_id), "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(());
+            }
+            let update = match description {
+                Some(text) => doc! { "$set": { "description": text } },
+                None => doc! { "$unset": { "description": "" } },
+            };
+            tx.update(GROUPS, uuid(group_id), update).await?;
             Ok(())
         })
     }

@@ -313,11 +313,11 @@ async fn a_realm_with_one_item_refused_is_not_created() {
             realm["identityProviders"] = json!([hub(), hub()]);
             realm["identityProviders"][1]["alias"] = json!("HUB");
         }),
-        (501, "users ada: requiredActions", |realm| {
-            realm["users"][0]["requiredActions"] = json!(["UPDATE_PASSWORD"]);
+        (400, "users ada: unknown required action", |realm| {
+            realm["users"][0]["requiredActions"] = json!(["NONEXISTENT_ACTION"]);
         }),
-        (501, "clients till: authorizationSettings", |realm| {
-            client(realm, "till")["authorizationSettings"] = json!({ "resources": [{}] });
+        (400, "clients till: Only confidential clients", |realm| {
+            client(realm, "till")["authorizationServicesEnabled"] = json!(true);
         }),
         (400, "clients till: Invalid protocol mapper", |realm| {
             client(realm, "till")["protocolMappers"] = json!([{ "name": "x" }]);

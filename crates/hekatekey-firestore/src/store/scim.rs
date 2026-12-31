@@ -44,8 +44,8 @@ use super::password_reset::end_links_to_other_addresses;
 use super::required_actions;
 use super::{
     in_live_org, of_one_moment, BROKER_LINKS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
-    MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS,
-    SCIM_USERS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
+    KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, PLATFORM_ADMINS,
+    SAML_LINKS, SCIM_TOKENS, SCIM_USERS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -1461,6 +1461,15 @@ impl ScimStore for FirestoreScimStore {
             super::session::end_former_member_sign_ins(tx, org_id, user_id).await?;
             tx.delete(MEMBERSHIPS, of_member.clone()).await?;
             tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
+            tx.delete(
+                KEYCLOAK_ROLE_MAPPINGS,
+                doc! {
+                    "org_id": uuid(org_id),
+                    "holder_kind": "user",
+                    "holder_id": uuid(user_id),
+                },
+            )
+            .await?;
             if let Some(scim) = &scim_doc {
                 delete_scim_user(tx, scim).await?;
             }

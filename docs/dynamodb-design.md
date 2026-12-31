@@ -46,10 +46,11 @@ client-scope links, realm documents) and holds most of the direct SQL. It gets
 two ports of its own: `KeycloakStore`, and `KeycloakImporter` for
 `hekatekey import-keycloak`.
 
-In `Storage` both are optional. PostgreSQL provides them. The DynamoDB
-backend implements them as its last step (section 13); until then its Keycloak
-routes are not mounted, and `hekatekey import-keycloak` refuses a DynamoDB
-target with an explicit error. Everything else in the API is served.
+In `Storage` both are optional. PostgreSQL and MongoDB (including Firestore
+Enterprise MongoDB compatibility) provide them. The DynamoDB backend implements
+them incrementally (section 13); until wired into `Storage`, its Keycloak routes
+are not mounted and `hekatekey import-keycloak` refuses a DynamoDB target with
+an explicit error. Everything else in the API is served.
 
 `DirectoryStore` (LDAP directories and the members imported from them) is
 optional too, and only PostgreSQL provides it: elsewhere, `components` are

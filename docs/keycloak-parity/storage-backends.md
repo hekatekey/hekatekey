@@ -8,8 +8,8 @@ add rows to the Core feature total.
 |---|---|---|---|---|
 | Postgres | implemented | implemented | implemented | Reference adapter; shared storage contracts and server E2E suites |
 | MongoDB | implemented | implemented | implemented | Import, scopes, mappers, roles, tokens and complete online/offline session contracts validated locally and in CI; #311 integrated |
-| Firestore MongoDB compatibility | same MongoDB adapter | same MongoDB adapter | same MongoDB adapter | The foundation ran against Firestore Enterprise; run and record the complete Keycloak contract and E2E suites on the real service |
-| DynamoDB | missing | missing | missing | 102 general identity contracts passed on DynamoDB Local; `keycloak` remains `None` in the test harness, and the Keycloak adapter still needs implementation |
+| Firestore MongoDB compatibility | same MongoDB adapter | same MongoDB adapter | same MongoDB adapter | All 20 storage-contract macros validated via `tests/firestore_contract.rs` (`docs/testing.md`); run and record the full server E2E suite on the real managed service |
+| DynamoDB | partial | in progress | missing | Incremental `KeycloakStore` modules (`accounts`, `scopes`, `subjects`, `defaults`, `builtins`) are on `main`; sessions, realm utilities, Authorization Services, and full port wiring are in progress |
 
 ## Completion gate
 

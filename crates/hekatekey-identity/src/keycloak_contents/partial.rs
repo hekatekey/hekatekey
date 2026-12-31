@@ -189,11 +189,17 @@ pub fn read_partial(
     };
     let groups = known.groups.keys().filter(|path| !gone(path));
     reader.groups = groups.cloned().collect();
+    reader.providers = known
+        .providers
+        .iter()
+        .filter(|(_, id)| !replaced.providers.contains(id))
+        .map(|(alias, _)| alias.clone())
+        .collect();
     reader.clients();
     reader.roles();
     reader.groups();
-    reader.users();
     reader.identity_providers();
+    reader.users();
     reader.role_cycles();
     if !reader.refused.is_empty() {
         return Err(reader.refused);

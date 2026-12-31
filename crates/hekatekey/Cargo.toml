@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 hekatekey-core = { workspace = true }
+hekatekey-dynamodb = { workspace = true }
 hekatekey-identity = { workspace = true }
 hekatekey-mongodb = { workspace = true }
 hekatekey-firestore = { workspace = true }
@@ -46,6 +47,7 @@ rpassword = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 mimalloc = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 hekatekey-server = { workspace = true, features = ["test-support"] }

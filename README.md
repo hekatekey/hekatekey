@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Auth, delegation, and a kill switch for AI agents — and a Keycloak-compatible, post-quantum identity server in Rust.</strong><br/>
-  Single Apache-2.0 binary over PostgreSQL: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), and TLS 1.3 PQC via AWS-LC.
+  Single Apache-2.0 binary over PostgreSQL, MongoDB, or Firestore Enterprise: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), and TLS 1.3 PQC via AWS-LC.
 </p>
 
 <p align="center">

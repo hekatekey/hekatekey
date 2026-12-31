@@ -175,6 +175,13 @@ pub(crate) fn create_org(
         .with("timezone", "UTC")
         .with("created_at", organization.created_at);
     let put = tx.put(table, item, Some(Expr::absent()));
+    let pointer = Item::new(
+        Key::new("ORGANIZATIONS", org_id.to_string()),
+        "keycloak_realm_pointer",
+    )
+    .with("org_id", org_id)
+    .with("created_at", organization.created_at);
+    tx.put(table, pointer, None);
     (organization, put)
 }
 

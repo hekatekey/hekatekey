@@ -500,7 +500,7 @@ pub struct MongoBrokerIdentityStore {
     providers: &'static str,
 }
 
-fn link_name(epoch: Uuid, subject: &str) -> String {
+pub(crate) fn link_name(epoch: Uuid, subject: &str) -> String {
     format!("{epoch}:{}", hashed(&[subject]))
 }
 

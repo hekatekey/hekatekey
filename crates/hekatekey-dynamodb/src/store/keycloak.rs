@@ -4,11 +4,21 @@
 //! document mutations use optimistic revisions; SMTP fields and their sealed
 //! password always change in the same write.
 
+mod accounts;
+mod builtins;
+mod defaults;
+mod port;
+mod realms;
 mod scopes;
+mod sessions;
+mod subjects;
+
+pub(crate) use accounts::delete_client_service_account;
 
 use std::collections::HashSet;
 
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::Target;
 use hekatekey_identity::keycloak_storage::{
     KeycloakRole, RealmDocumentMutator, RealmMailServer, RoleHolder,
 };
@@ -19,8 +29,8 @@ use super::group::group_key;
 use super::oauth_client::client_key;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
-    from_json, get_array, in_live_org, live, lost_race, member_key, org_key, org_pk, query_org,
-    to_json, MAX_RACES,
+    from_json, get_array, in_live_org, live, lost_race, member_key, now, org_is_live, org_key,
+    org_pk, query_org, to_json, MAX_RACES,
 };
 use crate::item::{Item, REVISION};
 use crate::key::Key;
@@ -201,7 +211,68 @@ fn holder_key(org_id: Uuid, holder: RoleHolder) -> Option<Key> {
     match holder {
         RoleHolder::User(user_id) => Some(member_key(org_id, user_id)),
         RoleHolder::Group(group_id) => Some(group_key(org_id, group_id)),
-        RoleHolder::ServiceAccount(_) => None,
+        RoleHolder::ServiceAccount(user_id) => Some(service_account_key(org_id, user_id)),
+    }
+}
+
+fn service_account_key(org_id: Uuid, user_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#SERVICE#{user_id}"))
+}
+
+fn entity_tag(item: &Item) -> Result<String, Error> {
+    if let Some(instance_id) = item.opt_uuid("instance_id")? {
+        return Ok(format!("i:{instance_id}"));
+    }
+    Ok(match item.opt_time("created_at")? {
+        Some(created_at) => format!("c:{}", created_at.timestamp_micros()),
+        None => format!("v:{}", item.revision()?),
+    })
+}
+
+impl DynamoKeycloakStore {
+    pub(crate) async fn authorization_target_tag(
+        &self,
+        org_id: Uuid,
+        target: &Target,
+    ) -> Result<Option<String>, Error> {
+        if !org_is_live(&self.table, org_id).await? {
+            return Ok(None);
+        }
+        match target {
+            Target::MembershipRole(role) => Ok(Some(format!("m:{}", role.as_str()))),
+            Target::Role(role_id) => {
+                let item = self.table.get(role_key(org_id, *role_id)).await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+            Target::Client(client_id) => {
+                let Some(item) = self.table.get(client_key(client_id)).await? else {
+                    return Ok(None);
+                };
+                if item.opt_uuid("org_id")? != Some(org_id) {
+                    return Ok(None);
+                }
+                Ok(Some(entity_tag(&item)?))
+            }
+            Target::User(user_id) => {
+                if let Some(member) = self.table.get(member_key(org_id, *user_id)).await? {
+                    let invited_at = member.time("invited_at")?;
+                    return Ok(Some(format!("m:{}", invited_at.timestamp_micros())));
+                }
+                let item = self
+                    .table
+                    .get(service_account_key(org_id, *user_id))
+                    .await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+            Target::Group(group_id) => {
+                let item = self.table.get(group_key(org_id, *group_id)).await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+            Target::ClientScope(scope_id) => {
+                let item = self.table.get(scopes::scope_key(org_id, *scope_id)).await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+        }
     }
 }
 
@@ -217,6 +288,7 @@ fn role_item(org_id: Uuid, role: &KeycloakRole) -> Item {
         .with("name", role.name.as_str())
         .with_opt("description", role.description.as_deref())
         .with("attributes", &role.attributes)
+        .with("created_at", now())
 }
 
 fn role_from(item: &Item) -> Result<KeycloakRole, Error> {
@@ -328,6 +400,9 @@ impl DynamoKeycloakStore {
             let revision = current.revision()?;
             let mut item = role_item(org_id, &next);
             item = item.with(REVISION, revision + 1);
+            if let Some(created_at) = current.opt_time("created_at")? {
+                item = item.with("created_at", created_at);
+            }
             let owner = role.role_id.to_string();
             let org = org_id.to_string();
             let client = previous.client_id.as_deref().unwrap_or("");
@@ -376,6 +451,11 @@ impl DynamoKeycloakStore {
             let mut mappings = Vec::new();
             for item in query_org(&self.table, org_id, "KC#HOLD#").await? {
                 if item.uuid("role_id")? == role_id {
+                    mappings.push(item);
+                }
+            }
+            for item in query_org(&self.table, org_id, "KC#SCOPEMAP#").await? {
+                if item.opt_uuid("role_id")? == Some(role_id) {
                     mappings.push(item);
                 }
             }
@@ -525,9 +605,9 @@ impl DynamoKeycloakStore {
         let Some(holder_key) = holder_key(org_id, holder) else {
             return Ok(Vec::new());
         };
-        if live(self.table.get(holder_key).await?)?.is_none() {
+        let Some(holder_item) = live(self.table.get(holder_key).await?)? else {
             return Ok(Vec::new());
-        }
+        };
         let mappings = query_org(&self.table, org_id, &holder_prefix(holder)).await?;
         let mut roles = Vec::new();
         for mapping in mappings {
@@ -541,7 +621,21 @@ impl DynamoKeycloakStore {
                 roles.push(role_from(&role)?);
             }
         }
+        if !matches!(holder, RoleHolder::Group(_))
+            && holder_item.opt_bool("default_role")?.unwrap_or(true)
+        {
+            let default_id = hekatekey_identity::keycloak_default_roles::default_role_id(org_id);
+            if let Some(role) = in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, default_id)).await?,
+            )
+            .await?
+            {
+                roles.push(role_from(&role)?);
+            }
+        }
         roles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.role_id.cmp(&b.role_id)));
+        roles.dedup_by_key(|role| role.role_id);
         Ok(roles)
     }
 
@@ -578,7 +672,15 @@ impl DynamoKeycloakStore {
             bump(),
             Some(Expr::live()),
         );
-        tx.update(&self.table, holder_key, bump(), Some(Expr::live()));
+        let default_id = hekatekey_identity::keycloak_default_roles::default_role_id(org_id);
+        let holder_change = if role_id == default_id && !matches!(holder, RoleHolder::Group(_)) {
+            Expr::new("SET v = v + :one, default_role = :mapped")
+                .value(":one", 1)
+                .value(":mapped", mapped)
+        } else {
+            bump()
+        };
+        tx.update(&self.table, holder_key, holder_change, Some(Expr::live()));
         if mapped {
             let (kind, holder_id) = holder_parts(holder);
             let item = Item::new(mapping_key, "keycloak_role_mapping")
@@ -606,6 +708,25 @@ impl DynamoKeycloakStore {
                 && matches!(item.str("holder_kind")?, "user" | "service_account")
             {
                 members.push(item.uuid("holder_id")?);
+            }
+        }
+        if role_id == hekatekey_identity::keycloak_default_roles::default_role_id(org_id)
+            && in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, role_id)).await?,
+            )
+            .await?
+            .is_some()
+        {
+            for item in query_org(&self.table, org_id, "MEMBER#").await? {
+                if item.opt_bool("default_role")?.unwrap_or(true) {
+                    members.push(item.uuid("user_id")?);
+                }
+            }
+            for item in query_org(&self.table, org_id, "KC#SERVICE#").await? {
+                if item.opt_bool("default_role")?.unwrap_or(true) {
+                    members.push(item.uuid("user_id")?);
+                }
             }
         }
         members.sort_unstable();

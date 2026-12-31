@@ -149,8 +149,21 @@ fn api(e: crate::ApiError) -> Error {
     Error::bad_request(e.message())
 }
 
-/// Initialize an empty database. See the module doc comment.
+/// Initialize an empty database using [`PassphraseKeyProvider`]. See the module
+/// doc comment.
 pub async fn initialize(storage: &Storage, request: InitRequest) -> Result<InitResult, Error> {
+    let provider = PassphraseKeyProvider::new(&request.unseal_passphrase)?.with_params(request.kdf);
+    initialize_with_provider(storage, request, &provider).await
+}
+
+/// Initialize an empty database using an explicit root-key [`KeyProvider`]
+/// (for example [`hekatekey_identity::seal::HybridMlKem768KeyProvider`] or
+/// [`PassphraseKeyProvider`]).
+pub async fn initialize_with_provider(
+    storage: &Storage,
+    request: InitRequest,
+    provider: &dyn KeyProvider,
+) -> Result<InitResult, Error> {
     let installer = &storage.installer;
     installer.migrate().await?;
     // Checked up front too, so a second run neither prompts for nor hashes
@@ -176,7 +189,6 @@ pub async fn initialize(storage: &Storage, request: InitRequest) -> Result<InitR
     }
     let settings_document =
         serde_json::to_value(&settings).map_err(|e| Error::Internal(e.to_string()))?;
-    let provider = PassphraseKeyProvider::new(&request.unseal_passphrase)?.with_params(request.kdf);
     let org_id = request.organization_id.unwrap_or_else(Uuid::now_v7);
     let effective = settings.to_effective();
     let plan = plan(

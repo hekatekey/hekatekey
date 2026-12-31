@@ -77,9 +77,10 @@ use super::saml_key;
 use super::scim::doc_email_lower;
 use super::settings;
 use super::{
-    AUTHZ_SERVERS, CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES,
-    KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
-    PLATFORM_ADMINS, SAML_REALM_KEYS, SAML_SERVICE_PROVIDERS, SCIM_USERS, SCOPE_MAPPINGS,
+    AUTHZ_SERVERS, BROKER_LINKS, CREDENTIALS, GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS,
+    KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA,
+    OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_IDENTITY_PROVIDERS,
+    SAML_LINKS, SAML_REALM_KEYS, SAML_SERVICE_PROVIDERS, SCIM_USERS, SCOPE_MAPPINGS,
     SERVICE_ACCOUNTS, SETTINGS, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
@@ -2190,6 +2191,21 @@ async fn write_user(
         keycloak::put_role_mapping_in_tx(tx, org_id, RoleHolder::User(user_id), role_id).await?;
     }
 
+    // Federated identity links.
+    let strict = ctx.run.new_realm.is_some() || ctx.run.partial.is_some();
+    for fed in &user.federated_identities {
+        write_federated_identity(
+            tx,
+            org_id,
+            user_id,
+            &user.username,
+            fed,
+            strict,
+            ctx.summary,
+        )
+        .await?;
+    }
+
     // Directory link (only for freshly created accounts).
     let Some(entry) = user.directory.as_ref().filter(|_| created) else {
         return Ok(Some(user_id));
@@ -2509,6 +2525,112 @@ async fn write_role_composites(
     Ok(())
 }
 
+/// Link `user_id` to an OIDC or SAML identity provider in `org_id`.
+async fn write_federated_identity(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+    username: &str,
+    fed: &hekatekey_identity::keycloak_import::PlannedFederatedIdentity,
+    strict: bool,
+    summary: &mut ImportSummary,
+) -> Result<(), TxError> {
+    let subject = format!("user:{username}");
+    let alias_lower = fed.identity_provider.to_lowercase();
+    let org_b = uuid(org_id);
+    let oidc_providers = tx
+        .list(IDENTITY_PROVIDERS, doc! { "org_id": &org_b })
+        .await?;
+    let found_oidc = oidc_providers.into_iter().find(|d| {
+        d.opt_text("alias")
+            .ok()
+            .flatten()
+            .is_some_and(|a| a.to_lowercase() == alias_lower)
+    });
+    let (collection, provider) = match found_oidc {
+        Some(doc) => (BROKER_LINKS, doc),
+        None => {
+            let saml_providers = tx
+                .list(SAML_IDENTITY_PROVIDERS, doc! { "org_id": &org_b })
+                .await?;
+            let found_saml = saml_providers.into_iter().find(|d| {
+                d.opt_text("alias")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| a.to_lowercase() == alias_lower)
+            });
+            match found_saml {
+                Some(doc) => (SAML_LINKS, doc),
+                None => {
+                    let severity = if strict {
+                        Severity::Error
+                    } else {
+                        Severity::Unmapped
+                    };
+                    finding(
+                        summary,
+                        severity,
+                        subject,
+                        format!(
+                            "federated identity provider {:?} is not in the realm",
+                            fed.identity_provider
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let provider_id = provider.uuid("_id")?;
+    let epoch = provider.uuid("epoch")?;
+    let name = broker::link_name(epoch, &fed.user_id);
+    if let Some(existing) = tx.find(collection, doc! { "_id": &name }).await? {
+        let existing_user = existing.uuid("user_id")?;
+        if existing_user != user_id {
+            finding(
+                summary,
+                if strict {
+                    Severity::Error
+                } else {
+                    Severity::Skipped
+                },
+                subject,
+                format!(
+                    "federated identity on provider {:?} is already linked to another user",
+                    fed.identity_provider
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let already = tx
+        .find(
+            collection,
+            doc! {
+                "org_id": &org_b,
+                "user_id": uuid(user_id),
+                "provider_id": uuid(provider_id),
+            },
+        )
+        .await?;
+    if already.is_some() {
+        return Ok(());
+    }
+    let document = doc! {
+        "_id": &name,
+        "link_id": uuid(Uuid::now_v7()),
+        "user_id": uuid(user_id),
+        "org_id": &org_b,
+        "provider_id": uuid(provider_id),
+        "epoch": uuid(epoch),
+        "external_subject": &fed.user_id,
+        "external_email": fed.user_name.as_deref(),
+        "linked_at": micros(now()),
+    };
+    tx.insert_missing(collection, document).await?;
+    Ok(())
+}
+
 async fn write_groups<'p>(
     tx: &mut Tx,
     org_id: Uuid,
@@ -2531,32 +2653,36 @@ async fn write_groups<'p>(
         };
         let existing = tx.find(GROUPS, filter).await?;
         let encoded_attrs = json(&group.attributes)?;
+        let description = group.description.as_deref().filter(|d| !d.is_empty());
         let group_id = match existing {
             Some(doc) => {
                 let id = doc.uuid("_id")?;
-                tx.update(
-                    GROUPS,
-                    uuid(id),
-                    doc! { "$set": { "attributes": &encoded_attrs } },
-                )
-                .await?;
+                let update = match description {
+                    Some(desc) => {
+                        doc! { "$set": { "attributes": &encoded_attrs, "description": desc } }
+                    }
+                    None => {
+                        doc! { "$set": { "attributes": &encoded_attrs }, "$unset": { "description": "" } }
+                    }
+                };
+                tx.update(GROUPS, uuid(id), update).await?;
                 id
             }
             None => {
                 let id = Uuid::now_v7();
-                tx.insert_missing(
-                    GROUPS,
-                    doc! {
-                        "_id": uuid(id),
-                        "org_id": uuid(org_id),
-                        "name": &group.name,
-                        "parent_group_id": parent.map(uuid),
-                        "attributes": &encoded_attrs,
-                        "instance_id": uuid(Uuid::new_v4()),
-                        "created_at": micros(now()),
-                    },
-                )
-                .await?;
+                let mut document = doc! {
+                    "_id": uuid(id),
+                    "org_id": uuid(org_id),
+                    "name": &group.name,
+                    "parent_group_id": parent.map(uuid),
+                    "attributes": &encoded_attrs,
+                    "instance_id": uuid(Uuid::new_v4()),
+                    "created_at": micros(now()),
+                };
+                if let Some(desc) = description {
+                    document.insert("description", desc);
+                }
+                tx.insert_missing(GROUPS, document).await?;
                 id
             }
         };

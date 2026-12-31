@@ -402,6 +402,9 @@ impl Outbound {
     /// The addresses of a host another party chose, resolved once; refused
     /// when any of them is not permitted.
     async fn permitted(&self, host: &str) -> Result<Vec<SocketAddr>, OutboundError> {
+        if self.config.private_hosts.is_blocked_name(host) {
+            return Err(OutboundError::ForbiddenAddress);
+        }
         let addrs = lookup(host).await.ok_or(OutboundError::Resolve)?;
         let allowed = &self.config.private_hosts;
         match addrs.iter().all(|addr| allowed.permits(host, addr.ip())) {
@@ -464,7 +467,7 @@ impl Outbound {
         }
         let (host, literal) = host_of(url).ok_or(OutboundError::NotHttps)?;
         let allowed = &self.config.private_hosts;
-        if literal.is_some_and(|ip| !allowed.permits(&host, ip)) {
+        if allowed.is_blocked_name(&host) || literal.is_some_and(|ip| !allowed.permits(&host, ip)) {
             return Err(OutboundError::ForbiddenAddress);
         }
         let Some(client) = self.proxied_client(&host) else {

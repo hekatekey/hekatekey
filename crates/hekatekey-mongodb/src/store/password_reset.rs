@@ -87,7 +87,7 @@ impl MongoPasswordResetStore {
 
 #[async_trait]
 impl PasswordResetStore for MongoPasswordResetStore {
-    #[tracing::instrument(skip(self, token_hash, ttl), fields(%user_id))]
+    #[tracing::instrument(skip(self, email, token_hash, ttl), fields(%user_id))]
     async fn create_password_reset(
         &self,
         user_id: Uuid,

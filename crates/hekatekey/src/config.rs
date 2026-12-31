@@ -38,10 +38,14 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use hekatekey_identity::seal::{
+    HybridMlKem768KeyProvider, KeyProvider, MlKem768Keypair, PassphraseKeyProvider,
+};
 use hekatekey_identity::ssrf::PrivateHosts;
 use hekatekey_server::outbound::{load_trusted_cas, Outbound, OutboundConfig, ProxyMappings};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 /// The default local configuration file.
 pub const CONFIG_FILE: &str = "hekatekey.toml";
@@ -468,6 +472,41 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("reading the {what} file {}: {e}", path.display()))?;
     Ok(raw.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// Read a secret file into a zeroizing buffer (stripping trailing line endings).
+pub fn read_secret_file_zeroizing(path: &Path, what: &str) -> Result<Zeroizing<String>, String> {
+    let raw = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("reading the {what} file {}: {e}", path.display()))?,
+    );
+    Ok(Zeroizing::new(
+        raw.trim_end_matches(['\n', '\r']).to_string(),
+    ))
+}
+
+/// Construct a root-key [`KeyProvider`] from a passphrase file and optional
+/// ML-KEM-768 seed file. When `ml_kem_seed_file` is supplied, uses the
+/// post-quantum [`HybridMlKem768KeyProvider`]; otherwise uses
+/// [`PassphraseKeyProvider`].
+pub fn unseal_provider_from_files(
+    passphrase_file: &Path,
+    ml_kem_seed_file: Option<&Path>,
+) -> Result<Box<dyn KeyProvider>, String> {
+    let passphrase = read_secret_file_zeroizing(passphrase_file, "unseal passphrase")?;
+    match ml_kem_seed_file {
+        Some(seed_path) => {
+            let seed_raw = read_secret_file_zeroizing(seed_path, "ML-KEM-768 seed")?;
+            let keypair = MlKem768Keypair::from_seed_str(&seed_raw).map_err(|e| e.to_string())?;
+            let provider = HybridMlKem768KeyProvider::new(passphrase.as_str(), keypair)
+                .map_err(|e| e.to_string())?;
+            Ok(Box::new(provider))
+        }
+        None => {
+            let provider = PassphraseKeyProvider::new(&passphrase).map_err(|e| e.to_string())?;
+            Ok(Box::new(provider))
+        }
+    }
 }
 
 #[cfg(test)]

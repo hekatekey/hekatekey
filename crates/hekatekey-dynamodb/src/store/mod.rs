@@ -27,50 +27,71 @@ macro_rules! store {
 }
 
 mod admin;
-mod agent;
+pub(crate) mod agent;
 mod audit;
 pub(crate) mod authorization;
+mod authorization_services;
+mod broker;
 pub(crate) mod client;
 mod credential;
 mod diagnostics;
 mod federation;
 mod grant;
 pub(crate) mod group;
+mod install;
 pub(crate) mod invitation;
 mod keycloak;
+mod keycloak_import;
 mod lockout;
+mod logout;
 pub(crate) mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
+mod oidc;
 pub(crate) mod org;
 mod owners;
 mod par;
-mod password_reset;
+pub(crate) mod password_reset;
 mod provision;
 mod rate_limit;
 pub(crate) mod refresh;
 pub(crate) mod registration;
 mod replay;
+mod saml;
+mod scim;
 pub(crate) mod session;
+mod settings;
 mod signing_key;
+mod ssf;
 mod token_binding;
+mod ui;
+mod webauthn;
 
 pub use admin::DynamoAdminStore;
 pub use agent::DynamoAgentStore;
 pub use audit::DynamoAuditStore;
 pub use authorization::DynamoAuthorizationStore;
+pub use authorization_services::DynamoAuthorizationServicesStore;
+pub use broker::{
+    DynamoBrokerIdentityStore, DynamoBrokerStateStore, DynamoBrokerTokenStore,
+    DynamoIdentityProviderStore,
+};
 pub use client::DynamoClientStore;
 pub use credential::DynamoCredentialStore;
 pub use diagnostics::{DynamoDiagnostics, DynamoPruner};
 pub use federation::{DynamoFederatedIdentityStore, DynamoSubjectSaltStore};
 pub use grant::{DynamoBackchannelStore, DynamoDeviceAuthorizationStore};
 pub use group::DynamoGroupStore;
+pub use install::DynamoInstaller;
 pub use invitation::DynamoInvitationStore;
 pub use keycloak::DynamoKeycloakStore;
+pub use keycloak_import::DynamoKeycloakImporter;
 pub use lockout::DynamoLockoutStore;
+pub use logout::DynamoLogoutStore;
 pub use mfa::DynamoMfaStore;
 pub use mfa_challenge::DynamoMfaChallengeStore;
 pub use oauth_client::DynamoOAuthClientStore;
+pub use oidc::DynamoOidcStore;
 pub use org::DynamoOrganizationStore;
 pub use par::DynamoPushedRequestStore;
 pub use password_reset::DynamoPasswordResetStore;
@@ -79,9 +100,15 @@ pub use rate_limit::DynamoRateLimitStore;
 pub use refresh::DynamoRefreshTokenStore;
 pub use registration::DynamoInitialAccessTokenStore;
 pub use replay::DynamoJwtReplayStore;
+pub use saml::DynamoSamlStore;
+pub use scim::DynamoScimStore;
 pub use session::DynamoSessionStore;
+pub use settings::{DynamoSealStore, DynamoSettingsStore};
 pub use signing_key::DynamoSigningKeyStore;
+pub use ssf::{DynamoSecurityEventSink, DynamoSsfStore};
 pub use token_binding::DynamoTokenBindingStore;
+pub use ui::DynamoUiStore;
+pub use webauthn::DynamoWebAuthnStore;
 
 /// How many times a read-decide-write is tried when others keep changing
 /// the item in between. Each round at least one of them succeeds.

@@ -6,14 +6,20 @@ use std::io::{BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use hekatekey_identity::seal::PassphraseKdfParams;
+use hekatekey_identity::seal::{
+    HybridMlKem768KeyProvider, KeyProvider, MlKem768Keypair, PassphraseKdfParams,
+    PassphraseKeyProvider,
+};
 use hekatekey_server::setup::{self, InitRequest, InitResult};
 use serde::Deserialize;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::backend;
-use crate::cli::InitArgs;
-use crate::config::{database_url, parse_json, parse_toml, read_secret_file};
+use crate::cli::{InitArgs, RootKeyProviderArg};
+use crate::config::{
+    database_url, parse_json, parse_toml, read_secret_file, read_secret_file_zeroizing,
+};
 
 /// Exit status of `hekatekey init` when the database was already
 /// initialized (nothing was changed).
@@ -31,6 +37,10 @@ struct Seed {
     /// Relative to the seed file.
     #[serde(default)]
     unseal_passphrase_file: Option<PathBuf>,
+    /// Optional 64-byte ML-KEM-768 private seed file (relative to the seed
+    /// file) for post-quantum hybrid root-key sealing.
+    #[serde(default)]
+    unseal_ml_kem_seed_file: Option<PathBuf>,
     /// More organizations.
     #[serde(default)]
     organizations: Vec<SeedOrganization>,
@@ -253,11 +263,14 @@ fn request_from_seed(
     path: &Path,
     seed: Seed,
     passphrase_flag: Option<&Path>,
-) -> Result<InitRequest, String> {
+    ml_kem_seed_flag: Option<&Path>,
+) -> Result<(InitRequest, Option<Zeroizing<String>>), String> {
     let password = seed.operator.password(path, "[operator]")?;
     let passphrase = match (passphrase_flag, &seed.unseal_passphrase_file) {
-        (Some(file), _) => read_secret_file(file, "unseal passphrase")?,
-        (None, Some(file)) => read_secret_file(&relative_to(path, file), "unseal passphrase")?,
+        (Some(file), _) => read_secret_file_zeroizing(file, "unseal passphrase")?,
+        (None, Some(file)) => {
+            read_secret_file_zeroizing(&relative_to(path, file), "unseal passphrase")?
+        }
         (None, None) => {
             if !std::io::stdin().is_terminal() {
                 return Err(
@@ -266,8 +279,16 @@ fn request_from_seed(
                         .to_string(),
                 );
             }
-            prompt_secret_twice("Unseal passphrase")?
+            Zeroizing::new(prompt_secret_twice("Unseal passphrase")?)
         }
+    };
+    let ml_kem_seed = match (ml_kem_seed_flag, &seed.unseal_ml_kem_seed_file) {
+        (Some(file), _) => Some(read_secret_file_zeroizing(file, "ML-KEM-768 seed")?),
+        (None, Some(file)) => Some(read_secret_file_zeroizing(
+            &relative_to(path, file),
+            "ML-KEM-768 seed",
+        )?),
+        (None, None) => None,
     };
     let provisioning = provisioning(
         path,
@@ -277,17 +298,58 @@ fn request_from_seed(
         seed.resources,
         seed.clients,
     )?;
-    Ok(InitRequest {
-        operator_email: seed.operator.email,
-        operator_password: password,
-        operator_display_name: seed.operator.display_name,
-        organization_name: seed.organization.name,
-        organization_id: seed.organization.id,
-        settings: seed.settings.unwrap_or_else(|| serde_json::json!({})),
-        unseal_passphrase: passphrase,
-        kdf: PassphraseKdfParams::default(),
-        provisioning,
-    })
+    Ok((
+        InitRequest {
+            operator_email: seed.operator.email,
+            operator_password: password,
+            operator_display_name: seed.operator.display_name,
+            organization_name: seed.organization.name,
+            organization_id: seed.organization.id,
+            settings: seed.settings.unwrap_or_else(|| serde_json::json!({})),
+            unseal_passphrase: passphrase.to_string(),
+            kdf: PassphraseKdfParams::default(),
+            provisioning,
+        },
+        ml_kem_seed,
+    ))
+}
+
+fn build_init_provider(
+    kind: Option<RootKeyProviderArg>,
+    passphrase: &str,
+    ml_kem_seed: Option<&Zeroizing<String>>,
+) -> Result<Box<dyn KeyProvider>, String> {
+    let resolved = match (kind, ml_kem_seed.is_some()) {
+        (Some(explicit), _) => explicit,
+        (None, true) => RootKeyProviderArg::HybridMlKem768,
+        (None, false) => RootKeyProviderArg::Passphrase,
+    };
+    match resolved {
+        RootKeyProviderArg::Passphrase => {
+            if ml_kem_seed.is_some() {
+                return Err(
+                    "`--root-key-provider passphrase` cannot be combined with an ML-KEM-768 seed file; \
+                     use `--root-key-provider hybrid-ml-kem-768`"
+                        .to_string(),
+                );
+            }
+            let provider = PassphraseKeyProvider::new(passphrase).map_err(|e| e.to_string())?;
+            Ok(Box::new(provider))
+        }
+        RootKeyProviderArg::HybridMlKem768 => {
+            let Some(seed_raw) = ml_kem_seed else {
+                return Err(
+                    "`--root-key-provider hybrid-ml-kem-768` requires `--unseal-ml-kem-seed-file` \
+                     (or `unseal_ml_kem_seed_file` in the seed)"
+                        .to_string(),
+                );
+            };
+            let keypair = MlKem768Keypair::from_seed_str(seed_raw).map_err(|e| e.to_string())?;
+            let provider =
+                HybridMlKem768KeyProvider::new(passphrase, keypair).map_err(|e| e.to_string())?;
+            Ok(Box::new(provider))
+        }
+    }
 }
 
 fn request_interactively(passphrase_flag: Option<&Path>) -> Result<InitRequest, String> {
@@ -335,6 +397,13 @@ pub async fn init(args: InitArgs) -> Result<ExitCode, String> {
     let (config_path, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
     let outbound = config.outbound.build(config_path.as_deref())?;
+    if args.create_table
+        && url
+            .split_once("://")
+            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("dynamodb"))
+    {
+        backend::ensure_dynamodb_table(&url).await?;
+    }
     let storage = backend::open(&url, 2, &outbound).await?;
     // Checked before asking anything, so a second run does not prompt.
     if storage
@@ -349,16 +418,34 @@ pub async fn init(args: InitArgs) -> Result<ExitCode, String> {
         );
         return Ok(ExitCode::from(EXIT_ALREADY_INITIALIZED));
     }
-    let request = match &args.seed {
+    let (request, ml_kem_seed) = match &args.seed {
         Some(path) => {
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("reading {}: {e}", path.display()))?;
             let seed = parse_seed(path, &raw)?;
-            request_from_seed(path, seed, args.unseal_passphrase_file.as_deref())?
+            request_from_seed(
+                path,
+                seed,
+                args.unseal_passphrase_file.as_deref(),
+                args.unseal_ml_kem_seed_file.as_deref(),
+            )?
         }
-        None => request_interactively(args.unseal_passphrase_file.as_deref())?,
+        None => {
+            let req = request_interactively(args.unseal_passphrase_file.as_deref())?;
+            let seed = args
+                .unseal_ml_kem_seed_file
+                .as_deref()
+                .map(|p| read_secret_file_zeroizing(p, "ML-KEM-768 seed"))
+                .transpose()?;
+            (req, seed)
+        }
     };
-    match setup::initialize(&storage, request).await {
+    let provider = build_init_provider(
+        args.root_key_provider,
+        &request.unseal_passphrase,
+        ml_kem_seed.as_ref(),
+    )?;
+    match setup::initialize_with_provider(&storage, request, provider.as_ref()).await {
         Ok(InitResult::Initialized {
             operator_id,
             org_id,
@@ -472,7 +559,9 @@ mod tests {
             "#,
         )
         .unwrap();
-        let request = request_from_seed(&path, seed, Some(&dir.join("victor.txt"))).unwrap();
+        let (request, ml_kem_seed) =
+            request_from_seed(&path, seed, Some(&dir.join("victor.txt")), None).unwrap();
+        assert!(ml_kem_seed.is_none());
         let provisioning = &request.provisioning;
         assert_eq!(provisioning.first_organization_members.len(), 1);
         assert_eq!(provisioning.organizations[0].members[0].role, "owner");
@@ -502,7 +591,7 @@ mod tests {
             r#"{ "operator": { "email": "a@b.co" }, "organization": { "name": "X" } }"#,
         )
         .unwrap();
-        let error = request_from_seed(Path::new("seed.json"), seed, None)
+        let error = request_from_seed(Path::new("seed.json"), seed, None, None)
             .err()
             .unwrap();
         assert!(error.contains("exactly one"), "{error}");
@@ -516,5 +605,45 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{seed:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn hybrid_ml_kem_768_init_provider_builds_and_validates() {
+        let kp = MlKem768Keypair::generate();
+        let hex_seed = kp.seed_hex();
+        let provider = build_init_provider(
+            Some(RootKeyProviderArg::HybridMlKem768),
+            "correct horse battery staple",
+            Some(&hex_seed),
+        )
+        .unwrap();
+        assert_eq!(
+            provider.kind(),
+            hekatekey_identity::seal::HYBRID_ML_KEM_768_PROVIDER
+        );
+
+        // Implicit hybrid selection when seed is provided without explicit flag.
+        let implicit =
+            build_init_provider(None, "correct horse battery staple", Some(&hex_seed)).unwrap();
+        assert_eq!(
+            implicit.kind(),
+            hekatekey_identity::seal::HYBRID_ML_KEM_768_PROVIDER
+        );
+
+        // Missing seed with explicit hybrid flag is refused.
+        assert!(build_init_provider(
+            Some(RootKeyProviderArg::HybridMlKem768),
+            "correct horse battery staple",
+            None
+        )
+        .is_err());
+
+        // Explicit passphrase combined with seed is refused.
+        assert!(build_init_provider(
+            Some(RootKeyProviderArg::Passphrase),
+            "correct horse battery staple",
+            Some(&hex_seed)
+        )
+        .is_err());
     }
 }

@@ -461,7 +461,8 @@ impl BackchannelStore for FirestoreBackchannelStore {
     }
 
     /// Each is claimed by one conditional update, so by one caller. One whose
-    /// organization or account is gone is claimed too, and not returned.
+    /// organization or account is gone is deleted and skipped so stale heads
+    /// cannot starve live deliveries.
     #[tracing::instrument(skip(self))]
     async fn claim_pending_deliveries(
         &self,
@@ -470,6 +471,11 @@ impl BackchannelStore for FirestoreBackchannelStore {
         lease: Duration,
         only_approval: Option<Uuid>,
     ) -> Result<Vec<BackchannelDelivery>, Error> {
+        let target = limit as usize;
+        if target == 0 {
+            return Ok(Vec::new());
+        }
+        let max_attempts = target.saturating_mul(10).max(50);
         let at = micros(now);
         let mut due = doc! {
             "delivery_status": PENDING,
@@ -484,9 +490,13 @@ impl BackchannelStore for FirestoreBackchannelStore {
         if let Some(approval_id) = only_approval {
             due.insert("approval_id", uuid(approval_id));
         }
-        let leased = doc! { "$set": { "delivery_leased_until": micros(now + lease) } };
-        let mut claimed = Vec::new();
-        for _ in 0..limit {
+        let lease_until = micros(now + lease.max(Duration::microseconds(1)));
+        let leased = doc! { "$set": { "delivery_leased_until": lease_until } };
+        let mut seen = std::collections::HashSet::with_capacity(target);
+        let mut claimed = Vec::with_capacity(target);
+        let mut attempts = 0;
+        while claimed.len() < target && attempts < max_attempts {
+            attempts += 1;
             let found = self
                 .db
                 .collection::<Document>(BACKCHANNEL_REQUESTS)
@@ -496,11 +506,22 @@ impl BackchannelStore for FirestoreBackchannelStore {
                 .await
                 .map_err(db_error)?;
             let Some(found) = found else { break };
+            let doc_id = found.get("_id").cloned();
             if let Some(found) = live(&self.db, Some(found)).await? {
+                let request = request_from(&found)?;
+                if !seen.insert(request.approval_id) {
+                    break;
+                }
                 claimed.push(BackchannelDelivery {
-                    request: request_from(&found)?,
+                    request,
                     attempts: found.count("delivery_attempts")?,
                 });
+            } else if let Some(doc_id) = doc_id {
+                let _ = self
+                    .db
+                    .collection::<Document>(BACKCHANNEL_REQUESTS)
+                    .delete_one(doc! { "_id": doc_id })
+                    .await;
             }
         }
         Ok(claimed)

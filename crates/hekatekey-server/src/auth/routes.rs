@@ -1015,7 +1015,14 @@ pub async fn logout(
     let auth = &state;
     let mut session_org = None;
     if let Some(session_id) = cookie_session_id(&headers) {
-        let session = auth.sessions.get_session(session_id).await.ok();
+        let session = match auth.sessions.get_session(session_id).await {
+            Ok(session) => Some(session),
+            Err(hekatekey_core::Error::NotFound { .. }) => None,
+            Err(e) => {
+                tracing::error!(error = %e, "loading the session during logout");
+                return platform("loading the session", e).into_response();
+            }
+        };
         session_org = session.as_ref().map(|s| s.org_id);
         match auth.sessions.revoke_session(session_id).await {
             Ok(()) => {
@@ -1037,7 +1044,13 @@ pub async fn logout(
                     .await;
                 }
             }
-            Err(e) => tracing::debug!(error = %e, "logout of an unknown session"),
+            Err(hekatekey_core::Error::NotFound { .. }) => {
+                tracing::debug!("logout of an unknown session");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "revoking the session during logout");
+                return platform("revoking the session", e).into_response();
+            }
         }
     }
     let config = match auth.global_settings().await {
@@ -2024,7 +2037,11 @@ pub async fn accept_invitation(
     if invitation_state(&invitation, Utc::now()) != InvitationState::Pending {
         return Err(bad_request("this invitation is no longer valid"));
     }
-    let existing = auth.orgs.get_user_by_email(&invitation.email).await.ok();
+    let existing = match auth.orgs.get_user_by_email(&invitation.email).await {
+        Ok(user) => Some(user),
+        Err(hekatekey_core::Error::NotFound { .. }) => None,
+        Err(e) => return Err(platform("looking up the invited account", e)),
+    };
 
     let lifetimes = &auth.org_settings(invitation.org_id).await?.tokens.sessions;
     let (user_id, signed_in_by) = match (signed_in, existing) {

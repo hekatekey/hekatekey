@@ -2,6 +2,8 @@
 //! Both are polled by a client while a user decides, so they share how a
 //! poll, a decision and the one use of an approval are written.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
@@ -21,7 +23,7 @@ use super::{
 };
 use crate::item::Item;
 use crate::key::Key;
-use crate::table::Table;
+use crate::table::{Range, Table};
 use crate::tx::{backoff, Expr, Tx, TxError};
 
 /// How long a decided or expired request is kept, so that a late poll still
@@ -255,7 +257,43 @@ store! {
 /// The most pending requests a user is shown.
 const MAX_PENDING: usize = 100;
 
+/// Maximum pointer rows scanned per `pending_for_user` call.
+const MAX_PENDING_SCAN: usize = 500;
+
+/// Maximum delivery pointer rows scanned per `claim_pending_deliveries` call.
+const MAX_DELIVERY_SCAN: usize = 500;
+
+/// Page size for bounded partition scans.
+const SCAN_PAGE: i32 = 100;
+
 const CIBA_DELIVERY_PK: &str = "CIBADELIVERY#PENDING";
+const CIBA_USER_END: &str = "CIBA#~";
+const DELIVERY_START: &str = "!";
+const DELIVERY_END: &str = "~";
+
+/// Batch-check which organizations in `org_ids` are still live, deduplicating
+/// repeated IDs into a single `BatchGetItem` round-trip.
+async fn live_org_ids(
+    table: &Table,
+    org_ids: impl IntoIterator<Item = Uuid>,
+) -> Result<HashSet<Uuid>, Error> {
+    let unique: Vec<Uuid> = org_ids
+        .into_iter()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let keys: Vec<Key> = unique.iter().map(|id| org_key(*id)).collect();
+    let mut live_ids = HashSet::with_capacity(unique.len());
+    for (id, org) in unique.into_iter().zip(table.get_many(&keys).await?) {
+        if live(org)?.is_some() {
+            live_ids.insert(id);
+        }
+    }
+    Ok(live_ids)
+}
 
 fn ciba_key(auth_req_id_hash: &str) -> Key {
     Key::meta(format!("CIBA#{auth_req_id_hash}"))
@@ -424,26 +462,46 @@ impl BackchannelStore for DynamoBackchannelStore {
         user_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Vec<BackchannelRequest>, Error> {
+        let pk = user_pk(user_id);
+        let range = Range {
+            index: None,
+            partition: &pk,
+            from: "CIBA#",
+            to: CIBA_USER_END,
+            newest_first: true,
+            page: SCAN_PAGE,
+        };
         let mut keys = Vec::new();
-        for pointer in self.table.query(&user_pk(user_id), "CIBA#").await? {
-            if pointer.time("expires_at")? > now {
-                keys.push(ciba_key(pointer.str("auth_req_id_hash")?));
+        let mut scanned = 0usize;
+        let mut start = None;
+        loop {
+            let (page, next) = self.table.range(&range, start).await?;
+            for pointer in page {
+                scanned += 1;
+                if pointer.time("expires_at")? > now {
+                    keys.push(ciba_key(pointer.str("auth_req_id_hash")?));
+                }
+                if scanned >= MAX_PENDING_SCAN || keys.len() >= MAX_PENDING_SCAN {
+                    break;
+                }
             }
+            if next.is_none() || scanned >= MAX_PENDING_SCAN || keys.len() >= MAX_PENDING_SCAN {
+                break;
+            }
+            start = next;
         }
         let mut pending = Vec::new();
         for item in self.table.get_many(&keys).await?.iter().flatten() {
             let request = backchannel_from(item)?;
-            if request.status == BackchannelStatus::Pending {
+            if request.status == BackchannelStatus::Pending && request.expires_at > now {
                 pending.push(request);
             }
         }
-        let orgs: Vec<Key> = pending.iter().map(|r| org_key(r.org_id)).collect();
-        let mut current = Vec::with_capacity(pending.len());
-        for (request, org) in pending.into_iter().zip(self.table.get_many(&orgs).await?) {
-            if live(org)?.is_some() {
-                current.push(request);
-            }
-        }
+        let live_orgs = live_org_ids(&self.table, pending.iter().map(|r| r.org_id)).await?;
+        let mut current: Vec<BackchannelRequest> = pending
+            .into_iter()
+            .filter(|r| live_orgs.contains(&r.org_id))
+            .collect();
         current.sort_by_key(|r| std::cmp::Reverse((r.created_at, r.approval_id)));
         current.truncate(MAX_PENDING);
         Ok(current)
@@ -496,6 +554,7 @@ impl BackchannelStore for DynamoBackchannelStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let effective_lease = lease.max(Duration::microseconds(1));
         let mut stale_pointers = Vec::new();
         let items: Vec<Option<Item>> = if let Some(approval_id) = only_approval {
             match self.key_of_approval(approval_id).await? {
@@ -503,14 +562,38 @@ impl BackchannelStore for DynamoBackchannelStore {
                 None => return Ok(Vec::new()),
             }
         } else {
+            let scan_cap = (limit as usize)
+                .saturating_mul(4)
+                .clamp(SCAN_PAGE as usize, MAX_DELIVERY_SCAN);
+            let range = Range {
+                index: None,
+                partition: CIBA_DELIVERY_PK,
+                from: DELIVERY_START,
+                to: DELIVERY_END,
+                newest_first: false,
+                page: SCAN_PAGE,
+            };
             let mut keys = Vec::new();
-            for pointer in self.table.query(CIBA_DELIVERY_PK, "").await? {
-                let hash = pointer.str("auth_req_id_hash")?;
-                if pointer.time("expires_at")? <= now {
-                    stale_pointers.push(delivery_pointer_key(hash));
-                } else {
-                    keys.push(ciba_key(hash));
+            let mut scanned = 0usize;
+            let mut start = None;
+            loop {
+                let (page, next) = self.table.range(&range, start).await?;
+                for pointer in page {
+                    scanned += 1;
+                    let hash = pointer.str("auth_req_id_hash")?;
+                    if pointer.time("expires_at")? <= now {
+                        stale_pointers.push(delivery_pointer_key(hash));
+                    } else {
+                        keys.push(ciba_key(hash));
+                    }
+                    if scanned >= scan_cap {
+                        break;
+                    }
                 }
+                if next.is_none() || scanned >= scan_cap {
+                    break;
+                }
+                start = next;
             }
             if keys.is_empty() {
                 if !stale_pointers.is_empty() {
@@ -521,13 +604,25 @@ impl BackchannelStore for DynamoBackchannelStore {
             self.table.get_many(&keys).await?
         };
 
+        let fetched: Vec<Item> = items.into_iter().flatten().collect();
+        let mut org_ids = Vec::with_capacity(fetched.len());
+        for item in &fetched {
+            if let Some(org_id) = item.opt_uuid("org_id")? {
+                org_ids.push(org_id);
+            }
+        }
+        let live_orgs = live_org_ids(&self.table, org_ids).await?;
+
         let mut candidates: Vec<(DateTime<Utc>, BackchannelRequest, u32)> = Vec::new();
-        for item in items.into_iter().flatten() {
+        for item in fetched {
             let hash = item.str("auth_req_id_hash")?.to_string();
-            let Some(item) = in_live_org(&self.table, Some(item)).await? else {
+            let org_live = item
+                .opt_uuid("org_id")?
+                .is_none_or(|id| live_orgs.contains(&id));
+            if !org_live {
                 stale_pointers.push(delivery_pointer_key(&hash));
                 continue;
-            };
+            }
             let request = backchannel_from(&item)?;
             let is_pending_delivery = item.opt_str("delivery_status")? == Some("pending");
             let eligible_status = matches!(
@@ -556,8 +651,8 @@ impl BackchannelStore for DynamoBackchannelStore {
             if claimed.len() >= limit as usize {
                 break;
             }
-            let lease_update =
-                Expr::new("SET delivery_leased_until = :lease").value(":lease", now + lease);
+            let lease_update = Expr::new("SET delivery_leased_until = :lease")
+                .value(":lease", now + effective_lease);
             let condition = Expr::new(
                 "delivery_status = :pending AND expires_at > :now \
                  AND delivery_next_attempt_at <= :now \

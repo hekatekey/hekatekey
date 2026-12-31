@@ -4,14 +4,18 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
+    GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::storage::OAuthClientStorage;
 use uuid::Uuid;
 
 use super::agent::agent_key;
+use super::authorization_services;
+use super::keycloak::delete_client_service_account;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
     from_json, get_array, in_live_org, lost_race, now, org_key, org_pk, query_org, time_key,
@@ -37,6 +41,10 @@ fn client_pk(client_id: &str) -> String {
 }
 pub(crate) fn client_key(client_id: &str) -> Key {
     Key::meta(client_pk(client_id))
+}
+/// The OIDC client policy (`web_origins`, `first_party`, lifetimes).
+pub(crate) fn policy_key(client_id: &str) -> Key {
+    Key::new(client_pk(client_id), "POLICY")
 }
 fn secret_key(client_id: &str) -> Key {
     Key::new(client_pk(client_id), "SECRET")
@@ -127,6 +135,7 @@ pub(crate) async fn delete_client(
             }
         }
         let mut tx = Tx::new();
+        authorization_services::delete_with_client(table, client_id, &mut tx).await?;
         // Whatever else is deleted here was read before; if it changed since,
         // one of these conditions fails.
         let token = client.opt_str("registration_token_hash")?;
@@ -139,6 +148,7 @@ pub(crate) async fn delete_client(
         }
         tx.delete(table, client_key(client_id), Some(same));
         let org_id = client.uuid("org_id")?;
+        delete_client_service_account(table, &mut tx, org_id, client_id).await?;
         tx.delete(table, org_client_key(org_id, client_id), None);
         tx.delete(table, secret_key(client_id), None);
         if let Some(token) = token {
@@ -262,17 +272,58 @@ impl OAuthClientStore for DynamoOAuthClientStore {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
-        if self.find(client_id).await?.is_none() {
+        let Some(current) = self.find(client_id).await? else {
             return Err(no_client(client_id));
+        };
+        let incompatible = !metadata.can_be_resource_server();
+        if incompatible
+            && self
+                .table
+                .get(authorization_services::settings_key(client_id))
+                .await?
+                .is_some()
+        {
+            return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
         }
-        let update = Expr::new("SET #metadata = :metadata, updated_at = :now")
+        let update = Expr::new("SET #metadata = :metadata, updated_at = :now, v = v + :one")
             .name("#metadata", "metadata")
             .value(":metadata", &to_json(metadata)?)
-            .value(":now", now());
+            .value(":now", now())
+            .value(":one", 1);
+        let mut tx = Tx::new();
+        tx.update(
+            &self.table,
+            client_key(client_id),
+            update,
+            Some(Expr::at_revision(current.revision()?)),
+        );
+        if !metadata
+            .grant_types()
+            .iter()
+            .any(|grant| grant == GRANT_CLIENT_CREDENTIALS)
+        {
+            delete_client_service_account(&self.table, &mut tx, current.uuid("org_id")?, client_id)
+                .await?;
+        }
+        if incompatible {
+            tx.check(
+                &self.table,
+                authorization_services::settings_key(client_id),
+                Expr::absent(),
+            );
+        }
+        self.table.commit(tx).await.map_err(|e| {
+            if incompatible {
+                Error::bad_request(NEEDS_CONFIDENTIAL)
+            } else {
+                e.unexpected("the client does not exist")
+            }
+        })?;
         let updated = self
-            .table
-            .update(client_key(client_id), update, Some(Expr::exists()));
-        client_from(&updated.await?.ok_or_else(|| no_client(client_id))?)
+            .find(client_id)
+            .await?
+            .ok_or_else(|| no_client(client_id))?;
+        client_from(&updated)
     }
 
     async fn set_enabled(&self, client_id: &str, enabled: bool) -> Result<(), Error> {

@@ -98,34 +98,34 @@ fn is_social(preset: ProviderPreset) -> bool {
     )
 }
 
-enum ResolvedProvider {
+pub(super) enum ResolvedProvider {
     Oidc(Box<IdentityProvider>),
     Saml(Box<SamlIdentityProvider>),
 }
 
 impl ResolvedProvider {
-    fn id(&self) -> Uuid {
+    pub(super) fn id(&self) -> Uuid {
         match self {
             ResolvedProvider::Oidc(p) => p.id,
             ResolvedProvider::Saml(p) => p.id,
         }
     }
 
-    fn alias(&self) -> &str {
+    pub(super) fn alias(&self) -> &str {
         match self {
             ResolvedProvider::Oidc(p) => &p.alias,
             ResolvedProvider::Saml(p) => &p.alias,
         }
     }
 
-    fn protocol(&self) -> &'static str {
+    pub(super) fn protocol(&self) -> &'static str {
         match self {
             ResolvedProvider::Oidc(_) => "oidc",
             ResolvedProvider::Saml(_) => "saml",
         }
     }
 
-    fn version(&self) -> ProviderVersion {
+    pub(super) fn version(&self) -> ProviderVersion {
         match self {
             ResolvedProvider::Oidc(p) => ProviderVersion {
                 id: p.id,
@@ -138,7 +138,7 @@ impl ResolvedProvider {
         }
     }
 
-    fn store<'s>(&self, state: &'s HekatekeyState) -> &'s dyn FederatedIdentityStore {
+    pub(super) fn store<'s>(&self, state: &'s HekatekeyState) -> &'s dyn FederatedIdentityStore {
         match self {
             ResolvedProvider::Oidc(_) => state.storage.broker_identities.as_ref(),
             ResolvedProvider::Saml(_) => state.storage.saml_identities.as_ref(),
@@ -146,7 +146,7 @@ impl ResolvedProvider {
     }
 }
 
-async fn resolve_provider(
+pub(super) async fn resolve_provider(
     state: &HekatekeyState,
     org_id: Uuid,
     alias: &str,
@@ -320,7 +320,7 @@ fn matches_search(meta: &ProviderMeta, raw: Option<&str>) -> bool {
     alias_lower.starts_with(&prefix) || display_lower.starts_with(&prefix)
 }
 
-fn optional_string_field<'a>(
+pub(super) fn optional_string_field<'a>(
     body: &'a Map<String, Value>,
     field: &str,
 ) -> KcResult<Option<&'a str>> {
@@ -331,7 +331,7 @@ fn optional_string_field<'a>(
     }
 }
 
-fn validate_external_value<'a>(
+pub(super) fn validate_external_value<'a>(
     raw: &'a str,
     field: &str,
     required: bool,

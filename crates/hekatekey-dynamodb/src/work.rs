@@ -12,12 +12,14 @@ use hekatekey_core::Error;
 use uuid::Uuid;
 
 use crate::item::Item;
-use crate::key::Key;
+use crate::key::{hashed, Key};
 use crate::schema::Index;
-use crate::store::session::{session_pk, stamp_revoked, user_session_key, Scope};
+use crate::store::session::{
+    org_session_key, session_key, session_pk, stamp_revoked, user_session_key, Scope,
+};
 use crate::store::{
-    authorization, client, group, invitation, now, oauth_client, org, org_key, org_pk, refresh,
-    registration, time_key, user_key, user_org_key,
+    activity_key, agent, authorization, client, group, invitation, now, oauth_client, org, org_key,
+    org_pk, password_reset, refresh, registration, time_key, user_key, user_org_key, user_pk,
 };
 use crate::table::Table;
 use crate::tx::{Expr, Tx};
@@ -37,6 +39,7 @@ pub(crate) enum Job {
     DeleteGroup(Uuid, Uuid),
     RevokeSessions(Scope),
     RevokeFamilies(refresh::Scope),
+    DeleteUser(Uuid),
 }
 
 impl Job {
@@ -57,6 +60,7 @@ impl Job {
                     .with("job", "revoke_client_families")
                     .with("client_hash", client.as_str());
             }
+            Job::DeleteUser(user) => ("delete_user", None, Some(user)),
         };
         item.with("job", kind)
             .with_opt("org_id", org_id)
@@ -77,6 +81,7 @@ impl Job {
                 let client = item.str("client_hash")?.to_string();
                 Job::RevokeFamilies(refresh::Scope::Client(client))
             }
+            "delete_user" => Job::DeleteUser(other()?),
             kind => return Err(Error::Internal(format!("unknown job {kind:?}"))),
         })
     }
@@ -113,6 +118,10 @@ pub(crate) async fn finish(table: &Table, work: &Work) -> Result<u64, Error> {
             0
         }
         Job::RevokeSessions(scope) => stamp_revoked(table, scope).await?,
+        Job::DeleteUser(user_id) => {
+            sweep_user(table, user_id).await?;
+            0
+        }
     };
     table.delete_many(std::slice::from_ref(&work.key)).await?;
     Ok(revoked)
@@ -162,7 +171,8 @@ pub async fn finish_pending(table: &Table, limit: i32) -> Result<usize, Error> {
     failure.map_or(Ok(done), Err)
 }
 
-/// Delete everything under a tombstone, and it last. Nothing is added
+/// Delete everything under a tombstone, its global realm pointer, and the
+/// tombstone last. Nothing is added
 /// meanwhile, since writing a child requires a live organization. The
 /// exception is a sign-in that read the organization just before: its session
 /// is not found by any read and expires, and one activity item stays.
@@ -234,7 +244,75 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
         }
     }
     table.delete_many(&inside).await?;
-    table.delete_many(&[own]).await
+    table
+        .delete_many(&[own, Key::new("ORGANIZATIONS", org_id.to_string())])
+        .await
+}
+
+/// Delete what an account left after its main item went away. Every job can
+/// be repeated; a recreated account stops the cleanup.
+pub(crate) async fn sweep_user(table: &Table, user_id: Uuid) -> Result<(), Error> {
+    if table.get(user_key(user_id)).await?.is_some() {
+        return Ok(());
+    }
+    let mut inside = Vec::new();
+    let mut outside = Vec::new();
+    let mut sessions = Vec::new();
+    let mut invitations = Vec::new();
+    let mut resets = Vec::new();
+    let mut groups = Vec::new();
+    for item in table.query(&user_pk(user_id), "").await? {
+        let key = item.key()?;
+        match key.sk.split('#').next().unwrap_or_default() {
+            "SESSION" => sessions.push(item.uuid("session_id")?),
+            "INVITED" => invitations.push(item.uuid("invitation_id")?),
+            "RESET" => resets.push(item.uuid("reset_id")?),
+            "GROUP" => groups.push((item.uuid("org_id")?, item.uuid("group_id")?)),
+            "CONSENT" => {
+                let client = hashed(&[item.str("client_id")?]);
+                let org_id = item.uuid("org_id")?;
+                outside.push(authorization::org_consent_key(org_id, user_id, &client));
+            }
+            "SPONSOR" => {
+                let agent_id = item.uuid("agent_id")?;
+                outside.push(agent::agent_key(item.uuid("org_id")?, agent_id));
+                outside.push(oauth_client::agent_pointer_key(item.str("client_id")?));
+            }
+            _ => {}
+        }
+        inside.push(key);
+    }
+    outside.extend(invitation::keys(table, &invitations).await?);
+    outside.extend(password_reset::keys(table, &resets).await?);
+    for session in table
+        .get_many(
+            &sessions
+                .iter()
+                .map(|id| session_key(*id))
+                .collect::<Vec<_>>(),
+        )
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        let org_id = session.uuid("org_id")?;
+        let session_id = session.uuid("session_id")?;
+        outside.push(org_session_key(org_id, user_id, session_id));
+        outside.push(activity_key(org_id, user_id));
+    }
+    for (org_id, group_id) in groups {
+        outside.push(group::group_member_key(org_id, group_id, user_id));
+    }
+    let partitions: Vec<Vec<Key>> = stream::iter(sessions.into_iter().map(|id| async move {
+        let items = table.query(&session_pk(id), "").await?;
+        items.iter().map(Item::key).collect::<Result<Vec<_>, _>>()
+    }))
+    .buffer_unordered(CONCURRENCY)
+    .try_collect()
+    .await?;
+    outside.extend(partitions.into_iter().flatten());
+    table.delete_many(&outside).await?;
+    table.delete_many(&inside).await
 }
 
 async fn sweep_group(table: &Table, org_id: Uuid, group_id: Uuid) -> Result<(), Error> {

@@ -472,6 +472,7 @@ pub(super) async fn replace_service_provider_in_tx(
         "updated_at": micros(now()),
     };
     let found = find_of_org(tx, SAML_SERVICE_PROVIDERS, org_id, client_id).await?;
+    require_org(tx, org_id).await?;
     let Some(mut found) = found else {
         return Err(Error::not_found("SAML service provider", client_id.to_string()).into());
     };
@@ -997,7 +998,7 @@ impl SamlSessionStore for MongoSamlStore {
         Ok(out)
     }
 
-    #[tracing::instrument(skip(self), fields(%org_id, %sp_id))]
+    #[tracing::instrument(skip(self, session_index), fields(%org_id, %sp_id))]
     async fn participant_by_index(
         &self,
         org_id: Uuid,

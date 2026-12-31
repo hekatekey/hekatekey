@@ -15,8 +15,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod connect;
 pub mod item;
 pub mod key;
+pub mod ports;
 pub mod schema;
 pub mod store;
 pub mod table;
@@ -27,5 +29,6 @@ pub mod work;
 pub use aws_sdk_dynamodb::Client;
 pub use item::Item;
 pub use key::Key;
+pub use ports::storage;
 pub use table::Table;
 pub use tx::{Tx, TxError};

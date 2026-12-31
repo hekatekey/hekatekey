@@ -63,7 +63,7 @@ cargo run -p hekatekey -- openapi --check   # regenerate with `openapi` if you c
 ## Ground rules
 
 - **No configuration from the environment.** Runtime settings belong in the
-  settings documents (`crates/hekatekey-server/src/settings.rs`), with a safe
+  settings documents (`crates/hekatekey-server/src/settings/`), with a safe
   default, validation, a test, and an entry in `docs/configuration.md`.
 - **The domain crate stays pure.** `hekatekey-identity` does no I/O; storage
   goes behind a trait with its Postgres implementation in

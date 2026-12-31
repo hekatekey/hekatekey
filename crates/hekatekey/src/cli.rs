@@ -77,7 +77,8 @@ enum Command {
 #[derive(Args, Debug)]
 pub struct DatabaseArgs {
     /// Storage URL; its scheme chooses the backend (`postgres://...`, `mongodb://...`,
-    /// or native Firestore `firestore://<project>/<database>`). Overrides the configuration file.
+    /// native Firestore `firestore://<project>/<database>`, or `dynamodb://...`).
+    /// Overrides the configuration file.
     #[arg(long)]
     pub database_url: Option<String>,
     /// The configuration file (`database_url` and optional `[smtp]`,
@@ -85,6 +86,15 @@ pub struct DatabaseArgs {
     /// Default: ./hekatekey.toml when it exists.
     #[arg(long)]
     pub config: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RootKeyProviderArg {
+    /// Classical Argon2id + AES-256-GCM passphrase sealing.
+    Passphrase,
+    /// Post-quantum hybrid FIPS 203 ML-KEM-768 + Argon2id + AES-256-GCM sealing.
+    #[value(name = "hybrid-ml-kem-768")]
+    HybridMlKem768,
 }
 
 #[derive(Args, Debug)]
@@ -95,9 +105,22 @@ pub struct InitArgs {
     /// for unattended initialization. Without it, `init` asks.
     #[arg(long)]
     pub seed: Option<PathBuf>,
+    /// Root-key sealing provider (`passphrase` or `hybrid-ml-kem-768`).
+    /// Defaults to `hybrid-ml-kem-768` when `--unseal-ml-kem-seed-file` (or
+    /// `unseal_ml_kem_seed_file` in the seed) is provided, else `passphrase`.
+    #[arg(long, value_enum)]
+    pub root_key_provider: Option<RootKeyProviderArg>,
     /// A file holding the unseal passphrase to seal the root key with.
     #[arg(long)]
     pub unseal_passphrase_file: Option<PathBuf>,
+    /// A file holding the 64-byte ML-KEM-768 private seed (128 hex chars or
+    /// base64) for post-quantum hybrid root-key sealing (`hybrid-ml-kem-768`).
+    #[arg(long)]
+    pub unseal_ml_kem_seed_file: Option<PathBuf>,
+    /// For `dynamodb://` targets, create the single-table schema (with GSIs
+    /// and TTL) if it does not exist yet.
+    #[arg(long)]
+    pub create_table: bool,
 }
 
 #[derive(Args, Debug)]
@@ -116,6 +139,11 @@ pub struct ServeArgs {
     /// server starts sealed until an operator calls POST /admin/unseal.
     #[arg(long)]
     pub unseal_passphrase_file: Option<PathBuf>,
+    /// Unseal a `hybrid-ml-kem-768` sealed root key together with
+    /// `--unseal-passphrase-file`, using the 64-byte ML-KEM-768 seed (hex or
+    /// base64) stored in this file.
+    #[arg(long, requires = "unseal_passphrase_file")]
+    pub unseal_ml_kem_seed_file: Option<PathBuf>,
     /// Database connections to keep open.
     #[arg(long, default_value_t = 20)]
     pub max_connections: u32,
@@ -177,6 +205,10 @@ pub struct ImportKeycloakArgs {
     /// sealed at the next unseal or when the user's next code is accepted.
     #[arg(long)]
     pub unseal_passphrase_file: Option<PathBuf>,
+    /// The 64-byte ML-KEM-768 seed file when the deployment root key was
+    /// sealed with `hybrid-ml-kem-768`.
+    #[arg(long, requires = "unseal_passphrase_file")]
+    pub unseal_ml_kem_seed_file: Option<PathBuf>,
     /// Report format.
     #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
     pub format: ReportFormat,

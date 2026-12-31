@@ -15,7 +15,7 @@ use aws_lc_rs::signature::{
     KeyPair, PqdsaKeyPair, PqdsaSigningAlgorithm, PqdsaVerificationAlgorithm, UnparsedPublicKey,
     ML_DSA_65, ML_DSA_65_SIGNING, ML_DSA_87, ML_DSA_87_SIGNING,
 };
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use hekatekey_core::Error;
 use ml_kem::kem::{Decapsulate, Encapsulate};
@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::seal::{
-    bounded_argon2_params, run_kdf_blocking, KeyProvider, RootKey, SealError, SealedRootKey,
+    bounded_argon2_params, run_kdf_blocking, KeyProvider, PassphraseKdfParams, RootKey, SealError,
+    SealedRootKey,
 };
 
 // ── ML-DSA (FIPS 204) ────────────────────────────────────────────────────
@@ -214,6 +215,60 @@ impl MlKem768Keypair {
         }
     }
 
+    /// Parse a 64-byte ML-KEM-768 seed encoded as 128 hex characters or
+    /// base64 / base64url (with or without padding). Trailing whitespace and
+    /// newlines are ignored; the input is never repeated in error messages.
+    pub fn parse_seed(raw: &str) -> Result<Zeroizing<[u8; 64]>, SealError> {
+        let trimmed = raw.trim();
+        let bytes = if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut decoded = Zeroizing::new(Vec::with_capacity(64));
+            let (pairs, _) = trimmed.as_bytes().as_chunks::<2>();
+            for &[hi_byte, lo_byte] in pairs {
+                let hi = hex_nibble(hi_byte).ok_or_else(|| {
+                    SealError::Malformed("ML-KEM-768 seed is not valid hex".into())
+                })?;
+                let lo = hex_nibble(lo_byte).ok_or_else(|| {
+                    SealError::Malformed("ML-KEM-768 seed is not valid hex".into())
+                })?;
+                decoded.push((hi << 4) | lo);
+            }
+            decoded
+        } else {
+            let decoded = URL_SAFE_NO_PAD
+                .decode(trimmed)
+                .or_else(|_| URL_SAFE.decode(trimmed))
+                .or_else(|_| STANDARD.decode(trimmed))
+                .map_err(|_| {
+                    SealError::Malformed(
+                        "ML-KEM-768 seed must be 64 bytes encoded as 128-character hex or base64"
+                            .into(),
+                    )
+                })?;
+            Zeroizing::new(decoded)
+        };
+        let arr: [u8; 64] = bytes.as_slice().try_into().map_err(|_| {
+            SealError::Malformed("ML-KEM-768 seed must decode to exactly 64 bytes".into())
+        })?;
+        Ok(Zeroizing::new(arr))
+    }
+
+    /// Reconstruct an ML-KEM-768 keypair from a hex- or base64-encoded 64-byte seed.
+    pub fn from_seed_str(raw: &str) -> Result<Self, SealError> {
+        let seed = Self::parse_seed(raw)?;
+        Ok(Self::from_seed(*seed))
+    }
+
+    /// Encode the 64-byte private seed as 128 lowercase hex characters (zeroized on drop).
+    pub fn seed_hex(&self) -> Zeroizing<String> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(128);
+        for &b in self.seed.as_ref() {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Zeroizing::new(out)
+    }
+
     /// The 64-byte private seed (keep secret; never log).
     pub fn seed(&self) -> &[u8; 64] {
         &self.seed
@@ -255,9 +310,13 @@ pub struct HybridMlKem768KeyProvider {
 
 impl HybridMlKem768KeyProvider {
     /// Construct a hybrid provider with OWASP Argon2id defaults (64 MiB, t=3, p=1)
-    /// and the given [`MlKem768Keypair`].
+    /// and the given [`MlKem768Keypair`]. Trailing line endings (as read from a
+    /// secret file) are stripped from `passphrase`.
     pub fn new(passphrase: impl Into<String>, keypair: MlKem768Keypair) -> Result<Self, SealError> {
-        let passphrase = Zeroizing::new(passphrase.into());
+        let raw = Zeroizing::new(passphrase.into());
+        let stripped = raw.strip_suffix('\n').unwrap_or(&raw);
+        let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
+        let passphrase = Zeroizing::new(stripped.to_string());
         let chars = passphrase.chars().count();
         if !(crate::seal::MIN_PASSPHRASE_CHARS..=crate::seal::MAX_PASSPHRASE_CHARS).contains(&chars)
         {
@@ -270,6 +329,15 @@ impl HybridMlKem768KeyProvider {
             t_cost: DEFAULT_T_COST,
             p_cost: DEFAULT_P_COST,
         })
+    }
+
+    /// Use custom Argon2id costs when sealing (unsealing always uses the costs
+    /// stored with the seal).
+    pub fn with_params(mut self, params: PassphraseKdfParams) -> Self {
+        self.m_kib = params.m_cost;
+        self.t_cost = params.t_cost;
+        self.p_cost = params.p_cost;
+        self
     }
 
     /// Lower Argon2id parameters for tests only.
@@ -329,6 +397,15 @@ impl std::fmt::Debug for HybridMlKem768KeyProvider {
             .field("t_cost", &self.t_cost)
             .field("p_cost", &self.p_cost)
             .finish()
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -609,5 +686,54 @@ mod tests {
         let prov_dbg = format!("{prov:?}");
         assert!(prov_dbg.contains("[REDACTED]"), "{prov_dbg}");
         assert!(!prov_dbg.contains(passphrase), "{prov_dbg}");
+    }
+
+    #[test]
+    fn ml_kem_seed_parses_hex_and_base64_and_never_echoes_bad_input() {
+        let kp = MlKem768Keypair::generate();
+        let hex = kp.seed_hex();
+        assert_eq!(hex.len(), 128);
+        let from_hex = MlKem768Keypair::from_seed_str(&format!("{}\n", hex.as_str())).unwrap();
+        assert_eq!(from_hex.seed(), kp.seed());
+
+        let b64 = STANDARD.encode(kp.seed());
+        let from_b64 = MlKem768Keypair::from_seed_str(&b64).unwrap();
+        assert_eq!(from_b64.seed(), kp.seed());
+
+        let b64url = URL_SAFE_NO_PAD.encode(kp.seed());
+        let from_b64url = MlKem768Keypair::from_seed_str(&b64url).unwrap();
+        assert_eq!(from_b64url.seed(), kp.seed());
+
+        let err = MlKem768Keypair::from_seed_str("secret-bad-seed-value")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secret-bad-seed-value"), "{err}");
+
+        // Short 32-byte base64 is rejected.
+        let short = STANDARD.encode([0x42u8; 32]);
+        assert!(MlKem768Keypair::from_seed_str(&short).is_err());
+
+        // Trailing newline on passphrase is stripped cleanly.
+        let root = RootKey::generate();
+        let sealed = block_on(
+            HybridMlKem768KeyProvider::new(
+                "correct horse battery\n",
+                MlKem768Keypair::from_seed(*kp.seed()),
+            )
+            .unwrap()
+            .with_params(PassphraseKdfParams::insecure_for_tests())
+            .seal(&root),
+        )
+        .unwrap();
+        let opened = block_on(
+            HybridMlKem768KeyProvider::new(
+                "correct horse battery",
+                MlKem768Keypair::from_seed(*kp.seed()),
+            )
+            .unwrap()
+            .unseal(&sealed),
+        )
+        .unwrap();
+        assert_eq!(opened.as_bytes(), root.as_bytes());
     }
 }

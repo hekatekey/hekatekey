@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::Response;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::group::Group;
@@ -18,7 +18,9 @@ use super::clients::ClientIds;
 use super::roles::{group_grants, group_role_view, group_subtree_grants};
 use super::service_accounts;
 use super::users::{all_records, representations};
-use super::{created, db, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
+use super::{
+    absolute, created, db, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm,
+};
 use crate::auth::login_hardening::{record, ClientContext};
 use crate::{HekatekeyState, Principal};
 
@@ -75,6 +77,7 @@ pub(super) fn group_brief(group: &Group, path: &str) -> Value {
 fn group_tree(
     all: &[(String, Group)],
     attributes: &HashMap<Uuid, Value>,
+    descriptions: &HashMap<Uuid, String>,
     group: &Group,
     path: &str,
     depth: usize,
@@ -82,6 +85,9 @@ fn group_tree(
     let mut value = group_brief(group, path);
     if let Some(own) = attributes.get(&group.group_id) {
         value["attributes"] = own.clone();
+    }
+    if let Some(desc) = descriptions.get(&group.group_id) {
+        value["description"] = Value::String(desc.clone());
     }
     let children: Vec<&(String, Group)> = all
         .iter()
@@ -92,7 +98,7 @@ fn group_tree(
         value["subGroups"] = Value::Array(
             children
                 .iter()
-                .map(|(p, g)| group_tree(all, attributes, g, p, depth + 1))
+                .map(|(p, g)| group_tree(all, attributes, descriptions, g, p, depth + 1))
                 .collect(),
         );
     }
@@ -146,6 +152,7 @@ pub(super) async fn list(
             .any(|(p, g)| (p == top || p.starts_with(&format!("{top}/"))) && name_matches(g))
     };
     let attributes = state.keycloak().group_attributes(realm.org_id).await?;
+    let descriptions = state.keycloak().group_descriptions(realm.org_id).await?;
     let brief = q.brief_representation.unwrap_or(false) && term.is_none();
     let top: Vec<Value> = all
         .iter()
@@ -154,13 +161,16 @@ pub(super) async fn list(
         .map(|(p, g)| {
             if brief {
                 let mut v = group_brief(g, p);
+                if let Some(desc) = descriptions.get(&g.group_id) {
+                    v["description"] = Value::String(desc.clone());
+                }
                 v["subGroupCount"] = json!(all
                     .iter()
                     .filter(|(_, c)| c.parent_group_id == Some(g.group_id))
                     .count());
                 v
             } else {
-                group_tree(&all, &attributes, g, p, 0)
+                group_tree(&all, &attributes, &descriptions, g, p, 0)
             }
         })
         .collect();
@@ -202,7 +212,8 @@ async fn with_roles(
     path: &str,
 ) -> KcResult<Value> {
     let attributes = state.keycloak().group_attributes(realm.org_id).await?;
-    let mut value = group_tree(all, &attributes, group, path, 0);
+    let descriptions = state.keycloak().group_descriptions(realm.org_id).await?;
+    let mut value = group_tree(all, &attributes, &descriptions, group, path, 0);
     let (realm_roles, client_roles) = group_role_view(state, realm, group.group_id).await?;
     value["realmRoles"] = realm_roles;
     value["clientRoles"] = client_roles;
@@ -256,22 +267,81 @@ async fn sibling_taken(
         .any(|(_, g)| g.parent_group_id == parent && g.name == name && Some(g.group_id) != except))
 }
 
-async fn create_in(
+/// Whether `create_or_move` created a new group or moved an existing one.
+enum Upsert {
+    Created(Uuid),
+    Moved(Uuid),
+}
+
+async fn create_or_move(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
     parent: Option<Uuid>,
     body: Value,
-) -> KcResult<Uuid> {
+) -> KcResult<Upsert> {
     let body = typed(Kind::Group, body)?;
     if let Some(id) = body.get("id").and_then(Value::as_str) {
-        if Uuid::parse_str(id).is_ok_and(|_| true) && find(state, realm, id).await.is_ok() {
-            return Err(KcError::not_implemented(
-                "moving an existing group is not supported: create a new one",
-            ));
+        if let Ok((_, existing)) = find(state, realm, id).await {
+            // Check grants on the moved subtree, its old parent, and its new parent.
+            admin.check_grants(
+                realm,
+                &group_subtree_grants(state, realm.org_id, existing.group_id).await?,
+            )?;
+            if let Some(old_parent) = existing.parent_group_id {
+                admin.check_grants(realm, &group_grants(state, realm.org_id, old_parent).await?)?;
+            }
+            if let Some(new_parent) = parent {
+                admin.check_grants(realm, &group_grants(state, realm.org_id, new_parent).await?)?;
+            }
+            let attributes = group::attributes(&body)?;
+            let description = group::description(&body)?;
+            let target_name = if body
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                group::name(&body)?
+            } else {
+                existing.name.clone()
+            };
+            if sibling_taken(state, realm, parent, &target_name, Some(existing.group_id)).await? {
+                return Err(KcError::conflict(match parent {
+                    None => format!("Top level group named '{target_name}' already exists."),
+                    Some(_) => format!("Sibling group named '{target_name}' already exists."),
+                }));
+            }
+            if existing.parent_group_id != parent {
+                state
+                    .keycloak()
+                    .move_group(realm.org_id, existing.group_id, parent)
+                    .await?;
+            }
+            if target_name != existing.name {
+                state
+                    .keycloak()
+                    .rename_group(realm.org_id, existing.group_id, &target_name)
+                    .await
+                    .map_err(db("renaming a group"))?;
+            }
+            if let Some(attributes) = attributes {
+                state
+                    .keycloak()
+                    .set_group_attributes(realm.org_id, existing.group_id, &attributes)
+                    .await?;
+            }
+            if let Some(description) = description {
+                state
+                    .keycloak()
+                    .set_group_description(realm.org_id, existing.group_id, description.as_deref())
+                    .await?;
+            }
+            return Ok(Upsert::Moved(existing.group_id));
         }
     }
     let name = group::name(&body)?;
     let attributes = group::attributes(&body)?;
+    let description = group::description(&body)?;
     if sibling_taken(state, realm, parent, &name, None).await? {
         return Err(KcError::conflict(match parent {
             None => format!("Top level group named '{name}' already exists."),
@@ -289,7 +359,13 @@ async fn create_in(
             .set_group_attributes(realm.org_id, group.group_id, &attributes)
             .await?;
     }
-    Ok(group.group_id)
+    if let Some(description) = description {
+        state
+            .keycloak()
+            .set_group_description(realm.org_id, group.group_id, description.as_deref())
+            .await?;
+    }
+    Ok(Upsert::Created(group.group_id))
 }
 
 pub(super) async fn create(
@@ -300,10 +376,18 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let id = create_in(&state, &realm, None, body).await?;
-    let event = AuditEventType::ScimGroupCreated;
-    audit(&state, &admin, &context, &realm, event, id).await;
-    Ok(created(&state, &format!("/admin/realms/{}/groups/{id}", realm.name)).await)
+    match create_or_move(&state, &admin, &realm, None, body).await? {
+        Upsert::Created(id) => {
+            let event = AuditEventType::ScimGroupCreated;
+            audit(&state, &admin, &context, &realm, event, id).await;
+            Ok(created(&state, &format!("/admin/realms/{}/groups/{id}", realm.name)).await)
+        }
+        Upsert::Moved(id) => {
+            let event = AuditEventType::ScimGroupUpdated;
+            audit(&state, &admin, &context, &realm, event, id).await;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+    }
 }
 
 pub(super) async fn children(
@@ -317,6 +401,7 @@ pub(super) async fn children(
     let all = group_paths(&state, realm.org_id).await?;
     let term = q.search.as_deref().map(search_term);
     let attributes = state.keycloak().group_attributes(realm.org_id).await?;
+    let descriptions = state.keycloak().group_descriptions(realm.org_id).await?;
     let children: Vec<Value> = all
         .iter()
         .filter(|(_, g)| g.parent_group_id == Some(parent.group_id))
@@ -324,7 +409,7 @@ pub(super) async fn children(
             term.as_deref()
                 .is_none_or(|t| g.name.to_lowercase().contains(t))
         })
-        .map(|(p, g)| group_tree(&all, &attributes, g, p, 0))
+        .map(|(p, g)| group_tree(&all, &attributes, &descriptions, g, p, 0))
         .collect();
     Ok(Json(Value::Array(page(children, q.first, q.max))))
 }
@@ -342,17 +427,28 @@ pub(super) async fn create_child(
         &realm,
         &group_grants(&state, realm.org_id, parent.group_id).await?,
     )?;
-    let child = create_in(&state, &realm, Some(parent.group_id), body).await?;
-    let event = AuditEventType::ScimGroupCreated;
+    let (child, event) =
+        match create_or_move(&state, &admin, &realm, Some(parent.group_id), body).await? {
+            Upsert::Created(id) => (id, AuditEventType::ScimGroupCreated),
+            Upsert::Moved(id) => (id, AuditEventType::ScimGroupUpdated),
+        };
     audit(&state, &admin, &context, &realm, event, child).await;
-    Ok(created(
+    let all = group_paths(&state, realm.org_id).await?;
+    let (path, group) = find(&state, &realm, &child.to_string()).await?;
+    let shown = with_roles(&state, &realm, &all, &group, &path).await?;
+    let location = absolute(
         &state,
         &format!("/admin/realms/{}/groups/{child}", realm.name),
     )
-    .await)
+    .await;
+    let mut response = (StatusCode::CREATED, Json(shown)).into_response();
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    Ok(response)
 }
 
-/// Rename a group, and replace its attributes when `attributes` is given
+/// Rename a group, and replace its attributes or description when given
 /// (other fields are accepted and left as they are).
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
@@ -365,14 +461,15 @@ pub(super) async fn update(
     let (_, group) = find(&state, &realm, &id).await?;
     let body = typed(Kind::Group, body)?;
     let attributes = group::attributes(&body)?;
-    let mut changed = attributes.is_some();
+    let description = group::description(&body)?;
+    let mut changed = attributes.is_some() || description.is_some();
     let new_name = if body.contains_key("name") {
         let name = group::name(&body)?;
         (name != group.name).then_some(name)
     } else {
         None
     };
-    if new_name.is_some() || attributes.is_some() {
+    if new_name.is_some() || attributes.is_some() || description.is_some() {
         // Other systems put people in a group by its name or attributes.
         admin.check_grants(
             &realm,
@@ -404,6 +501,12 @@ pub(super) async fn update(
         state
             .keycloak()
             .set_group_attributes(realm.org_id, group.group_id, &attributes)
+            .await?;
+    }
+    if let Some(description) = description {
+        state
+            .keycloak()
+            .set_group_description(realm.org_id, group.group_id, description.as_deref())
             .await?;
     }
     if changed {

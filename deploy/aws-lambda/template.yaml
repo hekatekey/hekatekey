@@ -1,0 +1,258 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  HekateKey serverless identity & authentication server on AWS Lambda Web
+  Functions (ARM64 provided.al2023 + Lambda Function URL) backed by single-table
+  Amazon DynamoDB with NIST FIPS 203 ML-KEM-768 hybrid root-key sealing and
+  FIPS 204 ML-DSA token signing.
+
+Parameters:
+  TableName:
+    Type: String
+    Default: hekatekey
+    Description: Single-table Amazon DynamoDB table name.
+
+  IssuerUrl:
+    Type: String
+    Default: ''
+    Description: >
+      Public HTTPS issuer URL (for example https://auth.example.com or the
+      Lambda Function URL). Required when AutoInit is true.
+
+  SigningAlgorithm:
+    Type: String
+    Default: ML-DSA-65
+    AllowedValues:
+      - ML-DSA-65
+      - ML-DSA-87
+      - ES256
+      - PS256
+      - RS256
+    Description: Default JWS/JWT signing algorithm for access and ID tokens.
+
+  RootKeyProvider:
+    Type: String
+    Default: hybrid-ml-kem-768
+    AllowedValues:
+      - hybrid-ml-kem-768
+      - passphrase
+    Description: >
+      Root-key sealing provider. Use hybrid-ml-kem-768 (FIPS 203 ML-KEM-768 +
+      Argon2id + AES-256-GCM) for post-quantum root-key protection.
+
+  RootKeyPassphrase:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    Description: >
+      Operator unseal passphrase (minimum 12 characters). Prefer resolving via
+      CloudFormation dynamic references to AWS Secrets Manager in production:
+      {{resolve:secretsmanager:hekatekey/unseal:SecretString:passphrase}}
+
+  MlKemSeedHex:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      64-byte FIPS 203 ML-KEM-768 private seed encoded as 128 hex characters or
+      base64 (required when RootKeyProvider is hybrid-ml-kem-768). Prefer
+      resolving via AWS Secrets Manager dynamic references in production.
+
+  AutoInit:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >
+      Set to true only for idempotent first-boot initialization on an empty
+      table, then set back to false and remove bootstrap admin credentials.
+
+  BootstrapAdminEmail:
+    Type: String
+    Default: ''
+    Description: Initial platform operator email (only used when AutoInit is true).
+
+  BootstrapAdminPassword:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: Initial platform operator password (only used when AutoInit is true).
+
+  BootstrapOrgName:
+    Type: String
+    Default: Default
+    Description: Initial organization name (only used when AutoInit is true).
+
+  TrustedProxies:
+    Type: String
+    Default: ''
+    Description: >
+      Optional comma-separated CIDRs when placing CloudFront or another reverse
+      proxy in front of the Lambda Function URL. Leave empty for direct Function
+      URL access (AWS-verified source_ip is used automatically).
+
+  PointInTimeRecovery:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Enable DynamoDB Point-in-Time Recovery (PITR).
+
+  DeletionProtection:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Enable DynamoDB table deletion protection.
+
+  MemorySize:
+    Type: Number
+    Default: 512
+    MinValue: 256
+    MaxValue: 3008
+    Description: Lambda memory in MB (512 MB recommended for Argon2id + ML-DSA).
+
+  LogLevel:
+    Type: String
+    Default: info
+    AllowedValues:
+      - error
+      - warn
+      - info
+      - debug
+    Description: Structured JSON log level.
+
+  CodeUri:
+    Type: String
+    Default: ../../target/lambda/hekatekey-lambda/
+    Description: Path to the compiled ARM64 Lambda bootstrap package directory.
+
+Conditions:
+  EnablePitr: !Equals [!Ref PointInTimeRecovery, 'true']
+  EnableDeletionProtection: !Equals [!Ref DeletionProtection, 'true']
+
+Resources:
+  HekatekeyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [EnablePitr, true, false]
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+        - AttributeName: wpk
+          AttributeType: S
+        - AttributeName: wsk
+          AttributeType: S
+        - AttributeName: spk
+          AttributeType: S
+        - AttributeName: ssk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: work
+          KeySchema:
+            - AttributeName: wpk
+              KeyType: HASH
+            - AttributeName: wsk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+        - IndexName: scan
+          KeySchema:
+            - AttributeName: spk
+              KeyType: HASH
+            - AttributeName: ssk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+
+  HekatekeyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-hekatekey'
+      RetentionInDays: 30
+
+  HekatekeyFunction:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - HekatekeyLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-hekatekey'
+      Runtime: provided.al2023
+      Handler: bootstrap
+      Architectures:
+        - arm64
+      CodeUri: !Ref CodeUri
+      MemorySize: !Ref MemorySize
+      Timeout: 30
+      FunctionUrlConfig:
+        AuthType: NONE
+        InvokeMode: BUFFERED
+      Environment:
+        Variables:
+          HEKATEKEY_DATABASE_URL: !Sub 'dynamodb://${HekatekeyTable}?region=${AWS::Region}'
+          HEKATEKEY_ISSUER: !Ref IssuerUrl
+          HEKATEKEY_ROOT_KEY_PROVIDER: !Ref RootKeyProvider
+          HEKATEKEY_ROOT_KEY_PASSPHRASE: !Ref RootKeyPassphrase
+          HEKATEKEY_ML_KEM_SEED_HEX: !Ref MlKemSeedHex
+          HEKATEKEY_SIGNING_ALGORITHM: !Ref SigningAlgorithm
+          HEKATEKEY_AUTO_INIT: !Ref AutoInit
+          HEKATEKEY_BOOTSTRAP_ADMIN_EMAIL: !Ref BootstrapAdminEmail
+          HEKATEKEY_BOOTSTRAP_ADMIN_PASSWORD: !Ref BootstrapAdminPassword
+          HEKATEKEY_BOOTSTRAP_ORG_NAME: !Ref BootstrapOrgName
+          HEKATEKEY_TRUSTED_PROXIES: !Ref TrustedProxies
+          HEKATEKEY_LOG_LEVEL: !Ref LogLevel
+          RUST_BACKTRACE: '0'
+      Policies:
+        - Statement:
+            - Sid: HekatekeySingleTableDataPlane
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:ConditionCheckItem
+                - dynamodb:DescribeTable
+                - dynamodb:DescribeTimeToLive
+              Resource:
+                - !GetAtt HekatekeyTable.Arn
+                - !Sub '${HekatekeyTable.Arn}/index/*'
+
+Outputs:
+  FunctionUrl:
+    Description: Public HTTPS AWS Lambda Function URL for HekateKey
+    Value: !GetAtt HekatekeyFunctionUrl.FunctionUrl
+
+  FunctionArn:
+    Description: ARN of the HekateKey Lambda Function
+    Value: !GetAtt HekatekeyFunction.Arn
+
+  DynamoDBTableName:
+    Description: Single-table DynamoDB table backing HekateKey
+    Value: !Ref HekatekeyTable
+
+  DynamoDBTableArn:
+    Description: ARN of the DynamoDB table
+    Value: !GetAtt HekatekeyTable.Arn

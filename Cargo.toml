@@ -11,6 +11,7 @@ members = [
     "crates/hekatekey-server",
     "crates/hekatekey-resource",
     "crates/hekatekey",
+    "crates/hekatekey-lambda",
 ]
 
 [workspace.package]
@@ -140,7 +141,10 @@ hyper-util = { version = "0.1", features = ["server", "server-auto", "server-gra
 tower-service = "0.3"
 # The DynamoDB backend. The default HTTPS client is rustls over aws-lc-rs, as
 # everywhere else here.
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# Native AWS Lambda Web Functions runtime (Function URLs, API Gateway v2/v1, ALB).
+lambda_http = { version = "1", default-features = false, features = ["apigw_http", "apigw_rest", "alb"] }
 # The MongoDB backend. `bson` 2, the driver's default, turns on serde_json's
 # `preserve_order` for the whole workspace, which changes the documents other
 # crates write; `bson` 3 does not.

@@ -798,6 +798,67 @@ impl KeycloakStore for PgKeycloakStore {
         tx.commit().await.map_err(db_err)
     }
 
+    async fn move_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Lock the organization's group tree so concurrent moves cannot form a cycle.
+        let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT group_id, parent_group_id FROM hekatekey_groups \
+             WHERE org_id = $1 ORDER BY group_id FOR UPDATE",
+        )
+        .bind(org_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let parents: HashMap<Uuid, Option<Uuid>> = rows.into_iter().collect();
+        if !parents.contains_key(&group_id) {
+            return Err(Error::not_found("Group", group_id.to_string()));
+        }
+        if let Some(parent) = parent_group_id {
+            if !parents.contains_key(&parent) {
+                return Err(Error::not_found("Group", parent.to_string()));
+            }
+            let mut cursor = Some(parent);
+            let mut steps = 0usize;
+            while let Some(id) = cursor {
+                if id == group_id {
+                    return Err(Error::bad_request(
+                        "a group cannot be moved under itself or one of its sub-groups",
+                    ));
+                }
+                steps += 1;
+                if steps > parents.len() {
+                    break;
+                }
+                cursor = parents.get(&id).copied().flatten();
+            }
+        }
+        sqlx::query(
+            "UPDATE hekatekey_groups SET parent_group_id = $3 \
+             WHERE org_id = $1 AND group_id = $2",
+        )
+        .bind(org_id)
+        .bind(group_id)
+        .bind(parent_group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE hekatekey_scim_groups SET revision = revision + 1, updated_at = now() \
+             WHERE org_id = $1 AND group_id = $2",
+        )
+        .bind(org_id)
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
+    }
+
     async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error> {
         let rows: Vec<(Uuid, Value)> = sqlx::query_as(
             "SELECT group_id, a.attributes FROM hekatekey_keycloak_group_attributes a \
@@ -824,6 +885,40 @@ impl KeycloakStore for PgKeycloakStore {
         .bind(org_id)
         .bind(group_id)
         .bind(attributes)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn group_descriptions(&self, org_id: Uuid) -> Result<HashMap<Uuid, String>, Error> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT group_id, a.description FROM hekatekey_keycloak_group_attributes a \
+             JOIN hekatekey_groups USING (group_id) \
+             WHERE org_id = $1 AND a.description IS NOT NULL",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn set_group_description(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        description: Option<&str>,
+    ) -> Result<(), Error> {
+        let description = description.filter(|d| !d.is_empty());
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_group_attributes (group_id, description) \
+             SELECT group_id, $3 FROM hekatekey_groups WHERE org_id = $1 AND group_id = $2 \
+             ON CONFLICT (group_id) DO UPDATE SET description = EXCLUDED.description",
+        )
+        .bind(org_id)
+        .bind(group_id)
+        .bind(description)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

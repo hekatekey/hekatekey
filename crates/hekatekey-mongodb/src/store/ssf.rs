@@ -38,7 +38,7 @@ use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::hashed;
 use crate::value::{json, now, uuid, uuids, Fields};
-use crate::work::Pending;
+use crate::work::{Job, Pending};
 
 const EVENT_SEQ_ID: &str = "seq:security_events";
 const DELIVERY_SEQ_ID: &str = "seq:ssf_deliveries";
@@ -445,6 +445,12 @@ impl SsfStore for MongoSsfStore {
             };
             let created = stream_from(&document)?;
             let taken = || Error::Database("the stream id is taken".into());
+            if Job::SsfStream(stream.stream_id.clone())
+                .is_pending(tx)
+                .await?
+            {
+                return Err(taken().into());
+            }
             tx.insert_new(SSF_STREAMS, document, taken).await?;
             Ok(Some(created))
         })
@@ -525,17 +531,19 @@ impl SsfStore for MongoSsfStore {
 
     #[tracing::instrument(skip(self), fields(stream_id))]
     async fn delete_stream(&self, stream_id: &str) -> Result<bool, Error> {
-        let existed = transaction!(&self.db, |tx| {
+        let job = transaction!(&self.db, |tx| {
             let deleted = tx
                 .find_and_delete(SSF_STREAMS, doc! { "_id": stream_id })
                 .await?;
-            Ok(deleted.is_some())
+            if deleted.is_some() {
+                Ok(Some(Job::SsfStream(stream_id.to_string()).leave(tx).await?))
+            } else {
+                Ok(None)
+            }
         })?;
-        if existed {
-            let of_stream = doc! { "stream_id": stream_id };
-            delete_in_batches(&self.db, SSF_STREAM_SUBJECT_KEYS, &of_stream).await?;
-            delete_in_batches(&self.db, SSF_STREAM_SUBJECTS, &of_stream).await?;
-            delete_in_batches(&self.db, SSF_DELIVERIES, &of_stream).await?;
+        let existed = job.is_some();
+        if let Some(job) = job {
+            job.start(&self.db).await;
         }
         Ok(existed)
     }
@@ -550,7 +558,7 @@ impl SsfStore for MongoSsfStore {
         announce: Option<NewDelivery>,
     ) -> Result<Option<Stream>, Error> {
         let by_administrator = by == StatusActor::Administrator;
-        let updated = transaction!(&self.db, |tx| {
+        let (updated, disabled_at) = transaction!(&self.db, |tx| {
             let Some(mut doc) = tx.find(SSF_STREAMS, doc! { "_id": stream_id }).await? else {
                 return Err(Error::not_found("SsfStream", stream_id).into());
             };
@@ -559,7 +567,7 @@ impl SsfStore for MongoSsfStore {
                 return Err(Error::not_found("SsfStream", stream_id).into());
             }
             if !by_administrator && stream_from(&doc)?.stopped_by_administrator {
-                return Ok(None);
+                return Ok((None, None));
             }
             let at = micros(now());
             let update = doc! {
@@ -576,9 +584,12 @@ impl SsfStore for MongoSsfStore {
             for (k, v) in update {
                 doc.insert(k, v);
             }
-            Ok(Some(stream_from(&doc)?))
+            Ok((
+                Some(stream_from(&doc)?),
+                (status == StreamStatus::Disabled).then_some(at),
+            ))
         })?;
-        if updated.is_some() && status == StreamStatus::Disabled {
+        if let Some(disabled_at) = disabled_at {
             delete_in_batches(
                 &self.db,
                 SSF_DELIVERIES,
@@ -586,6 +597,7 @@ impl SsfStore for MongoSsfStore {
                     "stream_id": stream_id,
                     "control": false,
                     "status": "pending",
+                    "created_at": { "$lte": disabled_at },
                 },
             )
             .await?;
@@ -645,7 +657,9 @@ impl SsfStore for MongoSsfStore {
                 return Err(Error::not_found("SsfStream", stream_id).into());
             };
             let org_id = stream_doc.uuid("org_id")?;
-            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await?
+                || !tx.touch(SSF_STREAMS, stream_id).await?
+            {
                 return Err(Error::not_found("SsfStream", stream_id).into());
             }
             tx.lock(&lock).await?;

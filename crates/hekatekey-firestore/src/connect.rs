@@ -69,11 +69,11 @@ mod tests {
 
     #[tokio::test]
     async fn parses_project_and_database() {
-        let options = options("firestore://psefia-prod/hekatekey-dev-native", 8)
+        let options = options("firestore://example-project/hekatekey-native", 8)
             .await
             .unwrap();
-        assert_eq!(options.project_id, "psefia-prod");
-        assert_eq!(options.database_id, "hekatekey-dev-native");
+        assert_eq!(options.project_id, "example-project");
+        assert_eq!(options.database_id, "hekatekey-native");
         assert_eq!(options.max_connections, 8);
     }
 
