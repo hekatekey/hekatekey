@@ -487,6 +487,11 @@ fn validate_grant_and_response_types(
             "a public client cannot use the client_credentials grant",
         ));
     }
+    if has(GRANT_JWT_BEARER) && method == TokenEndpointAuthMethod::None {
+        return Err(RegistrationError::metadata(
+            "a public client cannot use the jwt-bearer grant",
+        ));
+    }
     metadata.grant_types = Some(grant_types.clone());
     metadata.response_types = Some(response_types.clone());
     Ok((grant_types, response_types))

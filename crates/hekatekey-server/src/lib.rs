@@ -517,32 +517,37 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     let api = api
         // Path-appended metadata for an issuer with a path, else 404.
         .fallback(oauth::discovery::fallback)
-        // Global request timeout so no stalled handler or slow downstream call
-        // can tie up a connection indefinitely.
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            HTTP_REQUEST_TIMEOUT,
-        ))
+        // Propagate Axum's normalized `MatchedPath` to the outer telemetry
+        // middleware across `cors::middleware` and `keycloak::wrap`.
+        .layer(axum::middleware::from_fn(telemetry::capture_matched_path))
         // CORS for the metadata, the JWKS and the endpoints browser-based
-        // clients call; outermost, so preflights reach it (see `cors`).
+        // clients call; outside the routes so preflights reach it (see `cors`).
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             cors::middleware,
         ))
-        // Observability outermost: X-Request-Id, W3C traceparent extraction,
-        // structured request span, and Prometheus HTTP metrics (with
-        // normalized MatchedPath).
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            telemetry::middleware,
-        ))
         .with_state(state.clone());
     let router = if with_keycloak {
-        keycloak::wrap(state, api)
+        keycloak::wrap(state.clone(), api)
     } else {
         api
     };
-    router.layer(axum::middleware::from_fn(default_security_headers))
+    router
+        // Global request timeout outside `keycloak::wrap` and `cors::middleware`
+        // so no stalled handler or slow body read on `/realms/{realm}/...` can
+        // tie up a connection indefinitely.
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            HTTP_REQUEST_TIMEOUT,
+        ))
+        // Observability outside `TimeoutLayer`, `keycloak::wrap`, and
+        // `cors::middleware`: X-Request-Id, W3C traceparent extraction,
+        // structured request span, and Prometheus HTTP metrics.
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            telemetry::middleware,
+        ))
+        .layer(axum::middleware::from_fn(default_security_headers))
 }
 
 /// Dedicated router for Prometheus / OpenMetrics scraping (`GET /metrics`).
@@ -565,7 +570,7 @@ async fn default_security_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let mut response = next.run(req).await;
+    let mut response = Box::pin(next.run(req)).await;
     response
         .headers_mut()
         .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
@@ -717,6 +722,10 @@ impl ApiError {
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    pub(crate) fn take_headers(&mut self) -> Option<axum::http::HeaderMap> {
+        self.headers.take().map(|h| *h)
     }
 
     /// The `WWW-Authenticate` value this error answers with, if any.

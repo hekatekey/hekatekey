@@ -116,22 +116,48 @@ pub(crate) fn client_auth_error(e: ClientAuthError) -> OAuthError {
             error.description = description;
             error
         }
+        ClientAuthError::RateLimited {
+            status,
+            description,
+            headers,
+        } => OAuthError::new(
+            status,
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                "too_many_requests"
+            } else {
+                "temporarily_unavailable"
+            },
+            description,
+        )
+        .with_headers(headers),
         ClientAuthError::Server {
             description,
             sealed,
-        } => OAuthError::new(
+        } => {
+            let err = OAuthError::new(
+                if sealed {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                if sealed {
+                    "temporarily_unavailable"
+                } else {
+                    "server_error"
+                },
+                description,
+            );
             if sealed {
-                StatusCode::SERVICE_UNAVAILABLE
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("5"),
+                );
+                err.with_headers(headers)
             } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            if sealed {
-                "temporarily_unavailable"
-            } else {
-                "server_error"
-            },
-            description,
-        ),
+                err
+            }
+        }
     }
 }
 
@@ -221,7 +247,8 @@ pub(crate) async fn oauth_client_grant(
         .grant_type
         .as_deref()
         .ok_or_else(|| OAuthError::invalid_request("grant_type is required"))?;
-    let client = authenticate(state, credentials, AuthEndpoint::Token)
+    let credentials = credentials.clone().with_client_context(client_ctx.clone());
+    let client = authenticate(state, &credentials, AuthEndpoint::Token)
         .await
         .map_err(client_auth_error)?;
     let device = hekatekey_identity::device::GRANT_DEVICE_CODE;
@@ -487,6 +514,11 @@ async fn jwt_bearer(
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
 ) -> Result<Response, OAuthError> {
+    if client.method == TokenEndpointAuthMethod::None {
+        return Err(unauthorized_client(
+            "a public client cannot use the jwt-bearer grant",
+        ));
+    }
     let org_id = client.client.org_id.ok_or_else(|| {
         unauthorized_client("a client ID metadata document client cannot use the jwt-bearer grant")
     })?;
@@ -597,7 +629,7 @@ async fn jwt_bearer(
             .oauth
             .replay
             .record(
-                &format!("grant:{}", grant.issuer),
+                &format!("grant:{org_id}:{}", grant.issuer),
                 jti,
                 rules.time.accepted_until(grant.exp),
             )

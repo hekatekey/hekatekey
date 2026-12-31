@@ -382,6 +382,19 @@ pub async fn update_client(
 ) -> Result<Json<OAuthClientView>, AdminError> {
     require_client_admin(&state, &user, org_id).await?;
     let client = load_to_change(&state, org_id, &client_id).await?;
+    if state
+        .agents
+        .find_by_client(&client.client_id)
+        .await
+        .map_err(|e| internal_error("looking up the client's agent", e))?
+        .is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this client belongs to an AI agent; manage it through the agent routes",
+        )
+        .into());
+    }
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
     let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
@@ -450,6 +463,7 @@ pub async fn delete_client(
         .delete(&client.client_id)
         .await
         .map_err(|e| internal_error("deleting a client", e))?;
+    state.oauth.verified_secrets.remove(&client.client_id);
     crate::oauth::resources::forget_client(&state, &client.client_id).await;
     if let Some(agent) = agent {
         crate::ssf::events::agent_stopped(
@@ -501,6 +515,19 @@ pub async fn rotate_client_secret(
 ) -> Result<Json<OAuthClientView>, AdminError> {
     require_client_admin(&state, &user, org_id).await?;
     let client = load_to_change(&state, org_id, &client_id).await?;
+    if state
+        .agents
+        .find_by_client(&client.client_id)
+        .await
+        .map_err(|e| internal_error("looking up the client's agent", e))?
+        .is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this client belongs to an AI agent; manage its keys through the agent routes",
+        )
+        .into());
+    }
     if !client.auth_method().uses_secret() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -524,6 +551,7 @@ pub async fn rotate_client_secret(
         )
         .await
         .map_err(|e| internal_error("rotating a client secret", e))?;
+    state.oauth.verified_secrets.remove(&client.client_id);
     audit(
         &state,
         AuditEventType::ClientSecretRotated,

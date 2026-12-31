@@ -102,6 +102,11 @@ impl Ann {
 
     /// Set up an authenticator; its secret.
     async fn enroll(&self) -> String {
+        self.enroll_with_backup().await.0
+    }
+
+    /// Set up an authenticator; its secret and first backup code.
+    async fn enroll_with_backup(&self) -> (String, String) {
         let body = json!({ "password": PASSWORD });
         let enrolled = self.post("/auth/mfa/enroll", body).await;
         let secret = enrolled.body["secret"].as_str().unwrap().to_string();
@@ -110,7 +115,8 @@ impl Ann {
             .post("/auth/mfa/confirm", json!({ "code": code }))
             .await;
         assert_eq!(done.status, 200, "{}", done.text);
-        secret
+        let backup = done.body["backupCodes"][0].as_str().unwrap().to_string();
+        (secret, backup)
     }
 }
 
@@ -864,7 +870,7 @@ async fn a_second_factor_removed_ends_the_sign_in_that_used_it() {
     let (client, _) = register(app, &ann.world.owner, web_client(REDIRECT)).await;
     let everywhere = json!({ "allOrganizations": true });
     set_policy(app, &ann.world.owner, &client, everywhere).await;
-    let secret = ann.enroll().await;
+    let (secret, backup) = ann.enroll_with_backup().await;
 
     let browser = Browser::new(app);
     let request = Authorize::new(&client, REDIRECT);
@@ -874,7 +880,7 @@ async fn a_second_factor_removed_ends_the_sign_in_that_used_it() {
     let choice = browser.submit(&page, &[("code", &code)], None).await.page();
     let org = choice.attr("#organization-first", "value").unwrap();
 
-    let body = json!({ "password": PASSWORD });
+    let body = json!({ "code": backup });
     let removed = ann.post("/auth/mfa/disable", body).await;
     assert_eq!(removed.status, 204, "{}", removed.text);
     let choose = Some(("organization_id", org.as_str()));

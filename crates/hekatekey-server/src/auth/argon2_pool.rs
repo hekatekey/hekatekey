@@ -16,6 +16,7 @@
 //! people signing in with a password find the other half.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Duration as StdDuration;
 
 use hekatekey_core::Error;
 use hekatekey_identity::client::{
@@ -49,21 +50,35 @@ fn client_secret_concurrency() -> usize {
 static CLIENT_SECRET_LANE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(client_secret_concurrency())));
 
+/// Maximum time a caller waits for an Argon2id semaphore permit before
+/// failing fast so callers receive `503 Service Unavailable` with
+/// `Retry-After` rather than queuing indefinitely.
+pub const SEMAPHORE_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+const OVERLOADED_MESSAGE: &str = "argon2 concurrency semaphore timed out";
+
+/// Whether `err` indicates that the Argon2id pool could not grant a permit
+/// within [`SEMAPHORE_ACQUIRE_TIMEOUT`].
+pub(crate) fn is_overloaded(err: &Error) -> bool {
+    matches!(err, Error::Internal(msg) if msg == OVERLOADED_MESSAGE)
+}
+
 /// Number of Argon2id concurrency permits currently available.
 pub fn available_permits() -> usize {
     ARGON2_SEMAPHORE.available_permits()
 }
 
-/// Acquire a process-wide Argon2id permit asynchronously, then run `f` on
-/// Tokio's blocking thread pool while holding the permit until completion.
-async fn run_bounded<T, F>(f: F) -> Result<T, Error>
+/// Acquire a process-wide Argon2id permit asynchronously (bounded by
+/// `timeout`), then run `f` on Tokio's blocking thread pool while holding
+/// the permit until completion.
+async fn run_bounded_with_timeout<T, F>(timeout: StdDuration, f: F) -> Result<T, Error>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let permit = Arc::clone(&ARGON2_SEMAPHORE)
-        .acquire_owned()
+    let permit = tokio::time::timeout(timeout, Arc::clone(&ARGON2_SEMAPHORE).acquire_owned())
         .await
+        .map_err(|_| Error::Internal(OVERLOADED_MESSAGE.to_string()))?
         .map_err(|e| Error::Internal(format!("argon2 concurrency semaphore closed: {e}")))?;
 
     tokio::task::spawn_blocking(move || {
@@ -74,22 +89,46 @@ where
     .map_err(|e| Error::Internal(format!("argon2 blocking task failed: {e}")))
 }
 
+/// Acquire a process-wide Argon2id permit asynchronously, then run `f` on
+/// Tokio's blocking thread pool while holding the permit until completion.
+async fn run_bounded<T, F>(f: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    run_bounded_with_timeout(SEMAPHORE_ACQUIRE_TIMEOUT, f).await
+}
+
+/// [`run_bounded`], in the lane of client secrets.
+async fn run_in_client_lane_with_timeout<T, F>(timeout: StdDuration, f: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let started = std::time::Instant::now();
+    let place = tokio::time::timeout(timeout, Arc::clone(&CLIENT_SECRET_LANE).acquire_owned())
+        .await
+        .map_err(|_| Error::Internal(OVERLOADED_MESSAGE.to_string()))?
+        .map_err(|e| Error::Internal(format!("client secret semaphore closed: {e}")))?;
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(Error::Internal(OVERLOADED_MESSAGE.to_string()));
+    }
+    // Held by the work itself, which outlives a caller that hangs up.
+    run_bounded_with_timeout(remaining, move || {
+        let _place = place;
+        f()
+    })
+    .await
+}
+
 /// [`run_bounded`], in the lane of client secrets.
 async fn run_in_client_lane<T, F>(f: F) -> Result<T, Error>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let place = Arc::clone(&CLIENT_SECRET_LANE)
-        .acquire_owned()
-        .await
-        .map_err(|e| Error::Internal(format!("client secret semaphore closed: {e}")))?;
-    // Held by the work itself, which outlives a caller that hangs up.
-    run_bounded(move || {
-        let _place = place;
-        f()
-    })
-    .await
+    run_in_client_lane_with_timeout(SEMAPHORE_ACQUIRE_TIMEOUT, f).await
 }
 
 /// Hash a user password off the async executor under the Argon2id semaphore.
@@ -235,6 +274,18 @@ mod tests {
     fn max_concurrency_is_clamped_between_2_and_16() {
         let limit = max_concurrency();
         assert!((2..=16).contains(&limit), "unexpected limit: {limit}");
+    }
+
+    #[tokio::test]
+    async fn saturated_client_lane_fails_fast_with_overloaded() {
+        let permits: Vec<_> = (0..client_secret_concurrency())
+            .map(|_| Arc::clone(&CLIENT_SECRET_LANE).try_acquire_owned().unwrap())
+            .collect();
+        let err = run_in_client_lane_with_timeout(Duration::from_millis(25), || ())
+            .await
+            .expect_err("must time out when client lane is saturated");
+        drop(permits);
+        assert!(is_overloaded(&err), "unexpected error: {err}");
     }
 
     /// However many client secrets wait, a password is checked.

@@ -1026,8 +1026,11 @@ impl FromRequestParts<HekatekeyState> for Admin {
                 "HTTP 401 Unauthorized",
             ));
         };
-        // An agent never administers identities, nor in a person's name.
-        let acted = |token: &VerifiedToken| token.0.act.is_some() || token.0.agent_id.is_some();
+        // An agent never administers identities, nor in a person's name, nor
+        // through a token delegated to an agent via `may_act`.
+        let acted = |token: &VerifiedToken| {
+            token.0.act.is_some() || token.0.agent_id.is_some() || token.0.may_act.is_some()
+        };
         if parts.extensions.get::<VerifiedToken>().is_some_and(acted) {
             return Err(KcError::forbidden());
         }
@@ -1288,12 +1291,16 @@ pub(crate) fn log_without_effect(what: &str, name: &str, fields: &[String]) {
     }
 }
 
-/// Keycloak's `first`/`max` paging over an in-memory list.
+/// Maximum number of items returned in a single paged Admin API listing.
+pub(crate) const MAX_PAGE: usize = 1000;
+
+/// Keycloak's `first`/`max` paging over an in-memory list, capped at
+/// [`MAX_PAGE`] (including negative values such as `max = -1`).
 pub(crate) fn page<T>(items: Vec<T>, first: Option<i64>, max: Option<i64>) -> Vec<T> {
     let first = first.unwrap_or(0).max(0) as usize;
     let max = match max {
-        Some(max) if max >= 0 => max as usize,
-        _ => usize::MAX,
+        Some(max) if max >= 0 => (max as usize).min(MAX_PAGE),
+        _ => MAX_PAGE,
     };
     items.into_iter().skip(first).take(max).collect()
 }

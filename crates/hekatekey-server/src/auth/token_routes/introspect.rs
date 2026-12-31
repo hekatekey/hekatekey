@@ -28,6 +28,7 @@ pub(super) struct Caller {
 /// middleware already resolved.
 pub(super) async fn caller(
     auth: &HekatekeyState,
+    client_ctx: &ClientContext,
     headers: &HeaderMap,
     principal: Option<&Principal>,
     verified: Option<&super::super::VerifiedToken>,
@@ -42,7 +43,8 @@ pub(super) async fn caller(
         request.client_assertion.as_deref(),
     )
     .map_err(crate::clients::jwt_bearer::client_auth_error)?
-    .with_certificate(certificate.0.clone());
+    .with_certificate(certificate.0.clone())
+    .with_client_context(client_ctx.clone());
     if credentials.is_for_oauth_client() {
         let client = crate::clients::authenticator::authenticate(
             auth,
@@ -89,7 +91,7 @@ pub(super) async fn caller(
         request.client_id.as_deref(),
         request.client_secret.as_deref(),
     )? {
-        let client = authenticate_client(auth, &presented).await?;
+        let client = authenticate_client(auth, &presented, client_ctx).await?;
         return Ok(Some(Caller {
             org_id: client.org_id,
             api_key: Some(client.client_id),
@@ -226,6 +228,7 @@ pub async fn introspect(
     let jwt = wants_introspection_jwt(&headers);
     let caller = caller(
         auth,
+        &client,
         &headers,
         principal.as_deref(),
         verified.as_deref(),
@@ -622,7 +625,8 @@ pub async fn revoke(
         request.client_assertion.as_deref(),
     )
     .map_err(crate::clients::jwt_bearer::client_auth_error)?
-    .with_certificate(certificate.0.clone());
+    .with_certificate(certificate.0.clone())
+    .with_client_context(client.clone());
     let oauth_client = if credentials.is_for_oauth_client() {
         Some(
             crate::clients::authenticator::authenticate(
@@ -642,7 +646,7 @@ pub async fn revoke(
         },
         None => match presented_client(&headers, client_id, client_secret)? {
             Some(presented) => {
-                let client = authenticate_client(auth, &presented).await?;
+                let client = authenticate_client(auth, &presented, &client).await?;
                 Revoker::Confidential {
                     client_id: client.client_id,
                     org_id: client.org_id,
