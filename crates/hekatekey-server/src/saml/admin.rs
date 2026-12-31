@@ -553,6 +553,23 @@ pub(crate) async fn new_provider(
     })
 }
 
+/// Update `existing` in `org_id` with `input`.
+pub(crate) async fn update_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    existing: &SamlIdentityProvider,
+    input: ProviderInput,
+) -> Result<SamlIdentityProvider, ApiError> {
+    let fields = prepare(state, org_id, input, Some(existing)).await?;
+    state
+        .saml
+        .store
+        .update_provider(existing, &fields)
+        .await
+        .map_err(|e| internal_error("updating SAML provider", e))?
+        .ok_or_else(changed_meanwhile)
+}
+
 /// What the audit log keeps of a provider: what decides who signs in.
 pub(crate) fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
     let settings = &provider.settings;

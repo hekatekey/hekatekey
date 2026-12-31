@@ -105,8 +105,16 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
     // What the metadata says takes the place of these.
     let own = |key: &str| cfg_str(config, key).filter(|_| metadata_url.is_none());
     let certificates = own("signingCertificate").map(|list| {
-        let each = list.split(',').map(certificate);
-        each.collect::<Result<Vec<_>, _>>()
+        let certs: Vec<_> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(certificate)
+            .collect::<Result<Vec<_>, _>>()?;
+        if certs.is_empty() {
+            return Err("at least one certificate is required".to_string());
+        }
+        Ok(certs)
     });
     let certificates = certificates
         .transpose()
@@ -636,6 +644,88 @@ async fn create_saml(
     Ok(without_effect(created(state, &path).await, &left_out))
 }
 
+async fn update_saml(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    existing: &SamlIdentityProvider,
+    body: Value,
+) -> KcResult<Response> {
+    let body = typed(Kind::Provider, body)?;
+    let Unmapped {
+        unsupported,
+        left_out,
+    } = unmapped(&body);
+    if !unsupported.is_empty() {
+        let message = format!("not supported: {}", unsupported.join("; "));
+        return Err(KcError::not_implemented(message));
+    }
+    let mut input = saml_input(&existing.alias, &body)?;
+    // Preserve native-only SAML settings that Keycloak's representation does not carry.
+    input.link_by_email = existing.settings.link_by_email;
+    input.allow_idp_initiated = existing.settings.allow_idp_initiated;
+    input.group_mappings = existing
+        .settings
+        .group_mappings
+        .iter()
+        .map(|m| saml::SamlGroupMapping {
+            value: m.value.clone(),
+            group_id: m.group_id,
+        })
+        .collect();
+    input.metadata_certificate_pem = existing
+        .settings
+        .metadata
+        .as_ref()
+        .and_then(|m| m.certificate_pem.clone());
+
+    let existing_metadata_url = existing.settings.metadata.as_ref().map(|m| m.url.as_str());
+    let (existing_principal_type, existing_principal_attribute) = match &existing.settings.principal
+    {
+        SamlPrincipal::Subject => (SamlPrincipalType::Subject, None),
+        SamlPrincipal::Attribute(attr) => (SamlPrincipalType::Attribute, Some(attr.as_str())),
+        SamlPrincipal::FriendlyAttribute(attr) => {
+            (SamlPrincipalType::FriendlyAttribute, Some(attr.as_str()))
+        }
+    };
+    let requested_name_id_format = input
+        .name_id_format
+        .as_deref()
+        .unwrap_or(hekatekey_identity::saml::NAMEID_FORMAT_EMAIL);
+    let trust_changed = input.entity_id.as_deref() != Some(existing.entity_id.as_str())
+        || input.sso_url.as_deref() != Some(existing.sso_url.as_str())
+        || input.x509_certs_pem.as_deref() != Some(existing.x509_certs_pem.as_slice())
+        || input.metadata_url.as_deref() != existing_metadata_url
+        || input.want_assertions_signed != existing.want_assertions_signed
+        || input.jit_provisioning != existing.jit_provisioning
+        || (input.enabled && !existing.enabled)
+        || requested_name_id_format != existing.name_id_format
+        || (input.principal_type, input.principal_attribute.as_deref())
+            != (existing_principal_type, existing_principal_attribute)
+        || input.sync_mode != existing.settings.sync_mode;
+    if trust_changed {
+        admin.check_vouching()?;
+    }
+
+    let updated = saml::update_provider(state, realm.org_id, existing, input).await?;
+    let mut told = saml::audited(&updated);
+    told["leftOut"] = json!(left_out);
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::SamlProviderUpdated,
+            None,
+            told,
+        )
+        .await;
+    log_without_effect("identity provider", &updated.alias, &left_out);
+    Ok(without_effect(
+        StatusCode::NO_CONTENT.into_response(),
+        &left_out,
+    ))
+}
+
 /// `GET /admin/realms/{realm}/identity-provider/instances/{alias}`.
 pub(super) async fn get(
     State(state): State<HekatekeyState>,
@@ -665,10 +755,8 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    if saml_provider(&state, realm.org_id, &alias).await?.is_some() {
-        return Err(KcError::not_implemented(
-            "a SAML provider is changed at /organizations/current/saml/providers",
-        ));
+    if let Some(existing) = saml_provider(&state, realm.org_id, &alias).await? {
+        return update_saml(&state, &admin, &realm, &existing, body).await;
     }
     let existing = state
         .storage

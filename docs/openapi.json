@@ -6094,6 +6094,128 @@
         ]
       }
     },
+    "/login/broker-confirm-link": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: render the Confirm Account Link form (`idp-confirm-link`).",
+        "operationId": "confirm_link_page",
+        "parameters": [
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The confirm account link form",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: verify existing account password (and MFA if enrolled)\nbefore linking the federated identity and completing sign-in.",
+        "operationId": "confirm_link_submit",
+        "requestBody": {
+          "description": "interaction, csrf, password, optional code (MFA)",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "To the next step, or back to the form with an error"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/login/broker-review": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: render the Review Profile form (`idp-review-profile`).",
+        "operationId": "review_page",
+        "parameters": [
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The profile review form",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: submit reviewed profile fields and complete sign-in.",
+        "operationId": "review_submit",
+        "requestBody": {
+          "description": "interaction, csrf, email, firstName, lastName, username",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "To the next step, or back to the form with an error"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/login/mfa": {
       "get": {
         "tags": [
@@ -13558,6 +13680,13 @@
               "type": "string"
             },
             "description": "The applications that may read them, by `clientId`. None unless named."
+          },
+          "updateProfileOnFirstLogin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First-broker-login profile review mode: `off`, `missing`, or `on`."
           }
         },
         "additionalProperties": false

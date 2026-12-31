@@ -93,6 +93,9 @@ pub struct ProviderSettings {
     /// Not shown on the sign-in page; `kc_idp_hint` still names it.
     #[serde(skip_serializing_if = "is_false")]
     pub hide_on_login: bool,
+    /// First-broker-login profile review mode (`off`, `missing`, `on`).
+    #[serde(skip_serializing_if = "UpdateProfileMode::is_off")]
+    pub update_profile_on_first_login: UpdateProfileMode,
     /// Synchronization mode for profile updates and IdP mappers (`IMPORT`, `FORCE`, `LEGACY`).
     #[serde(default, skip_serializing_if = "is_default_sync_mode")]
     pub sync_mode: SyncMode,
@@ -100,6 +103,43 @@ pub struct ProviderSettings {
 
 fn is_default_sync_mode(mode: &SyncMode) -> bool {
     *mode == SyncMode::Import
+}
+
+/// Whether first-time brokered sign-in pauses for the user to review/complete
+/// their profile (`idp-review-profile`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateProfileMode {
+    /// Do not prompt for profile review on first broker login.
+    #[default]
+    Off,
+    /// Prompt only when email, first name, or last name is missing.
+    Missing,
+    /// Always prompt on first broker login before completing sign-in.
+    On,
+}
+
+impl UpdateProfileMode {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Missing => "missing",
+            Self::On => "on",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" => Some(Self::Off),
+            "missing" => Some(Self::Missing),
+            "on" | "true" => Some(Self::On),
+            _ => None,
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {

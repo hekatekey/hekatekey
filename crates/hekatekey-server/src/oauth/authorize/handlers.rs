@@ -21,6 +21,8 @@ pub(crate) fn step_url(
         }
         Step::Registration => "/login/register",
         Step::SecondFactor => "/login/mfa",
+        Step::BrokerReview => "/login/broker-review",
+        Step::BrokerConfirmLink => "/login/broker-confirm-link",
         Step::Organization { .. } => "/login/organization",
         Step::Consent { .. } => "/consent",
         Step::RequiredAction { .. } => "/login/action",
@@ -83,6 +85,7 @@ pub(super) async fn start(
         left,
         cookies: Vec::new(),
         in_browser: true,
+        pending_step_up: None,
     };
     let step = match advance(state, headers, client_ctx, &mut flow).await {
         Ok(step) => step,
@@ -104,10 +107,17 @@ pub(super) async fn start(
         Err(e) => return e.into_response(),
     };
     let hint = matches!(step, Step::Login).then(|| take_hint(&mut flow.request));
-    let created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
+    let mut created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
         Ok(created) => created,
         Err(e) => return e.into_response(),
     };
+    if let Some((org_id, pending)) = flow.pending_step_up.take() {
+        created.state.organization_id = Some(org_id);
+        created.state.pending_second_factor = Some(pending);
+        if let Err(e) = interaction::save(state, &created).await {
+            return e.into_response();
+        }
+    }
     let mut cookies = std::mem::take(&mut flow.cookies);
     cookies.extend(binding_cookie);
 
@@ -158,10 +168,17 @@ async fn provider_to_go_to(
         None => p.is_default && (any_age || p.dates_sign_ins),
     });
     // Two from before an alias was one provider's: the page says so.
-    let (Some(provider), None) = (named.next(), named.next()) else {
-        return None;
+    let provider_alias = match (named.next(), named.next()) {
+        (Some(provider), None) => provider.alias.clone(),
+        (None, None) if hint.is_none() => {
+            let login_hint = flow.request.login_hint.as_deref()?;
+            crate::keycloak::admin::organizations::discover_provider(state, org_id, login_hint)
+                .await
+                .ok()??
+        }
+        _ => return None,
     };
-    let url = crate::broker::sign_in_url(&flow.config.issuer, org_id, &provider.alias, interaction);
+    let url = crate::broker::sign_in_url(&flow.config.issuer, org_id, &provider_alias, interaction);
     Some(match flow.request.login_hint.as_deref() {
         Some(login) => super::super::append_query(&url, &[("login_hint", login)]),
         None => url,
@@ -402,6 +419,7 @@ pub(crate) async fn flow_for(
         left,
         cookies: Vec::new(),
         in_browser,
+        pending_step_up: None,
     })
 }
 

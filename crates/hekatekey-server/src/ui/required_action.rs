@@ -943,7 +943,24 @@ async fn second_factor_added(
         end_sign_in(state, interaction).await?;
         return Ok(Done::Ended);
     };
-    renew(state, interaction, renewed).await?;
+    if let Some(done) = interaction.state.authenticated.as_mut() {
+        done.evidence = Some(renewed);
+        if !done.amr.iter().any(|method| method == "otp") {
+            done.amr.push("otp".to_string());
+        }
+        if !done.amr.iter().any(|method| method == "mfa") {
+            done.amr.push("mfa".to_string());
+        }
+    } else {
+        interaction.state.authenticated = Some(crate::oauth::interaction::Authenticated {
+            user_id,
+            auth_time: Utc::now(),
+            amr: hekatekey_identity::oidc::amr_for(Some("totp")),
+            federated_org: None,
+            evidence: Some(renewed),
+        });
+    }
+    interaction::save(state, interaction).await?;
     Ok(Done::Success)
 }
 

@@ -465,6 +465,20 @@ pub async fn metadata_response(state: &HekatekeyState) -> Result<Response, ApiEr
     };
     let catalog = settings.scope_catalog.scopes().clone();
     let mut document = discovery_document(&config, &catalog, &settings.clients, &settings.oauth);
+    if let Some(realm) = crate::keycloak::current() {
+        if let Ok(doc) = realm.keycloak().realm_document(realm.org_id).await {
+            let map = hekatekey_identity::oidc::AcrLoaMap::from_attributes(doc.get("attributes"));
+            for key in map.keys() {
+                if !document
+                    .acr_values_supported
+                    .iter()
+                    .any(|existing| existing == key)
+                {
+                    document.acr_values_supported.push(key.to_string());
+                }
+            }
+        }
+    }
     // RFC 9728 §4: the deployment-wide registrations (an organization's
     // own resources are its business).
     document.protected_resources = super::resources::registered_resources(state, None).await?;

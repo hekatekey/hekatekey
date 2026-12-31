@@ -101,6 +101,7 @@ fn every_collection_is_read_or_refused() {
         "groups",
         "identityProviders",
         "identityProviderMappers",
+        "organizations",
         "roles",
         "scopeMappings",
         "clientScopeMappings",
@@ -382,16 +383,17 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         "resetPasswordAllowed": false, "editUsernameAllowed": true,
         "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
-        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}" }
+        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}", "acr.uri.map": "{\"gold\":\"https://example.test/gold\"}" }
     }));
     let told = told.ok().unwrap().left_out;
     assert!(!told.contains("resetPasswordAllowed"), "{told:?}");
     assert!(!told.contains("editUsernameAllowed"), "{told:?}");
+    assert!(!told.contains("attributes.acr.loa.map"), "{told:?}");
     for field in [
         "otpPolicyLookAheadWindow",
         "otpPolicyPeriod",
         "sslRequired",
-        "attributes.acr.loa.map",
+        "attributes.acr.uri.map",
     ] {
         assert!(told.contains(field), "{field}: {told:?}");
     }
@@ -574,6 +576,7 @@ mod partial_import {
                 email: Some("ada@example.test".into()),
             }],
             providers: [("hub".to_string(), ID(11))].into(),
+            organizations: Vec::new(),
             provider_mappers: BTreeMap::new(),
         }
     }
@@ -958,4 +961,157 @@ fn mappers_and_scope_mappings_are_read_as_their_routes_do() {
         assert_eq!(refused.invalid.len(), 1, "{refused:?}");
         assert!(!format!("{refused:?}").contains("hidden"), "{refused:?}");
     }
+}
+
+#[test]
+fn organizations_are_read_and_validated() {
+    let realm = json!({
+        "users": [
+            { "username": "alice", "email": "alice@acme.example", "enabled": true }
+        ],
+        "identityProviders": [
+            {
+                "alias": "corp-oidc",
+                "providerId": "oidc",
+                "enabled": true,
+                "config": {
+                    "authorizationUrl": "https://idp.example/auth",
+                    "tokenUrl": "https://idp.example/token",
+                    "clientId": "hekate",
+                    "clientSecret": "secret-value"
+                }
+            }
+        ],
+        "organizations": [
+            {
+                "name": "Acme Corp",
+                "alias": "acme-corp",
+                "enabled": true,
+                "description": "Primary tenant",
+                "redirectUrl": "https://acme.example/home",
+                "domains": [
+                    { "name": "ACME.Example", "verified": true }
+                ],
+                "attributes": { "tier": ["enterprise"] },
+                "members": [
+                    { "username": "alice" }
+                ],
+                "identityProviders": [
+                    { "alias": "corp-oidc" }
+                ]
+            }
+        ]
+    });
+    let contents = read_body(realm.clone()).ok().unwrap();
+    assert_eq!(contents.organizations.len(), 1);
+    let org = &contents.organizations[0];
+    assert_eq!(org.name, "Acme Corp");
+    assert_eq!(org.alias, "acme-corp");
+    assert_eq!(org.domains.len(), 1);
+    assert_eq!(org.domains[0].name, "acme.example");
+    assert!(org.domains[0].verified);
+    assert_eq!(org.members.len(), 1);
+    assert_eq!(org.members[0].username.as_deref(), Some("alice"));
+    assert_eq!(org.identity_providers, ["corp-oidc"]);
+
+    type Change = fn(&mut Value);
+    let wrong: [Change; 10] = [
+        |r| r["organizations"][0]["name"] = json!(""),
+        |r| r["organizations"][0]["domains"] = json!("not-an-array"),
+        |r| r["organizations"][0]["domains"][0]["name"] = json!("https://bad.example/path"),
+        |r| r["organizations"][0]["members"][0]["username"] = json!("ghost"),
+        |r| r["organizations"][0]["identityProviders"][0]["alias"] = json!("missing-idp"),
+        |r| r["organizations"][0]["attributes"] = json!({ "": ["v"] }),
+        |r| r["organizations"][0]["attributes"] = json!({ "k".repeat(256): ["v"] }),
+        |r| r["organizations"][0]["attributes"] = json!({ "k": ["v".repeat(4_001)] }),
+        |r| {
+            let mut attrs = serde_json::Map::new();
+            for i in 0..101 {
+                attrs.insert(format!("k{i}"), json!(["v"]));
+            }
+            r["organizations"][0]["attributes"] = Value::Object(attrs);
+        },
+        |r| {
+            let vals: Vec<Value> = (0..101).map(|i| json!(format!("v{i}"))).collect();
+            r["organizations"][0]["attributes"] = json!({ "many": vals });
+        },
+    ];
+    for change in wrong {
+        let mut bad = realm.clone();
+        change(&mut bad);
+        let refused = refused(bad);
+        assert!(
+            !refused.invalid.is_empty(),
+            "expected invalid organization to be refused: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn partial_import_handles_organization_conflicts() {
+    use super::partial::{read_partial, KnownOrganization};
+    use uuid::Uuid;
+
+    let existing_id = Uuid::from_u128(42);
+    let body = json!({
+        "ifResourceExists": "SKIP",
+        "organizations": [
+            {
+                "name": "Existing Org",
+                "alias": "existing-org",
+                "domains": [{ "name": "existing.example", "verified": true }]
+            },
+            {
+                "name": "Fresh Org",
+                "alias": "fresh-org",
+                "domains": [{ "name": "fresh.example", "verified": false }]
+            }
+        ]
+    });
+    let mut existing = super::partial::Known {
+        scopes: Default::default(),
+        clients: Default::default(),
+        roles: Default::default(),
+        groups: Default::default(),
+        users: Vec::new(),
+        providers: Default::default(),
+        organizations: Vec::new(),
+        provider_mappers: Default::default(),
+    };
+    existing.organizations.push(KnownOrganization {
+        id: existing_id,
+        name: "Existing Org".into(),
+        alias: "existing-org".into(),
+    });
+
+    let rules = Rules {
+        realm: "bakery",
+        registration: &RegistrationPolicy::default(),
+        fapi: false,
+        email_as_username: false,
+    };
+
+    // SKIP leaves existing untouched and adds only Fresh Org
+    let map = body.as_object().cloned().unwrap();
+    let skipped = read_partial(&map, rules, &existing, true).ok().unwrap();
+    assert_eq!(skipped.contents.organizations.len(), 1);
+    assert_eq!(skipped.contents.organizations[0].alias, "fresh-org");
+    assert!(skipped.replaced_organizations.is_empty());
+
+    // FAIL rejects duplicate
+    let mut fail_map = body.as_object().cloned().unwrap();
+    fail_map.insert("ifResourceExists".into(), json!("FAIL"));
+    let err = read_partial(&fail_map, rules, &existing, true)
+        .err()
+        .unwrap();
+    assert_eq!(err.conflicts.len(), 1, "{err:?}");
+
+    // OVERWRITE records existing org id for replacement and imports both
+    let mut overwrite_map = body.as_object().cloned().unwrap();
+    overwrite_map.insert("ifResourceExists".into(), json!("OVERWRITE"));
+    let overwritten = read_partial(&overwrite_map, rules, &existing, true)
+        .ok()
+        .unwrap();
+    assert_eq!(overwritten.contents.organizations.len(), 2);
+    assert_eq!(overwritten.replaced_organizations, [existing_id]);
 }

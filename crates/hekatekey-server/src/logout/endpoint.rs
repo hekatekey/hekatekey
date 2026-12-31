@@ -107,6 +107,10 @@ pub struct LogoutRequest {
     /// user; the RP is then never redirected to.
     #[serde(default)]
     pub problem: Option<String>,
+    /// Issuer under which this request was validated, preventing a stored
+    /// cross-site POST request from being picked up under another realm.
+    #[serde(default)]
+    pub issuer: Option<String>,
 }
 
 impl LogoutRequest {
@@ -140,6 +144,7 @@ pub(crate) async fn parse_request(
 
     let mut request = LogoutRequest {
         csrf: random_token(),
+        issuer: Some(config.issuer.clone()),
         ..LogoutRequest::default()
     };
     if params.first_repeated(&[]).is_some() {
@@ -266,7 +271,12 @@ fn is_form(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"))
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
 }
 
 /// The end-session endpoint, `GET` (RP-Initiated Logout §2).
@@ -310,6 +320,13 @@ pub async fn logout_get(
             Err(e) => return crate::internal_error("loading a logout request", e).into_response(),
         };
         let request: LogoutRequest = serde_json::from_value(row.state).unwrap_or_default();
+        if request
+            .issuer
+            .as_deref()
+            .is_some_and(|issuer| issuer != config.issuer)
+        {
+            return expired_page(&state, &headers, locale).await;
+        }
         return present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
     }
     let request = match parse_request(&state, &headers, &config, &params).await {
@@ -361,6 +378,17 @@ pub async fn logout_post(
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };
+    let hint_is_enough = settings.logout.skip_confirmation_with_id_token_hint
+        || crate::keycloak::current().is_some();
+    if hint_is_enough {
+        match interaction::browser_session_to_end(&state, &headers).await {
+            Ok(Some(session)) if hint_names_session(&state, &request, &session).await => {
+                return present(&state, &headers, &client_ctx, &config, request, None).await;
+            }
+            Ok(_) => {}
+            Err(e) => return e.into_response(),
+        }
+    }
     let id = Uuid::new_v4();
     let document = serde_json::to_value(&request).unwrap_or(Value::Null);
     if let Err(e) = state

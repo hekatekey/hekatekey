@@ -4,6 +4,7 @@
 <h1 class="ws-title">{{ t["login.heading"] }}</h1>
 {% if client %}<p class="ws-subtitle">{{ t["login.continue_to"] }} <strong>{{ client.name }}</strong></p>{% endif %}
 {% if form.error %}<div class="ws-alert" role="alert" id="login-error">{{ form.error }}</div>{% endif %}
+{% if password_enabled %}
 <form class="ws-form" method="post" action="{{ urls.action }}">
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -19,8 +20,31 @@
   <label class="ws-check"><input type="checkbox" id="remember-me" name="rememberMe" value="on"{% if remembered %} checked{% endif %}> {{ t["login.remember_me"] }}</label>
   {% endif %}
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
+  {% if org_discovery %}
+  <button class="ws-button ws-button-secondary" id="org-discover-submit" name="discover" value="1" type="submit" formnovalidate>{{ t["login.continue_sso"] }}</button>
+  {% endif %}
 </form>
-{% if reset_password_url %}<p class="ws-note"><a id="forgot-password" href="{{ reset_password_url }}">{{ t["login.forgot_password"] }}</a></p>{% endif %}
+{% endif %}
+{% if webauthn %}
+{% if password_enabled %}<div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>{% endif %}
+<form class="ws-form" id="passkey-login-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div id="webauthn-options" data-options="{{ webauthn.optionsJson }}"></div>
+  <input type="hidden" id="challenge-id" name="challenge-id" value="{{ webauthn.challengeId }}">
+  <input type="hidden" id="credential-id" name="credential-id" value="">
+  <input type="hidden" id="client-data-json" name="client-data-json" value="">
+  <input type="hidden" id="authenticator-data" name="authenticator-data" value="">
+  <input type="hidden" id="signature" name="signature" value="">
+  <input type="hidden" id="user-handle" name="user-handle" value="">
+  <input type="hidden" id="method" name="method" value="webauthn">
+  {% if remember_me %}
+  <input type="hidden" id="passkey-remember-me" name="rememberMe" value="{% if remembered %}on{% endif %}">
+  {% endif %}
+  <button class="ws-button{% if password_enabled %} ws-button-secondary{% endif %}" id="login-webauthn-submit" type="submit">{{ t["login.passkey"] }}</button>
+</form>
+{% endif %}
+{% if password_enabled and reset_password_url %}<p class="ws-note"><a id="forgot-password" href="{{ reset_password_url }}">{{ t["login.forgot_password"] }}</a></p>{% endif %}
 {% if registration_url %}<p class="ws-note"><a id="register-link" href="{{ registration_url }}">{{ t["login.register"] }}</a></p>{% endif %}
 {% if identity_providers %}
 <div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>

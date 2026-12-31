@@ -333,12 +333,19 @@ pub(super) fn check_policy(
 
 /// A field Keycloak does not have is refused, as there.
 fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
-    match keycloak_realm::client_unknown(body).first() {
-        None => Ok(()),
-        Some(field) => Err(KcError::bad_request(format!(
+    if let Some(field) = keycloak_realm::client_unknown(body).first() {
+        return Err(KcError::bad_request(format!(
             "Unrecognized field {field:?} (class ClientRepresentation)"
-        ))),
+        )));
     }
+    if let Some(raw) = body
+        .get("attributes")
+        .and_then(|attrs| attrs.get(hekatekey_identity::oidc::ACR_LOA_MAP_ATTRIBUTE))
+        .and_then(Value::as_str)
+    {
+        hekatekey_identity::oidc::AcrLoaMap::parse(raw).map_err(KcError::bad_request)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]

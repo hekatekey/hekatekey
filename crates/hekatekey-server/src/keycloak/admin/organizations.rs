@@ -5,11 +5,17 @@
 //! not get clients or an issuer of their own. Domains are stored and do not
 //! change sign-in.
 
+use std::collections::{BTreeMap, HashMap};
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_contents::partial::{KnownOrganization, ResourceType};
+use hekatekey_identity::keycloak_contents::NewOrganization;
+use hekatekey_identity::keycloak_import::ImportSummary;
+use hekatekey_identity::scim::precis::user_name_key;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -610,14 +616,51 @@ fn domains(value: Option<&Value>) -> Result<Vec<Value>, Error> {
     items.iter().map(one_domain).collect()
 }
 
+fn is_valid_dns_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > MAX_NAME
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn normalize_domain_pattern(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NAME {
+        return Err(Error::bad_request("a domain needs a name"));
+    }
+    if trimmed.eq_ignore_ascii_case("ANY") {
+        return Ok("ANY".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(suffix) = lower.strip_prefix("*.") {
+        if !is_valid_dns_domain(suffix) {
+            return Err(Error::bad_request("invalid wildcard domain pattern"));
+        }
+        return Ok(format!("*.{suffix}"));
+    }
+    if !is_valid_dns_domain(&lower) {
+        return Err(Error::bad_request("invalid domain name"));
+    }
+    Ok(lower)
+}
+
 fn one_domain(value: &Value) -> Result<Value, Error> {
     let Some(domain) = value.as_object() else {
         return Err(Error::bad_request("a domain must be an object"));
     };
-    let name = domain.get("name").and_then(Value::as_str).unwrap_or("");
-    if name.is_empty() || name.len() > MAX_NAME {
-        return Err(Error::bad_request("a domain needs a name"));
-    }
+    let raw = domain.get("name").and_then(Value::as_str).unwrap_or("");
+    let name = normalize_domain_pattern(raw)?;
     let verified = match domain.get("verified") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -779,6 +822,171 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Known organizations of `realm` for `partialImport` conflict detection.
+pub(super) async fn known(
+    state: &HekatekeyState,
+    realm: &Realm,
+) -> KcResult<Vec<KnownOrganization>> {
+    let orgs = load(state, realm).await?;
+    Ok(orgs
+        .into_iter()
+        .filter_map(|org| {
+            let id = text(&org, "id").and_then(|raw| Uuid::parse_str(&raw).ok())?;
+            let name = text(&org, "name")?;
+            let alias = text(&org, "alias").unwrap_or_else(|| name.clone());
+            Some(KnownOrganization { id, name, alias })
+        })
+        .collect())
+}
+
+/// Apply imported Keycloak organizations onto the realm document, resolving
+/// member usernames/ids and identity provider aliases against the realm.
+pub(super) async fn apply_imported(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    imported: &[NewOrganization],
+    replaced_ids: &[Uuid],
+    summary: &ImportSummary,
+) -> KcResult<BTreeMap<String, Uuid>> {
+    if imported.is_empty() && replaced_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let records = users::all_records(state, org_id).await?;
+    let mut by_id: HashMap<Uuid, String> = HashMap::with_capacity(records.len());
+    let mut by_name: HashMap<String, String> = HashMap::with_capacity(records.len());
+    for record in &records {
+        let id_str = record.user_id.to_string();
+        by_id.insert(record.user_id, id_str.clone());
+        if let Some(key) = user_name_key(&record.user_name()) {
+            by_name.insert(key, id_str);
+        }
+    }
+    for ((kind, name), id) in &summary.written {
+        if *kind == ResourceType::User {
+            let id_str = id.to_string();
+            by_id.entry(*id).or_insert_with(|| id_str.clone());
+            if let Some(key) = user_name_key(name) {
+                by_name.entry(key).or_insert(id_str);
+            }
+        }
+    }
+
+    let mut provider_aliases: HashMap<String, String> = HashMap::new();
+    for provider in state.storage.identity_providers.list(org_id).await? {
+        provider_aliases.insert(provider.alias.to_ascii_lowercase(), provider.alias);
+    }
+    for provider in state.storage.saml.list_providers(org_id).await? {
+        provider_aliases.insert(provider.alias.to_ascii_lowercase(), provider.alias);
+    }
+
+    let mut drafted = Vec::with_capacity(imported.len());
+    let mut written_ids = BTreeMap::new();
+    for org in imported {
+        let id = org.id.unwrap_or_else(Uuid::now_v7);
+        let id_str = id.to_string();
+        let mut resolved_members = Vec::with_capacity(org.members.len());
+        for member in &org.members {
+            let found = member
+                .id
+                .and_then(|uid| by_id.get(&uid).cloned())
+                .or_else(|| {
+                    member
+                        .username
+                        .as_deref()
+                        .and_then(user_name_key)
+                        .and_then(|key| by_name.get(&key).cloned())
+                });
+            if let Some(member_id) = found {
+                if !resolved_members.contains(&member_id) {
+                    resolved_members.push(member_id);
+                }
+            }
+        }
+        let mut resolved_providers = Vec::with_capacity(org.identity_providers.len());
+        for alias in &org.identity_providers {
+            let canonical = provider_aliases
+                .get(&alias.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| alias.clone());
+            if !resolved_providers
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&canonical))
+            {
+                resolved_providers.push(canonical);
+            }
+        }
+        let domains: Vec<Value> = org
+            .domains
+            .iter()
+            .map(|d| json!({ "name": d.name, "verified": d.verified }))
+            .collect();
+        let mut attrs = Map::new();
+        for (k, v) in &org.attributes {
+            attrs.insert(k.clone(), json!(v));
+        }
+        let mut entry = json!({
+            "id": id_str,
+            "name": org.name,
+            "alias": org.alias,
+            "enabled": org.enabled,
+            "domains": domains,
+            "attributes": Value::Object(attrs),
+            "members": resolved_members,
+            "identityProviders": resolved_providers,
+        });
+        if let Some(description) = &org.description {
+            entry["description"] = json!(description);
+        }
+        if let Some(redirect_url) = &org.redirect_url {
+            entry["redirectUrl"] = json!(redirect_url);
+        }
+        written_ids.insert(org.name.clone(), id);
+        drafted.push(entry);
+    }
+
+    let replaced_strings: Vec<String> = replaced_ids.iter().map(Uuid::to_string).collect();
+    state
+        .keycloak()
+        .update_realm_document(org_id, &|doc| {
+            let mut existing = read_orgs(doc);
+            if !replaced_strings.is_empty() {
+                existing
+                    .retain(|org| text(org, "id").is_none_or(|id| !replaced_strings.contains(&id)));
+            }
+            if existing.len() + drafted.len() > MAX_ORGS {
+                return Err(Error::bad_request("too many organizations"));
+            }
+            for entry in &drafted {
+                let name = text(entry, "name").unwrap_or_default();
+                let alias = text(entry, "alias").unwrap_or_default();
+                unique(&existing, &name, &alias, None)?;
+                existing.push(entry.clone());
+            }
+            write_orgs(doc, existing);
+            Ok(())
+        })
+        .await?;
+    Ok(written_ids)
+}
+
+/// Export Keycloak organizations for `POST /partial-export`.
+pub(super) async fn export(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<Value>> {
+    let orgs = load(state, realm).await?;
+    if orgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(orgs.len());
+    for org in orgs {
+        let mut shown = public(&org, false);
+        let providers: Vec<Value> = provider_ids(&org).into_iter().map(provider_json).collect();
+        if !providers.is_empty() {
+            shown["identityProviders"] = Value::Array(providers);
+        }
+        out.push(shown);
+    }
+    Ok(out)
+}
+
 async fn created_at(
     state: &HekatekeyState,
     realm: &Realm,
@@ -792,4 +1000,249 @@ async fn created_at(
         response.headers_mut().insert(header::LOCATION, value);
     }
     Ok(response)
+}
+
+/// Extract the lowercase email domain if `email` has the shape `local@domain`
+/// with a valid DNS domain part.
+fn email_domain(email: &str) -> Option<String> {
+    let trimmed = email.trim();
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let lower = domain.to_ascii_lowercase();
+    is_valid_dns_domain(&lower).then_some(lower)
+}
+
+/// Specificity score when `pattern` matches `email_domain`:
+/// exact match > longest wildcard subdomain suffix > `ANY`.
+fn domain_specificity(pattern: &str, email_domain: &str) -> Option<usize> {
+    if pattern.eq_ignore_ascii_case("ANY") {
+        return Some(0);
+    }
+    let pattern = pattern.to_ascii_lowercase();
+    if pattern == email_domain {
+        return Some(usize::MAX);
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if email_domain.len() > suffix.len() + 1
+            && email_domain.ends_with(suffix)
+            && email_domain.as_bytes()[email_domain.len() - suffix.len() - 1] == b'.'
+        {
+            return Some(suffix.len() + 1);
+        }
+    }
+    None
+}
+
+/// Match `email` against enabled organizations in `orgs` that have verified
+/// domains and an enabled linked identity provider from `enabled_aliases`.
+fn match_org_provider(orgs: &[Value], enabled_aliases: &[String], email: &str) -> Option<String> {
+    let domain = email_domain(email)?;
+    let mut best: Option<(usize, String)> = None;
+    for org in orgs {
+        if org.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let linked = provider_ids(org).into_iter().find_map(|alias| {
+            enabled_aliases
+                .iter()
+                .find(|enabled| enabled.eq_ignore_ascii_case(&alias))
+                .cloned()
+        });
+        let Some(provider_alias) = linked else {
+            continue;
+        };
+        let Some(domains) = org.get("domains").and_then(Value::as_array) else {
+            continue;
+        };
+        let best_for_org = domains
+            .iter()
+            .filter(|d| d.get("verified").and_then(Value::as_bool) == Some(true))
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .filter_map(|pattern| domain_specificity(pattern, &domain))
+            .max();
+        if let Some(score) = best_for_org {
+            if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                best = Some((score, provider_alias));
+            }
+        }
+    }
+    best.map(|(_, alias)| alias)
+}
+
+/// Resolve the linked, enabled identity provider alias for `email` in
+/// `realm_org_id` using verified organization email domains.
+pub(crate) async fn discover_provider(
+    state: &HekatekeyState,
+    realm_org_id: Uuid,
+    email: &str,
+) -> Result<Option<String>, crate::ApiError> {
+    if email_domain(email).is_none() {
+        return Ok(None);
+    }
+    let Some(kc) = &state.storage.keycloak else {
+        return Ok(None);
+    };
+    let doc = kc
+        .realm_document(realm_org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading realm organizations", e))?;
+    let orgs = read_orgs(&doc);
+    if orgs.is_empty() {
+        return Ok(None);
+    }
+    let offered = crate::broker::offered(state, realm_org_id).await?;
+    let enabled_aliases: Vec<String> = offered.into_iter().map(|p| p.alias).collect();
+    Ok(match_org_provider(&orgs, &enabled_aliases, email))
+}
+
+/// Whether `realm_org_id` has at least one enabled organization with a
+/// verified domain and an enabled linked identity provider.
+pub(crate) async fn has_domain_routing(state: &HekatekeyState, realm_org_id: Uuid) -> bool {
+    let Some(kc) = &state.storage.keycloak else {
+        return false;
+    };
+    let Ok(doc) = kc.realm_document(realm_org_id).await else {
+        return false;
+    };
+    let orgs = read_orgs(&doc);
+    if orgs.is_empty() {
+        return false;
+    }
+    let Ok(offered) = crate::broker::offered(state, realm_org_id).await else {
+        return false;
+    };
+    let enabled_aliases: Vec<String> = offered.into_iter().map(|p| p.alias).collect();
+    orgs.iter().any(|org| {
+        org.get("enabled").and_then(Value::as_bool) != Some(false)
+            && org
+                .get("domains")
+                .and_then(Value::as_array)
+                .is_some_and(|domains| {
+                    domains
+                        .iter()
+                        .any(|d| d.get("verified").and_then(Value::as_bool) == Some(true))
+                })
+            && provider_ids(org).iter().any(|alias| {
+                enabled_aliases
+                    .iter()
+                    .any(|enabled| enabled.eq_ignore_ascii_case(alias))
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_matching_enforces_verified_wildcard_and_specificity() {
+        let orgs = vec![
+            json!({
+                "id": "1",
+                "enabled": true,
+                "domains": [{ "name": "ANY", "verified": true }],
+                "identityProviders": ["fallback-idp"]
+            }),
+            json!({
+                "id": "2",
+                "enabled": true,
+                "domains": [{ "name": "*.acme.test", "verified": true }],
+                "identityProviders": ["wild-idp"]
+            }),
+            json!({
+                "id": "3",
+                "enabled": true,
+                "domains": [{ "name": "eng.acme.test", "verified": true }],
+                "identityProviders": ["exact-idp"]
+            }),
+            json!({
+                "id": "4",
+                "enabled": true,
+                "domains": [{ "name": "unverified.test", "verified": false }],
+                "identityProviders": ["unverified-idp"]
+            }),
+            json!({
+                "id": "5",
+                "enabled": false,
+                "domains": [{ "name": "disabled.test", "verified": true }],
+                "identityProviders": ["disabled-idp"]
+            }),
+        ];
+        let enabled: Vec<String> = [
+            "fallback-idp",
+            "wild-idp",
+            "exact-idp",
+            "unverified-idp",
+            "disabled-idp",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        // Exact match beats wildcard and ANY.
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "alice@eng.acme.test").as_deref(),
+            Some("exact-idp")
+        );
+        // Wildcard matches subdomain (including nested), not apex or suffix spoof.
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "bob@sales.acme.test").as_deref(),
+            Some("wild-idp")
+        );
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "bob@a.b.acme.test").as_deref(),
+            Some("wild-idp")
+        );
+        // Bare apex and suffix spoof fall through to ANY (not wild-idp).
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "bob@acme.test").as_deref(),
+            Some("fallback-idp")
+        );
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "bob@evilacme.test").as_deref(),
+            Some("fallback-idp")
+        );
+        // Unverified and disabled orgs are skipped (falling back to ANY only).
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "carol@unverified.test").as_deref(),
+            Some("fallback-idp")
+        );
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "dave@disabled.test").as_deref(),
+            Some("fallback-idp")
+        );
+        // Without ANY org, unverified returns None.
+        assert_eq!(
+            match_org_provider(&orgs[1..], &enabled, "carol@unverified.test"),
+            None
+        );
+    }
+
+    #[test]
+    fn domain_pattern_validation_rejects_malformed_inputs() {
+        assert_eq!(
+            normalize_domain_pattern("Example.COM").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_domain_pattern("*.Sub.Example.COM").unwrap(),
+            "*.sub.example.com"
+        );
+        assert_eq!(normalize_domain_pattern("any").unwrap(), "ANY");
+        for bad in [
+            "",
+            "*",
+            "*.*.example.com",
+            "foo*bar.com",
+            "@example.com",
+            "-bad.com",
+            "bad-.com",
+            "a..b.com",
+            "space domain.com",
+        ] {
+            assert!(normalize_domain_pattern(bad).is_err(), "should fail: {bad}");
+        }
+    }
 }

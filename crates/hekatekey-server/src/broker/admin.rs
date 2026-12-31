@@ -79,6 +79,8 @@ pub struct ProviderSettingsBody {
     /// Sign-in goes straight to this provider.
     default_provider: Option<bool>,
     hide_on_login: Option<bool>,
+    /// First-broker-login profile review mode: `off`, `missing`, or `on`.
+    update_profile_on_first_login: Option<String>,
 }
 
 /// Generic OAuth 2.0: the claims, or paths (`profile.email`), that describe

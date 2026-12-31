@@ -487,7 +487,7 @@ async fn a_new_realm_has_its_identity_providers() {
     let path = format!("/bakery{instances}");
     let one = format!("{path}/corp");
     let none = Value::Null;
-    assert_eq!(admin.send(Method::PUT, &one, &corp).await.status, 501);
+    assert_eq!(admin.send(Method::PUT, &one, &corp).await.status, 204);
     assert_eq!(admin.send(Method::DELETE, &one, &none).await.status, 204);
     let mut filtered = corp.clone();
     filtered["config"]["wantAssertionsEncrypted"] = json!("true");
