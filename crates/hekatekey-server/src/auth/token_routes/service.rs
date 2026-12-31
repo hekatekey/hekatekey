@@ -311,6 +311,7 @@ impl TokenService {
         downscoped: bool,
     ) -> Result<(String, AccessTokenClaims), Error> {
         let signer = self.signer(alg).await?;
+        let authorization = extras.authorization;
         let mut claims = AccessTokenClaims::new(grant, Utc::now());
         claims.cnf = Confirmation::of(extras.cnf_jkt, extras.cnf_x5t);
         claims.act = extras.act;
@@ -324,6 +325,11 @@ impl TokenService {
         if let Some(realm) = crate::keycloak::current() {
             crate::keycloak::claims::enrich_access_token(&realm, &mut claims, alg, extras.realm)
                 .await?;
+        }
+        if let Some(authorization) = authorization {
+            claims
+                .extra
+                .insert("authorization".to_string(), authorization);
         }
         // The token names the client as the client knows itself; the claims
         // returned keep Hekatekey's id, as `verify` gives them back.

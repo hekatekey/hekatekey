@@ -197,6 +197,9 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         "/identity-provider/instances"
         | "/identity-provider/instances/{alias}"
         | "/identity-provider/instances/{alias}/export"
+        | "/identity-provider/instances/{alias}/mappers"
+        | "/identity-provider/instances/{alias}/mappers/{id}"
+        | "/identity-provider/instances/{alias}/mapper-types"
         | "/identity-provider/providers/{provider_id}" => either(
             &[&[ViewIdentityProviders, ManageIdentityProviders]],
             &[&[ManageIdentityProviders]],

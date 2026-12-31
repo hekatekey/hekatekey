@@ -447,6 +447,8 @@ pub(crate) struct ClaimExtras {
     pub audience: Option<Audience>,
     /// RFC 9396 §9.1: the authorization details the token carries.
     pub authorization_details: Option<serde_json::Value>,
+    /// UMA requesting party token: `{ "permissions": [...] }`.
+    pub authorization: Option<serde_json::Value>,
     /// What the token of a Keycloak-compatible realm is made from.
     pub realm: crate::keycloak::claims::RealmContext,
 }

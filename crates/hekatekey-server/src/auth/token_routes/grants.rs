@@ -272,8 +272,8 @@ pub async fn token_endpoint(
 }
 
 /// The form body of a token request: `application/x-www-form-urlencoded`,
-/// every parameter at most once except the repeatable `resource` and
-/// `audience`. Parameters without a value are treated as omitted and
+/// every parameter at most once except the repeatable `resource`,
+/// `audience` and `permission`. Parameters without a value are treated as omitted and
 /// unknown ones are ignored (RFC 6749 §3.2).
 pub(crate) fn parse_token_form(
     headers: &HeaderMap,
@@ -298,6 +298,7 @@ pub(crate) fn parse_token_form(
     })?;
     let mut resource = Vec::new();
     let mut audience = Vec::new();
+    let mut permission = Vec::new();
     let mut single: Vec<(String, String)> = Vec::new();
     for (name, value) in pairs {
         if value.is_empty() {
@@ -306,6 +307,7 @@ pub(crate) fn parse_token_form(
         match name.as_str() {
             "resource" => resource.push(value),
             "audience" => audience.push(value),
+            "permission" => permission.push(value),
             _ => {
                 if single.iter().any(|(seen, _)| *seen == name) {
                     return Err(OAuthError::invalid_request(format!(
@@ -322,6 +324,7 @@ pub(crate) fn parse_token_form(
         .map_err(|_| OAuthError::invalid_request("malformed token request"))?;
     request.resource = resource;
     request.audience = audience;
+    request.permission = permission;
     Ok(request)
 }
 
@@ -464,10 +467,14 @@ pub(super) async fn token_grant(
             )
             .await
         }
-        // Only the realm's clients have it, and this is none of them.
-        "password" if crate::keycloak::current().is_some() => Err(OAuthError::invalid_client(
-            headers.contains_key(header::AUTHORIZATION),
-        )),
+        // Only the realm's clients have these, and this is none of them.
+        // A published id that did not resolve stays off the OAuth-client
+        // path, so password and UMA report invalid_client.
+        "password" | crate::keycloak::uma::GRANT if crate::keycloak::current().is_some() => {
+            Err(OAuthError::invalid_client(
+                headers.contains_key(header::AUTHORIZATION),
+            ))
+        }
         _ => Err(OAuthError::new(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",

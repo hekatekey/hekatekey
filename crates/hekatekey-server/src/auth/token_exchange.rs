@@ -734,6 +734,7 @@ async fn delegate(
             agent_id: Some(agent.agent_id),
             audience: Some(audience_of(audiences)),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
@@ -823,6 +824,7 @@ async fn downscope(
             agent_id,
             audience: Some(audience_of(audiences)),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
@@ -880,6 +882,7 @@ async fn handoff(
             agent_id: None,
             audience: Some(Audience::One(config.token_endpoint())),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
@@ -936,6 +939,7 @@ async fn impersonate(
             agent_id: None,
             audience: Some(audience_of(audiences)),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
