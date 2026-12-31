@@ -1180,7 +1180,17 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Who the default role of a realm was taken from",
         sql: crate::keycloak_default_role_store::MIGRATIONS,
     },
+    Migration {
+        version: VERIFIED_PHONE_UNIQUE_VERSION,
+        description: "At most one account per verified E.164 phone number",
+        sql: "CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_users_verified_phone_idx \
+              ON hekatekey_users ((profile->>'phone_number')) \
+              WHERE profile->>'phone_number_verified' = 'true' \
+                AND profile->>'phone_number' IS NOT NULL",
+    },
 ];
+
+const VERIFIED_PHONE_UNIQUE_VERSION: &str = "0040_verified_phone_unique";
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
 pub fn checksum_sha256(sql: &str) -> String {
@@ -1290,6 +1300,10 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             continue;
         }
 
+        if migration.version == VERIFIED_PHONE_UNIQUE_VERSION {
+            prepare_verified_phone_unique(&mut *conn).await?;
+        }
+
         let without_comments: String = migration
             .sql
             .lines()
@@ -1373,6 +1387,105 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
     // was restored or written after `0005_fapi` was already recorded, promote
     // its entries into `hekatekey_resources` and strip the obsolete key.
     backfill_legacy_resources(conn).await?;
+    Ok(())
+}
+
+/// Prepare legacy `hekatekey_users.profile` rows before creating the unique
+/// verified-phone index in `0040_verified_phone_unique`:
+/// - Canonicalize valid verified E.164 phone numbers so index keys agree with
+///   runtime lookup (`normalize_e164`).
+/// - Clear `phone_number_verified = false` on any row with a missing or
+///   non-canonicalizable phone number (e.g. `;ext=` suffix or malformed string).
+/// - Fail-closed deduplicate: when two or more accounts share the same
+///   canonical verified phone number, clear `phone_number_verified = false` on
+///   **all** conflicting accounts rather than silently picking a winner.
+async fn prepare_verified_phone_unique(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    let rows: Vec<(uuid::Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, profile->>'phone_number' \
+         FROM hekatekey_users \
+         WHERE profile->>'phone_number_verified' = 'true'",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut invalid_rows: Vec<(uuid::Uuid, Option<String>)> = Vec::new();
+    let mut by_canonical: HashMap<String, Vec<(uuid::Uuid, String)>> = HashMap::new();
+    for (user_id, raw_phone) in rows {
+        match raw_phone.as_deref().and_then(|raw| {
+            hekatekey_identity::otp_channel::normalize_e164(raw)
+                .ok()
+                .map(|c| (c, raw.to_string()))
+        }) {
+            Some((canonical, original)) => {
+                by_canonical
+                    .entry(canonical)
+                    .or_default()
+                    .push((user_id, original));
+            }
+            None => invalid_rows.push((user_id, raw_phone)),
+        }
+    }
+
+    let mut duplicate_rows: Vec<(uuid::Uuid, Option<String>)> = Vec::new();
+    let mut to_canonicalize: Vec<(uuid::Uuid, String, String)> = Vec::new();
+    for (canonical, owners) in by_canonical {
+        if owners.len() > 1 {
+            for (user_id, original) in owners {
+                duplicate_rows.push((user_id, Some(original)));
+            }
+        } else if let Some((user_id, original)) = owners.into_iter().next() {
+            if original != canonical {
+                to_canonicalize.push((user_id, original, canonical));
+            }
+        }
+    }
+
+    for (user_id, scanned_phone) in invalid_rows.iter().chain(duplicate_rows.iter()) {
+        sqlx::query(
+            "UPDATE hekatekey_users \
+             SET profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{phone_number_verified}', 'false'::jsonb, true) \
+             WHERE user_id = $1 \
+               AND (profile->>'phone_number') IS NOT DISTINCT FROM $2 \
+               AND profile->>'phone_number_verified' = 'true'",
+        )
+        .bind(user_id)
+        .bind(scanned_phone.as_deref())
+        .execute(&mut *conn)
+        .await?;
+    }
+    for (user_id, original, canonical) in &to_canonicalize {
+        sqlx::query(
+            "UPDATE hekatekey_users \
+             SET profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{phone_number}', to_jsonb($3::text), true) \
+             WHERE user_id = $1 \
+               AND (profile->>'phone_number') IS NOT DISTINCT FROM $2 \
+               AND profile->>'phone_number_verified' = 'true'",
+        )
+        .bind(user_id)
+        .bind(original)
+        .bind(canonical)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    if !invalid_rows.is_empty() {
+        tracing::warn!(
+            count = invalid_rows.len(),
+            "cleared phone_number_verified on accounts with non-E.164 or missing phone numbers during migration 0040"
+        );
+    }
+    if !duplicate_rows.is_empty() {
+        tracing::warn!(
+            count = duplicate_rows.len(),
+            "cleared phone_number_verified on accounts sharing duplicate verified phone numbers during migration 0040; affected users must re-verify"
+        );
+    }
+    if !to_canonicalize.is_empty() {
+        tracing::info!(
+            count = to_canonicalize.len(),
+            "canonicalized verified E.164 phone numbers during migration 0040"
+        );
+    }
     Ok(())
 }
 
@@ -1795,6 +1908,105 @@ mod tests {
         run_statements(&mut conn)
             .await
             .expect("re-running 0001_core with ES256 + RS256 active keys must succeed");
+
+        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+            .execute(&pool)
+            .await;
+    }
+
+    /// Upgrading a pre-0040 PostgreSQL database that has duplicate, malformed,
+    /// or non-canonical verified phone numbers must succeed: duplicates and
+    /// malformed values have `phone_number_verified` cleared fail-closed on
+    /// every affected account, while unique formatted E.164 numbers are
+    /// canonicalized before creating the unique index.
+    #[tokio::test]
+    async fn migration_0040_deduplicates_and_canonicalizes_legacy_verified_phones() {
+        let Ok(base_url) = std::env::var("HEKATEKEY_TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&base_url)
+            .await
+            .expect("connect test database");
+        let schema_name = format!("ws_mig0040_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema_name}"))
+            .execute(&pool)
+            .await
+            .expect("create scratch schema");
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::query(&format!("SET search_path TO {schema_name}"))
+            .execute(&mut *conn)
+            .await
+            .expect("set search_path");
+
+        run_statements(&mut conn)
+            .await
+            .expect("initial migrate succeeds");
+
+        // Roll back only 0040's index and migration record to simulate v0.7.0.
+        sqlx::query("DROP INDEX IF EXISTS hekatekey_users_verified_phone_idx")
+            .execute(&mut *conn)
+            .await
+            .expect("drop index");
+        sqlx::query("DELETE FROM hekatekey_schema_migrations WHERE version = $1")
+            .bind(VERIFIED_PHONE_UNIQUE_VERSION)
+            .execute(&mut *conn)
+            .await
+            .expect("delete migration row");
+
+        let dup_a = Uuid::now_v7();
+        let dup_b = Uuid::now_v7();
+        let bad_ext = Uuid::now_v7();
+        let unique_fmt = Uuid::now_v7();
+
+        for (id, email, phone) in [
+            (dup_a, "dupa@example.test", "+55 (11) 99999-1234"),
+            (dup_b, "dupb@example.test", "+5511999991234"),
+            (bad_ext, "badext@example.test", "+15551234567;ext=99"),
+            (unique_fmt, "uniq@example.test", "+1 (555) 123-4567"),
+        ] {
+            let profile = serde_json::json!({
+                "phone_number": phone,
+                "phone_number_verified": true,
+            });
+            sqlx::query(
+                "INSERT INTO hekatekey_users (user_id, email, profile) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(profile)
+            .execute(&mut *conn)
+            .await
+            .expect("insert legacy user");
+        }
+
+        // Re-running migration 0040 must succeed despite duplicate/malformed legacy rows.
+        run_statements(&mut conn)
+            .await
+            .expect("migration 0040 succeeds on legacy duplicate/malformed data");
+
+        for id in [dup_a, dup_b, bad_ext] {
+            let verified: Option<bool> = sqlx::query_scalar(
+                "SELECT (profile->>'phone_number_verified')::boolean FROM hekatekey_users WHERE user_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("read verified flag");
+            assert_eq!(verified, Some(false), "expected fail-closed clear for {id}");
+        }
+
+        let (phone, verified): (Option<String>, Option<bool>) = sqlx::query_as(
+            "SELECT profile->>'phone_number', (profile->>'phone_number_verified')::boolean \
+             FROM hekatekey_users WHERE user_id = $1",
+        )
+        .bind(unique_fmt)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("read canonicalized user");
+        assert_eq!(phone.as_deref(), Some("+15551234567"));
+        assert_eq!(verified, Some(true));
 
         let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
             .execute(&pool)

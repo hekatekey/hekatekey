@@ -418,6 +418,13 @@ async fn end_membership(
     if user.opt_text("email")?.is_some() || tx.count(MEMBERSHIPS, elsewhere).await? > 0 {
         return Ok(None);
     }
+    // Release any verified phone sentinel owned by this email-less account in
+    // the same transaction before deleting the user document.
+    if let Some(phone) = user.opt_text("verified_phone_number")? {
+        super::oidc::verified_phone_value(&[&phone])
+            .release(tx, &user_id.to_string())
+            .await?;
+    }
     // Conflicts with joining another organization, which writes to it.
     tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
     Ok(Some(Job::Account(user_id).leave(tx).await?))
@@ -428,8 +435,9 @@ async fn end_membership(
 pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) -> Result<(), Error> {
     const BATCH: i64 = 500;
     // Bounded to stay well below Firestore's 500-write transaction
-    // limit: each member does at most 4 writes (touch user, delete membership,
-    // delete email-less user, leave account job), plus 1 for `work.require`.
+    // limit: each member does at most 5 writes (touch user, delete membership,
+    // release verified phone sentinel, delete email-less user, leave account
+    // job), plus 1 for `work.require`.
     const CHUNK: usize = 10;
     let memberships = db.collection::<Document>(MEMBERSHIPS);
     loop {
@@ -481,6 +489,16 @@ pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) ->
                                 .await?
                                 == 0
                         {
+                            if let Some(phone) = user
+                                .as_ref()
+                                .map(|u| u.opt_text("verified_phone_number"))
+                                .transpose()?
+                                .flatten()
+                            {
+                                super::oidc::verified_phone_value(&[&phone])
+                                    .release(tx, &user_id.to_string())
+                                    .await?;
+                            }
                             tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
                             accounts.push(Job::Account(user_id).leave(tx).await?);
                         }
@@ -555,11 +573,17 @@ async fn delete_imported_member(tx: &mut Tx, org_id: Uuid, user: &Document) -> R
         return Ok(());
     }
     let account = tx.find(USERS, own.clone()).await?;
-    let email = account.map(|account| account.opt_text("email"));
-    if let Some(email) = email.transpose()?.flatten() {
-        let email = normalized(&email);
-        let owner = user_id.to_string();
-        email_value(&[&email]).release(tx, &owner).await?;
+    let owner = user_id.to_string();
+    if let Some(account) = account {
+        if let Some(email) = account.opt_text("email")? {
+            let email = normalized(&email);
+            email_value(&[&email]).release(tx, &owner).await?;
+        }
+        if let Some(phone) = account.opt_text("verified_phone_number")? {
+            super::oidc::verified_phone_value(&[&phone])
+                .release(tx, &owner)
+                .await?;
+        }
     }
     for collection in [CREDENTIALS, MFA, USERS] {
         tx.delete(collection, own.clone()).await?;

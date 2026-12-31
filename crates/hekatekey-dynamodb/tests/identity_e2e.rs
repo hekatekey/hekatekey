@@ -802,3 +802,117 @@ async fn an_owner_who_became_the_last_during_the_removal_stays() {
     assert!(kept.standing().is_usable_owner());
     drop_table(table).await;
 }
+
+#[tokio::test]
+async fn verified_phone_is_unique_and_released_on_delete() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let s = hekatekey_dynamodb::storage(table.clone());
+    hekatekey_storage_contract::required_actions::a_verified_phone_is_unique_and_released_on_delete_in(
+        s.orgs.as_ref(),
+        s.scim.as_ref(),
+        s.oidc.as_ref(),
+    )
+    .await;
+    drop_table(table).await;
+}
+
+#[tokio::test]
+async fn backfill_migrates_and_deduplicates_legacy_verified_phones() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let s = hekatekey_dynamodb::storage(table.clone());
+    let org_id = s
+        .orgs
+        .create_organization("LegacyBackfillOrg")
+        .await
+        .unwrap()
+        .org_id;
+    let dup_a = Uuid::now_v7();
+    let dup_b = Uuid::now_v7();
+    let unique_u = Uuid::now_v7();
+    let other_u = Uuid::now_v7();
+
+    for (id, email) in [
+        (dup_a, "dupa@example.test"),
+        (dup_b, "dupb@example.test"),
+        (unique_u, "uniq@example.test"),
+        (other_u, "other@example.test"),
+    ] {
+        s.orgs.upsert_user(id, Some(email), None).await.unwrap();
+        s.orgs
+            .add_member(org_id, id, Role::Member, MemberStatus::Active)
+            .await
+            .unwrap();
+    }
+
+    // Write legacy pre-v0.8.0 profile JSON directly without `verified_phone_number`
+    // or `VERIFIED_PHONE` sentinel items.
+    for (id, phone) in [
+        (dup_a, "+55 (11) 99999-1234"),
+        (dup_b, "+5511999991234"),
+        (unique_u, "+1 (555) 222-3333"),
+    ] {
+        let profile_json = serde_json::json!({
+            "phone_number": phone,
+            "phone_number_verified": true,
+        })
+        .to_string();
+        let update = Expr::new("SET #profile = :p, v = v + :one")
+            .name("#profile", "profile")
+            .value(":p", profile_json.as_str())
+            .value(":one", 1);
+        table
+            .update(Key::meta(format!("USER#{id}")), update, None)
+            .await
+            .unwrap();
+    }
+
+    // Before backfill, no sentinels exist yet.
+    assert_eq!(
+        s.oidc.user_by_verified_phone("+15552223333").await.unwrap(),
+        None
+    );
+
+    // Running `schema::check` performs the one-time backfill and writes the marker.
+    hekatekey_dynamodb::schema::check(&table).await.unwrap();
+
+    // Unique legacy user is canonicalized and backed by a live sentinel.
+    assert_eq!(
+        s.oidc.user_by_verified_phone("+15552223333").await.unwrap(),
+        Some(unique_u)
+    );
+    let uniq_prof = s.oidc.user_profile(unique_u).await.unwrap().unwrap();
+    assert_eq!(uniq_prof.phone_number.as_deref(), Some("+15552223333"));
+    assert_eq!(uniq_prof.phone_number_verified, Some(true));
+
+    // Another user trying to claim the backfilled phone gets Conflict.
+    let mut other_prof = s.oidc.user_profile(other_u).await.unwrap().unwrap();
+    other_prof.phone_number = Some("+15552223333".to_string());
+    other_prof.phone_number_verified = Some(true);
+    let conflict = s.oidc.set_user_profile(other_u, &other_prof).await;
+    assert!(
+        matches!(conflict, Err(hekatekey_core::Error::Conflict(_))),
+        "expected Conflict on backfilled verified phone, got {conflict:?}"
+    );
+
+    // Both duplicate legacy users had phone_number_verified cleared fail-closed.
+    for id in [dup_a, dup_b] {
+        let prof = s.oidc.user_profile(id).await.unwrap().unwrap();
+        assert_eq!(prof.phone_number_verified, Some(false));
+    }
+    assert_eq!(
+        s.oidc
+            .user_by_verified_phone("+5511999991234")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Second `schema::check` is an immediate no-op via the migration marker.
+    hekatekey_dynamodb::schema::check(&table).await.unwrap();
+
+    drop_table(table).await;
+}

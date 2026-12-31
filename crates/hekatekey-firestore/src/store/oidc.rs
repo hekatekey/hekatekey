@@ -26,6 +26,7 @@ use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::cimd::is_metadata_document_client_id;
 use hekatekey_identity::oauth_client::looks_like_client_id;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::otp_channel::{canonical_verified_phone, normalize_e164};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
 };
@@ -56,6 +57,14 @@ pub(super) fn org_slug_value<'a>(slug_lower: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "org_slug",
         value: slug_lower,
+    }
+}
+
+/// Unique claim for a user's verified canonical E.164 phone number.
+pub(crate) fn verified_phone_value<'a>(phone: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "verified_phone",
+        value: phone,
     }
 }
 
@@ -243,6 +252,10 @@ impl OidcStore for FirestoreOidcStore {
 
     #[tracing::instrument(skip(self, profile), fields(%user_id))]
     async fn set_user_profile(&self, user_id: Uuid, profile: &UserProfile) -> Result<(), Error> {
+        let new_verified_phone = canonical_verified_phone(
+            profile.phone_number.as_deref(),
+            profile.phone_number_verified,
+        )?;
         let stored_profile = StoredProfile {
             given_name: profile.given_name.clone(),
             family_name: profile.family_name.clone(),
@@ -256,28 +269,63 @@ impl OidcStore for FirestoreOidcStore {
             birthdate: profile.birthdate.clone(),
             zoneinfo: profile.zoneinfo.clone(),
             locale: profile.locale.clone(),
-            phone_number: profile.phone_number.clone(),
+            phone_number: new_verified_phone
+                .clone()
+                .or_else(|| profile.phone_number.clone()),
             phone_number_verified: profile.phone_number_verified,
             address: profile.address.clone(),
         };
-        let update = doc! {
-            "$set": {
-                "profile": json(&stored_profile)?,
-                "display_name": &profile.name,
-                "updated_at": micros(now()),
-            },
-            "$inc": { "rev": 1_i64 },
+        let profile_json = json(&stored_profile)?;
+        let owner = user_id.to_string();
+        transaction!(&self.db, |tx| {
+            let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+                return Err(no_user(user_id).into());
+            };
+            let old_phone = user.opt_text("verified_phone_number")?;
+            if old_phone != new_verified_phone {
+                if let Some(old) = &old_phone {
+                    verified_phone_value(&[old]).release(tx, &owner).await?;
+                }
+                if let Some(new) = &new_verified_phone {
+                    let taken = || {
+                        Error::Conflict(
+                            "this phone number is already verified on another account".to_string(),
+                        )
+                    };
+                    verified_phone_value(&[new])
+                        .claim(tx, &owner, taken)
+                        .await?;
+                }
+            }
+            let update = doc! {
+                "$set": {
+                    "profile": &profile_json,
+                    "display_name": &profile.name,
+                    "verified_phone_number": &new_verified_phone,
+                    "updated_at": micros(now()),
+                },
+                "$inc": { "rev": 1_i64 },
+            };
+            tx.update(USERS, uuid(user_id), update).await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self, phone_number))]
+    async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        let Ok(canon) = normalize_e164(phone_number) else {
+            return Ok(None);
         };
-        let result = self
-            .db
-            .collection::<Document>(USERS)
-            .update_one(doc! { "_id": uuid(user_id) }, update)
-            .await
-            .map_err(db_error)?;
-        if result.matched_count == 0 {
-            return Err(no_user(user_id));
+        let value = [canon.as_str()];
+        let found = verified_phone_value(&value)
+            .find(&self.db, USERS, |user| {
+                Ok(user.opt_text("verified_phone_number")?.as_deref() == Some(canon.as_str()))
+            })
+            .await?;
+        match found {
+            Some(user) => user.uuid("_id").map(Some),
+            None => Ok(None),
         }
-        Ok(())
     }
 
     #[tracing::instrument(skip(self), fields(%user_id, verified))]

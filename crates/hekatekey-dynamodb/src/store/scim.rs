@@ -682,6 +682,16 @@ impl ScimStore for DynamoScimStore {
                 }
                 .release(&self.table, &mut tx, &user_id.to_string());
             }
+            if let Some(phone) = user_item
+                .as_ref()
+                .and_then(|u| u.opt_str("verified_phone_number").ok().flatten())
+            {
+                super::oidc::phone_sentinel(&[phone]).release(
+                    &self.table,
+                    &mut tx,
+                    &user_id.to_string(),
+                );
+            }
             tx.delete(&self.table, user_key(user_id), None);
             tx.delete(
                 &self.table,

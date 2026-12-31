@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use hekatekey_identity::otp_channel::OtpChannel;
 use hekatekey_identity::seal::{
     HybridMlKem768KeyProvider, KeyProvider, MlKem768Keypair, PassphraseKeyProvider,
 };
@@ -65,6 +66,8 @@ pub struct ConfigFile {
     #[serde(default)]
     pub smtp: Option<SmtpSection>,
     #[serde(default)]
+    pub otp: Option<OtpSection>,
+    #[serde(default)]
     pub telemetry: Option<TelemetrySection>,
     #[serde(default)]
     pub outbound: OutboundSection,
@@ -76,6 +79,7 @@ impl std::fmt::Debug for ConfigFile {
         f.debug_struct("ConfigFile")
             .field("database_url", &self.database_url.as_ref().map(|_| ".."))
             .field("smtp", &self.smtp)
+            .field("otp", &self.otp)
             .field("telemetry", &self.telemetry)
             .field("outbound", &self.outbound)
             .finish()
@@ -348,6 +352,266 @@ pub struct SmtpSection {
     pub timeout_seconds: Option<u64>,
 }
 
+/// `[otp]`: multi-channel one-time passcode delivery (Email, WhatsApp,
+/// Telegram, SMS).
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct OtpSection {
+    /// Enable Email OTP over the configured `[smtp]` mailer (defaults to `true`
+    /// when `[smtp]` is configured).
+    pub email_enabled: Option<bool>,
+    /// Official Meta WhatsApp Cloud API adapter (`[otp.whatsapp]`).
+    pub whatsapp: Option<MetaWhatsAppOtpSection>,
+    /// Official Telegram Gateway API or Bot API adapter (`[otp.telegram]`).
+    pub telegram: Option<TelegramOtpSection>,
+    /// Optional HMAC-SHA256 signed HTTP webhook adapter (`[otp.webhook]`).
+    pub webhook: Option<WebhookOtpSection>,
+}
+
+impl OtpSection {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(wa) = &self.whatsapp {
+            wa.validate()?;
+        }
+        if let Some(tg) = &self.telegram {
+            tg.validate()?;
+        }
+        if let Some(wh) = &self.webhook {
+            wh.validate()?;
+            let wh_channels = wh.parsed_channels()?;
+            if self.whatsapp.is_some() && wh_channels.contains(&OtpChannel::WhatsApp) {
+                return Err(
+                    "`[otp]`: `whatsapp` channel cannot be configured in both `[otp.whatsapp]` and `[otp.webhook]`"
+                        .to_string(),
+                );
+            }
+            if self.telegram.is_some() && wh_channels.contains(&OtpChannel::Telegram) {
+                return Err(
+                    "`[otp]`: `telegram` channel cannot be configured in both `[otp.telegram]` and `[otp.webhook]`"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[otp.whatsapp]`: official Meta WhatsApp Cloud API settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaWhatsAppOtpSection {
+    pub phone_number_id: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub access_token_env: Option<String>,
+    #[serde(default)]
+    pub access_token_file: Option<PathBuf>,
+    pub template_name: String,
+    #[serde(default)]
+    pub template_language: Option<String>,
+    #[serde(default)]
+    pub include_button_param: Option<bool>,
+    #[serde(default)]
+    pub api_version: Option<String>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for MetaWhatsAppOtpSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetaWhatsAppOtpSection")
+            .field("phone_number_id", &self.phone_number_id)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("access_token_env", &self.access_token_env)
+            .field("access_token_file", &self.access_token_file)
+            .field("template_name", &self.template_name)
+            .field("template_language", &self.template_language)
+            .field("include_button_param", &self.include_button_param)
+            .field("api_version", &self.api_version)
+            .field("api_base_url", &self.api_base_url)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl MetaWhatsAppOtpSection {
+    fn validate(&self) -> Result<(), String> {
+        let phone_id = self.phone_number_id.trim();
+        if phone_id.is_empty() || !phone_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(
+                "`otp.whatsapp.phone_number_id` must be a non-empty string of ASCII digits"
+                    .to_string(),
+            );
+        }
+        if self.template_name.trim().is_empty() {
+            return Err("`otp.whatsapp.template_name` must not be empty".to_string());
+        }
+        let secret_sources = usize::from(self.access_token.is_some())
+            + usize::from(self.access_token_env.is_some())
+            + usize::from(self.access_token_file.is_some());
+        if secret_sources == 0 {
+            return Err(
+                "`otp.whatsapp` requires one of `access_token_env`, `access_token_file`, or `access_token`"
+                    .to_string(),
+            );
+        }
+        if secret_sources > 1 {
+            return Err(
+                "`otp.whatsapp` accepts only one of `access_token_env`, `access_token_file`, or `access_token`"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `[otp.telegram]`: official Telegram Gateway API or Bot API settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramOtpSection {
+    /// `"gateway"` (default, Telegram Gateway API by E.164 phone) or `"bot"`
+    /// (Telegram Bot API by numeric `chat_id`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for TelegramOtpSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramOtpSection")
+            .field("mode", &self.mode)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("token_file", &self.token_file)
+            .field("api_base_url", &self.api_base_url)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl TelegramOtpSection {
+    pub fn parsed_mode(
+        &self,
+    ) -> Result<hekatekey_server::otp_adapters::telegram::TelegramMode, String> {
+        match self
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => raw.parse().map_err(|e| format!("`otp.telegram.mode`: {e}")),
+            None => Ok(hekatekey_server::otp_adapters::telegram::TelegramMode::Gateway),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let _ = self.parsed_mode()?;
+        let secret_sources = usize::from(self.token.is_some())
+            + usize::from(self.token_env.is_some())
+            + usize::from(self.token_file.is_some());
+        if secret_sources == 0 {
+            return Err(
+                "`otp.telegram` requires one of `token_env`, `token_file`, or `token`".to_string(),
+            );
+        }
+        if secret_sources > 1 {
+            return Err(
+                "`otp.telegram` accepts only one of `token_env`, `token_file`, or `token`"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `[otp.webhook]`: signed HTTP webhook delivery for OTP codes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookOtpSection {
+    pub url: String,
+    #[serde(default)]
+    pub signing_secret: Option<String>,
+    #[serde(default)]
+    pub signing_secret_env: Option<String>,
+    #[serde(default)]
+    pub signing_secret_file: Option<PathBuf>,
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for WebhookOtpSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookOtpSection")
+            .field("url", &self.url)
+            .field(
+                "signing_secret",
+                &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signing_secret_env", &self.signing_secret_env)
+            .field("signing_secret_file", &self.signing_secret_file)
+            .field("channels", &self.channels)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl WebhookOtpSection {
+    pub fn parsed_channels(&self) -> Result<Vec<OtpChannel>, String> {
+        let mut out = Vec::with_capacity(self.channels.len());
+        for raw in &self.channels {
+            let ch: OtpChannel = raw
+                .parse()
+                .map_err(|e: hekatekey_core::Error| format!("`otp.webhook.channels`: {e}"))?;
+            if !out.contains(&ch) {
+                out.push(ch);
+            }
+        }
+        if out.is_empty() {
+            return Err("`otp.webhook.channels` must contain at least one channel".to_string());
+        }
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.url.trim().is_empty() {
+            return Err("`otp.webhook.url` must not be empty".to_string());
+        }
+        let secret_sources = usize::from(self.signing_secret.is_some())
+            + usize::from(self.signing_secret_env.is_some())
+            + usize::from(self.signing_secret_file.is_some());
+        if secret_sources == 0 {
+            return Err(
+                "`otp.webhook` requires one of `signing_secret_env`, `signing_secret_file`, or `signing_secret`"
+                    .to_string(),
+            );
+        }
+        if secret_sources > 1 {
+            return Err(
+                "`otp.webhook` accepts only one of `signing_secret_env`, `signing_secret_file`, or `signing_secret`"
+                    .to_string(),
+            );
+        }
+        let _ = self.parsed_channels()?;
+        Ok(())
+    }
+}
+
 /// Parse TOML that may hold secrets: an error says where the problem is and
 /// what was expected, never the line or the value found there.
 pub fn parse_toml<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -417,12 +681,15 @@ fn describe(path: &str, message: &str) -> String {
 pub fn parse_config_file(raw: &str) -> Result<ConfigFile, String> {
     let config: ConfigFile = parse_toml(raw).map_err(|e| {
         format!(
-            "{e} (the configuration file may only contain `database_url`, `[smtp]`, \
+            "{e} (the configuration file may only contain `database_url`, `[smtp]`, `[otp]`, \
              `[outbound]` and `[telemetry]`; every other setting lives in the database)"
         )
     })?;
     if let Some(telemetry) = &config.telemetry {
         telemetry.validate()?;
+    }
+    if let Some(otp) = &config.otp {
+        otp.validate()?;
     }
     Ok(config)
 }
@@ -722,6 +989,103 @@ x-api-key = "super-secret-value"
         .is_err());
         assert!(parse_config_file(
             "[telemetry]\n[telemetry.resource_attributes]\n\"service.name\" = \"other\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_otp_section_and_redacts_secrets() {
+        let cfg = parse_config_file(
+            r#"
+[otp]
+email_enabled = true
+
+[otp.whatsapp]
+phone_number_id = "123456789012345"
+access_token = "super-secret-meta-token"
+template_name = "auth_otp_code"
+template_language = "pt_BR"
+include_button_param = true
+api_version = "v22.0"
+
+[otp.telegram]
+mode = "gateway"
+token = "super-secret-telegram-token"
+
+[otp.webhook]
+url = "https://otp.example.com/deliver"
+signing_secret = "super-secret-webhook-key"
+channels = ["sms"]
+"#,
+        )
+        .unwrap();
+        let otp = cfg.otp.expect("otp section parsed");
+        assert_eq!(otp.email_enabled, Some(true));
+        let wa = otp.whatsapp.as_ref().unwrap();
+        assert_eq!(wa.phone_number_id, "123456789012345");
+        assert_eq!(wa.template_name, "auth_otp_code");
+        let tg = otp.telegram.as_ref().unwrap();
+        assert_eq!(
+            tg.parsed_mode().unwrap(),
+            hekatekey_server::otp_adapters::telegram::TelegramMode::Gateway
+        );
+        let wh = otp.webhook.as_ref().unwrap();
+        assert_eq!(wh.parsed_channels().unwrap(), vec![OtpChannel::Sms]);
+
+        let dbg = format!("{otp:?}");
+        assert!(!dbg.contains("super-secret-meta-token"), "{dbg}");
+        assert!(!dbg.contains("super-secret-telegram-token"), "{dbg}");
+        assert!(!dbg.contains("super-secret-webhook-key"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+        // Overlapping channels between first-party adapters and Webhook are rejected fail-fast.
+        assert!(parse_config_file(
+            r#"
+[otp.whatsapp]
+phone_number_id = "123456789012345"
+access_token_env = "META_WA_TOKEN"
+template_name = "auth_otp"
+
+[otp.webhook]
+url = "https://otp.example.com/deliver"
+signing_secret_env = "WH_SECRET"
+channels = ["whatsapp"]
+"#,
+        )
+        .is_err());
+
+        assert!(parse_config_file(
+            r#"
+[otp.telegram]
+token_env = "TG_TOKEN"
+
+[otp.webhook]
+url = "https://otp.example.com/deliver"
+signing_secret_env = "WH_SECRET"
+channels = ["telegram"]
+"#,
+        )
+        .is_err());
+
+        // Validation errors.
+        assert!(parse_config_file(
+            "[otp.whatsapp]\nphone_number_id = \"abc\"\naccess_token_env = \"T\"\ntemplate_name = \"otp\"\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[otp.whatsapp]\nphone_number_id = \"12345\"\ntemplate_name = \"otp\"\n"
+        )
+        .is_err());
+        assert!(
+            parse_config_file("[otp.telegram]\nmode = \"invalid\"\ntoken_env = \"T\"\n").is_err()
+        );
+        assert!(parse_config_file("[otp.telegram]\nmode = \"gateway\"\n").is_err());
+        assert!(parse_config_file(
+            "[otp.webhook]\nurl = \"https://otp.example.com\"\nsigning_secret_env = \"S\"\nchannels = []\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[otp.webhook]\nurl = \"https://otp.example.com\"\nsigning_secret_env = \"S\"\nchannels = [\"fax\"]\n"
         )
         .is_err());
     }

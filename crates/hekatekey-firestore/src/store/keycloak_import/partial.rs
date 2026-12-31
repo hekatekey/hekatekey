@@ -893,6 +893,11 @@ async fn delete_user(
                 .release(tx, &user_id.to_string())
                 .await?;
         }
+        if let Some(phone) = user_doc.opt_text("verified_phone_number")? {
+            super::super::oidc::verified_phone_value(&[&phone])
+                .release(tx, &user_id.to_string())
+                .await?;
+        }
         if let Some(scim) = &scim_doc {
             let org_str = org_id.to_string();
             let key = scim.text("user_name_key")?;

@@ -25,6 +25,7 @@ use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::cimd::is_metadata_document_client_id;
 use hekatekey_identity::oauth_client::looks_like_client_id;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::otp_channel::{canonical_verified_phone, normalize_e164};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
 };
@@ -243,6 +244,10 @@ impl OidcStore for MongoOidcStore {
 
     #[tracing::instrument(skip(self, profile), fields(%user_id))]
     async fn set_user_profile(&self, user_id: Uuid, profile: &UserProfile) -> Result<(), Error> {
+        let verified_phone = canonical_verified_phone(
+            profile.phone_number.as_deref(),
+            profile.phone_number_verified,
+        )?;
         let stored_profile = StoredProfile {
             given_name: profile.given_name.clone(),
             family_name: profile.family_name.clone(),
@@ -256,28 +261,67 @@ impl OidcStore for MongoOidcStore {
             birthdate: profile.birthdate.clone(),
             zoneinfo: profile.zoneinfo.clone(),
             locale: profile.locale.clone(),
-            phone_number: profile.phone_number.clone(),
+            phone_number: verified_phone
+                .clone()
+                .or_else(|| profile.phone_number.clone()),
             phone_number_verified: profile.phone_number_verified,
             address: profile.address.clone(),
         };
-        let update = doc! {
-            "$set": {
-                "profile": json(&stored_profile)?,
-                "display_name": &profile.name,
-                "updated_at": micros(now()),
+        let update = match &verified_phone {
+            Some(phone) => doc! {
+                "$set": {
+                    "profile": json(&stored_profile)?,
+                    "display_name": &profile.name,
+                    "verified_phone_number": phone,
+                    "updated_at": micros(now()),
+                },
+                "$inc": { "rev": 1_i64 },
             },
-            "$inc": { "rev": 1_i64 },
+            None => doc! {
+                "$set": {
+                    "profile": json(&stored_profile)?,
+                    "display_name": &profile.name,
+                    "updated_at": micros(now()),
+                },
+                "$unset": { "verified_phone_number": "" },
+                "$inc": { "rev": 1_i64 },
+            },
         };
         let result = self
             .db
             .collection::<Document>(USERS)
             .update_one(doc! { "_id": uuid(user_id) }, update)
             .await
-            .map_err(db_error)?;
+            .map_err(|e| {
+                if is_duplicate(&e) {
+                    Error::Conflict(
+                        "this phone number is already verified on another account".to_string(),
+                    )
+                } else {
+                    db_error(e)
+                }
+            })?;
         if result.matched_count == 0 {
             return Err(no_user(user_id));
         }
         Ok(())
+    }
+
+    #[tracing::instrument(skip(self, phone_number))]
+    async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        let Ok(canon) = normalize_e164(phone_number) else {
+            return Ok(None);
+        };
+        let Some(user) = self
+            .db
+            .collection::<Document>(USERS)
+            .find_one(doc! { "verified_phone_number": canon })
+            .await
+            .map_err(db_error)?
+        else {
+            return Ok(None);
+        };
+        user.uuid("_id").map(Some)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id, verified))]

@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::otp_channel::{canonical_verified_phone, normalize_e164};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
 };
@@ -41,6 +42,13 @@ fn slug_sentinel<'a>(lower: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "ORG_SLUG",
         value: lower,
+    }
+}
+
+pub(crate) fn phone_sentinel<'a>(phone: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "VERIFIED_PHONE",
+        value: phone,
     }
 }
 
@@ -207,6 +215,10 @@ impl OidcStore for DynamoOidcStore {
     }
 
     async fn set_user_profile(&self, user_id: Uuid, profile: &UserProfile) -> Result<(), Error> {
+        let new_verified_phone = canonical_verified_phone(
+            profile.phone_number.as_deref(),
+            profile.phone_number_verified,
+        )?;
         let stored = StoredProfile {
             given_name: profile.given_name.clone(),
             family_name: profile.family_name.clone(),
@@ -220,36 +232,94 @@ impl OidcStore for DynamoOidcStore {
             birthdate: profile.birthdate.clone(),
             zoneinfo: profile.zoneinfo.clone(),
             locale: profile.locale.clone(),
-            phone_number: profile.phone_number.clone(),
+            phone_number: new_verified_phone
+                .clone()
+                .or_else(|| profile.phone_number.clone()),
             phone_number_verified: profile.phone_number_verified,
             address: profile.address.clone(),
         };
         let profile_json = to_json(&stored)?;
-        let update = match &profile.name {
-            Some(name) => Expr::new(
-                "SET #profile = :profile, display_name = :name, updated_at = :now, v = v + :one",
-            )
-            .name("#profile", "profile")
-            .value(":profile", &profile_json)
-            .value(":name", name.as_str())
-            .value(":now", now())
-            .value(":one", 1),
-            None => Expr::new(
-                "SET #profile = :profile, updated_at = :now, v = v + :one REMOVE display_name",
-            )
-            .name("#profile", "profile")
-            .value(":profile", &profile_json)
-            .value(":now", now())
-            .value(":one", 1),
-        };
-        let updated = self
-            .table
-            .update(user_key(user_id), update, Some(Expr::exists()))
-            .await?;
-        if updated.is_none() {
-            return Err(Error::not_found("User", user_id.to_string()));
+        let owner = user_id.to_string();
+
+        for attempt in 0..MAX_RACES {
+            let Some(user) = self.table.get(user_key(user_id)).await? else {
+                return Err(Error::not_found("User", owner));
+            };
+            let old_verified_phone = user.opt_str("verified_phone_number")?.map(str::to_string);
+
+            let mut set_parts = vec!["#profile = :profile", "updated_at = :now", "v = v + :one"];
+            let mut remove_parts = Vec::new();
+            if profile.name.is_some() {
+                set_parts.push("display_name = :name");
+            } else {
+                remove_parts.push("display_name");
+            }
+            if new_verified_phone.is_some() {
+                set_parts.push("verified_phone_number = :vphone");
+            } else {
+                remove_parts.push("verified_phone_number");
+            }
+            let expr_text = if remove_parts.is_empty() {
+                format!("SET {}", set_parts.join(", "))
+            } else {
+                format!(
+                    "SET {} REMOVE {}",
+                    set_parts.join(", "),
+                    remove_parts.join(", ")
+                )
+            };
+            let mut update = Expr::new(&expr_text)
+                .name("#profile", "profile")
+                .value(":profile", &profile_json)
+                .value(":now", now())
+                .value(":one", 1);
+            if let Some(name) = &profile.name {
+                update = update.value(":name", name.as_str());
+            }
+            if let Some(phone) = new_verified_phone.as_deref() {
+                update = update.value(":vphone", phone);
+            }
+
+            let mut tx = Tx::new();
+            let mut claim = None;
+            if old_verified_phone.as_deref() != new_verified_phone.as_deref() {
+                if let Some(old) = old_verified_phone.as_deref() {
+                    phone_sentinel(&[old]).release(&self.table, &mut tx, &owner);
+                }
+                if let Some(new) = new_verified_phone.as_deref() {
+                    claim = Some(phone_sentinel(&[new]).claim(&self.table, &mut tx, &owner));
+                }
+            }
+            let cond = Expr::at_revision(user.revision()?);
+            let put = tx.update(&self.table, user_key(user_id), update, Some(cond));
+
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if claim.is_some_and(|idx| e.failed_at(idx)) => {
+                    return Err(Error::Conflict(
+                        "this phone number is already verified on another account".to_string(),
+                    ));
+                }
+                Err(e) if e.failed_at(put) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("set user profile")),
+            }
         }
-        Ok(())
+        Err(lost_race("set_user_profile"))
+    }
+
+    async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        let Ok(canon) = normalize_e164(phone_number) else {
+            return Ok(None);
+        };
+        let Some(owner) = phone_sentinel(&[canon.as_str()]).owner(&self.table).await? else {
+            return Ok(None);
+        };
+        let user_id = Uuid::parse_str(&owner)
+            .map_err(|_| Error::Database("a verified phone owner is not a uuid".to_string()))?;
+        if self.table.get(user_key(user_id)).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(user_id))
     }
 
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error> {

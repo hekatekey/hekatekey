@@ -10,10 +10,24 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
+use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::otp_channel::{EmailOtpAdapter, OtpSender};
 use hekatekey_identity::smtp_server::DEFAULT_TIMEOUT;
+use hekatekey_server::otp_adapters::meta_whatsapp::{
+    MetaWhatsAppConfig, MetaWhatsAppOtpAdapter, DEFAULT_META_GRAPH_API_BASE,
+    DEFAULT_META_GRAPH_API_VERSION, DEFAULT_META_TEMPLATE_LANGUAGE, DEFAULT_META_WHATSAPP_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::telegram::{
+    TelegramConfig, TelegramOtpAdapter, DEFAULT_TELEGRAM_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::webhook::{
+    WebhookOtpAdapter, WebhookOtpConfig, DEFAULT_WEBHOOK_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::CompositeOtpSender;
 use hekatekey_server::outbound::Outbound;
 use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
+use zeroize::Zeroizing;
 
 use super::{bind, serve_http, Shutdown};
 use crate::backend;
@@ -92,7 +106,7 @@ pub async fn serve(
     if let Some(tls) = &tls {
         state = state.with_client_cas(tls.client_cas().clone());
     }
-    if let Some(smtp) = &config.smtp {
+    let configured_mailer: Option<Arc<dyn Mailer>> = if let Some(smtp) = &config.smtp {
         let tls_mode = match smtp.tls.as_deref() {
             Some(raw) => hekatekey_server::smtp::SmtpTls::parse(raw)?,
             None => hekatekey_server::smtp::SmtpTls::StartTls,
@@ -104,28 +118,135 @@ pub async fn serve(
             }
             None => None,
         };
-        let mailer = hekatekey_server::smtp::SmtpMailer::new(hekatekey_server::smtp::SmtpConfig {
-            host: smtp.host.clone(),
-            port: smtp.port.unwrap_or_else(|| tls_mode.default_port()),
-            addresses: None,
-            from: hekatekey_server::smtp::parse_sender(&smtp.from)?,
-            reply_to: None,
-            envelope_from: None,
-            username: smtp.username.clone(),
-            password,
-            tls: tls_mode,
-            timeout: smtp
-                .timeout_seconds
-                .map_or(DEFAULT_TIMEOUT, Duration::from_secs),
-            trusted_cas: outbound.trusted_cas().to_vec(),
-        })?;
+        let mailer = Arc::new(hekatekey_server::smtp::SmtpMailer::new(
+            hekatekey_server::smtp::SmtpConfig {
+                host: smtp.host.clone(),
+                port: smtp.port.unwrap_or_else(|| tls_mode.default_port()),
+                addresses: None,
+                from: hekatekey_server::smtp::parse_sender(&smtp.from)?,
+                reply_to: None,
+                envelope_from: None,
+                username: smtp.username.clone(),
+                password,
+                tls: tls_mode,
+                timeout: smtp
+                    .timeout_seconds
+                    .map_or(DEFAULT_TIMEOUT, Duration::from_secs),
+                trusted_cas: outbound.trusted_cas().to_vec(),
+            },
+        )?);
         tracing::info!(host = %smtp.host, from = %smtp.from, "SMTP mailer configured");
-        state = state.with_mailer(Arc::new(mailer));
+        state = state.with_mailer(mailer.clone());
+        Some(mailer)
     } else {
         tracing::warn!(
             "no [smtp] section in the configuration: password resets, invitations and \
              approval requests are not delivered by email"
         );
+        None
+    };
+
+    if let Some(otp_cfg) = &config.otp {
+        let mut composite = CompositeOtpSender::new();
+        let email_enabled = otp_cfg.email_enabled.unwrap_or(configured_mailer.is_some());
+        if email_enabled {
+            if let Some(mailer) = &configured_mailer {
+                composite = composite.with_email(Arc::new(EmailOtpAdapter::new(mailer.clone())));
+            } else {
+                tracing::warn!(
+                    "otp.email_enabled = true but no [smtp] mailer is configured; email OTP will not deliver externally"
+                );
+            }
+        }
+        if let Some(wa) = &otp_cfg.whatsapp {
+            let token = resolve_otp_secret(
+                wa.access_token.as_deref(),
+                wa.access_token_env.as_deref(),
+                wa.access_token_file.as_deref(),
+                config_path.as_deref(),
+                "Meta WhatsApp access token",
+            )?;
+            let adapter = MetaWhatsAppOtpAdapter::new(
+                MetaWhatsAppConfig {
+                    phone_number_id: wa.phone_number_id.clone(),
+                    access_token: token,
+                    template_name: wa.template_name.clone(),
+                    template_language: wa
+                        .template_language
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_TEMPLATE_LANGUAGE.to_string()),
+                    include_button_param: wa.include_button_param.unwrap_or(true),
+                    api_version: wa
+                        .api_version
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_VERSION.to_string()),
+                    api_base_url: wa
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_BASE.to_string()),
+                    timeout: wa
+                        .timeout_seconds
+                        .map_or(DEFAULT_META_WHATSAPP_TIMEOUT, Duration::from_secs),
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("`[otp.whatsapp]`: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        if let Some(tg) = &otp_cfg.telegram {
+            let token = resolve_otp_secret(
+                tg.token.as_deref(),
+                tg.token_env.as_deref(),
+                tg.token_file.as_deref(),
+                config_path.as_deref(),
+                "Telegram OTP token",
+            )?;
+            let mode = tg.parsed_mode()?;
+            let adapter = TelegramOtpAdapter::new(
+                TelegramConfig {
+                    mode,
+                    token,
+                    api_base_url: tg.api_base_url.clone(),
+                    timeout: tg
+                        .timeout_seconds
+                        .map_or(DEFAULT_TELEGRAM_TIMEOUT, Duration::from_secs),
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("`[otp.telegram]`: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        if let Some(wh) = &otp_cfg.webhook {
+            let secret = resolve_otp_secret(
+                wh.signing_secret.as_deref(),
+                wh.signing_secret_env.as_deref(),
+                wh.signing_secret_file.as_deref(),
+                config_path.as_deref(),
+                "OTP webhook signing secret",
+            )?;
+            let channels = wh.parsed_channels()?;
+            let adapter = WebhookOtpAdapter::new(
+                WebhookOtpConfig {
+                    url: wh.url.clone(),
+                    signing_secret: secret,
+                    channels,
+                    timeout: wh
+                        .timeout_seconds
+                        .map_or(DEFAULT_WEBHOOK_TIMEOUT, Duration::from_secs),
+                    allow_private: false,
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("`[otp.webhook]`: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        let channels: Vec<&'static str> = composite
+            .enabled_channels()
+            .into_iter()
+            .map(|c| c.as_str())
+            .collect();
+        tracing::info!(?channels, "OTP sender configured");
+        state = state.with_otp_sender(Arc::new(composite));
     }
 
     // Fail at start, not at the first request, when the stored settings
@@ -419,6 +540,32 @@ fn parse_bool_flag(name: &str, raw: &str) -> Result<bool, String> {
             "{name} must be a boolean (`true`/`false`/`1`/`0`), got {raw:?}"
         )),
     }
+}
+
+fn resolve_otp_secret(
+    inline: Option<&str>,
+    env_var: Option<&str>,
+    file_path: Option<&Path>,
+    config_path: Option<&Path>,
+    label: &str,
+) -> Result<Zeroizing<String>, String> {
+    if let Some(var) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        let val = std::env::var(var)
+            .map_err(|_| format!("environment variable `{var}` for {label} is not set"))?;
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Err(format!("environment variable `{var}` for {label} is empty"));
+        }
+        return Ok(Zeroizing::new(trimmed.to_string()));
+    }
+    if let Some(path) = file_path {
+        let resolved = relative_to_config(config_path, path);
+        return read_secret_file(&resolved, label).map(Zeroizing::new);
+    }
+    if let Some(raw) = inline.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Zeroizing::new(raw.to_string()));
+    }
+    Err(format!("{label} is not configured"))
 }
 
 #[cfg(test)]

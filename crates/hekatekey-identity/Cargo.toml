@@ -26,6 +26,7 @@ rand_core = { workspace = true }
 totp-rs = { workspace = true }
 chrono-tz = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
 subtle = { workspace = true }
 # `mailer::LogMailer` — the development mailer writes to the log.
 tracing = { workspace = true }

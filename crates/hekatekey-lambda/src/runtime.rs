@@ -9,7 +9,21 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use hekatekey_dynamodb::schema::TableOptions;
+use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::otp_channel::{EmailOtpAdapter, OtpSender};
+use hekatekey_identity::smtp_server::DEFAULT_TIMEOUT;
 use hekatekey_identity::ssrf::PrivateHosts;
+use hekatekey_server::otp_adapters::meta_whatsapp::{
+    MetaWhatsAppConfig, MetaWhatsAppOtpAdapter, DEFAULT_META_GRAPH_API_BASE,
+    DEFAULT_META_GRAPH_API_VERSION, DEFAULT_META_TEMPLATE_LANGUAGE, DEFAULT_META_WHATSAPP_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::telegram::{
+    TelegramConfig, TelegramOtpAdapter, DEFAULT_TELEGRAM_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::webhook::{
+    WebhookOtpAdapter, WebhookOtpConfig, DEFAULT_WEBHOOK_TIMEOUT,
+};
+use hekatekey_server::otp_adapters::CompositeOtpSender;
 use hekatekey_server::outbound::{Outbound, OutboundConfig};
 use hekatekey_server::setup::{self, InitRequest, InitResult, Provisioning};
 use hekatekey_server::HekatekeyState;
@@ -120,7 +134,106 @@ pub async fn bootstrap_app(config: &LambdaConfig) -> Result<LambdaApp, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let state = HekatekeyState::with_storage(storage).with_outbound(outbound);
+    let mut state = HekatekeyState::with_storage(storage).with_outbound(outbound.clone());
+    let configured_mailer: Option<Arc<dyn Mailer>> = if let Some(smtp) = &config.smtp {
+        let tls_mode = match smtp.tls.as_deref() {
+            Some(raw) => hekatekey_server::smtp::SmtpTls::parse(raw)?,
+            None => hekatekey_server::smtp::SmtpTls::StartTls,
+        };
+        let mailer = Arc::new(hekatekey_server::smtp::SmtpMailer::new(
+            hekatekey_server::smtp::SmtpConfig {
+                host: smtp.host.clone(),
+                port: smtp.port.unwrap_or_else(|| tls_mode.default_port()),
+                addresses: None,
+                from: hekatekey_server::smtp::parse_sender(&smtp.from)?,
+                reply_to: None,
+                envelope_from: None,
+                username: smtp.username.clone(),
+                password: smtp.password.as_ref().map(|p| p.to_string()),
+                tls: tls_mode,
+                timeout: DEFAULT_TIMEOUT,
+                trusted_cas: outbound.trusted_cas().to_vec(),
+            },
+        )?);
+        state = state.with_mailer(mailer.clone());
+        Some(mailer)
+    } else {
+        None
+    };
+
+    if config.otp_email_enabled.is_some()
+        || config.otp_whatsapp.is_some()
+        || config.otp_telegram.is_some()
+        || config.otp_webhook.is_some()
+    {
+        let mut composite = CompositeOtpSender::new();
+        let email_enabled = config
+            .otp_email_enabled
+            .unwrap_or(configured_mailer.is_some());
+        if email_enabled {
+            if let Some(mailer) = &configured_mailer {
+                composite = composite.with_email(Arc::new(EmailOtpAdapter::new(mailer.clone())));
+            }
+        }
+        if let Some(wa) = &config.otp_whatsapp {
+            let adapter = MetaWhatsAppOtpAdapter::new(
+                MetaWhatsAppConfig {
+                    phone_number_id: wa.phone_number_id.clone(),
+                    access_token: wa.access_token.clone(),
+                    template_name: wa.template_name.clone(),
+                    template_language: wa
+                        .template_language
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_TEMPLATE_LANGUAGE.to_string()),
+                    include_button_param: wa.include_button_param.unwrap_or(true),
+                    api_version: wa
+                        .api_version
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_VERSION.to_string()),
+                    api_base_url: wa
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_META_GRAPH_API_BASE.to_string()),
+                    timeout: DEFAULT_META_WHATSAPP_TIMEOUT,
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("HEKATEKEY_OTP_WHATSAPP_*: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        if let Some(tg) = &config.otp_telegram {
+            let adapter = TelegramOtpAdapter::new(
+                TelegramConfig {
+                    mode: tg.mode,
+                    token: tg.token.clone(),
+                    api_base_url: tg.api_base_url.clone(),
+                    timeout: DEFAULT_TELEGRAM_TIMEOUT,
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("HEKATEKEY_OTP_TELEGRAM_*: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        if let Some(wh) = &config.otp_webhook {
+            let adapter = WebhookOtpAdapter::new(
+                WebhookOtpConfig {
+                    url: wh.url.clone(),
+                    signing_secret: wh.signing_secret.clone(),
+                    channels: wh.channels.clone(),
+                    timeout: DEFAULT_WEBHOOK_TIMEOUT,
+                    allow_private: false,
+                },
+                outbound.clone(),
+            )
+            .map_err(|e| format!("HEKATEKEY_OTP_WEBHOOK_*: {e}"))?;
+            composite = composite.with_adapter(Arc::new(adapter));
+        }
+        tracing::info!(
+            channels = ?composite.enabled_channels(),
+            "Lambda OTP sender configured"
+        );
+        state = state.with_otp_sender(Arc::new(composite));
+    }
     state
         .settings()
         .await

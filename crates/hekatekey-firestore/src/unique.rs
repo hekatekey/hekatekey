@@ -181,7 +181,7 @@ async fn sentinel_owner_exists(
 ) -> Result<bool, TxError> {
     let owner_uuid = Uuid::parse_str(owner).ok();
     let found = match kind {
-        "email" => match owner_uuid {
+        "email" | "verified_phone" => match owner_uuid {
             Some(id) => tx.find(USERS, doc! { "_id": uuid(id) }).await?.is_some(),
             None => false,
         },
