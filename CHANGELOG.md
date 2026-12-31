@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/hekatekey/hekatekey/compare/v0.3.0...v0.3.1) - 2026-12-31
+
+### Added
+
+- *(pqc)* add configurable strict PQC-only mode for JWS/OIDC and TLS 1.3 ([#490](https://github.com/hekatekey/hekatekey/pull/490))
+- *(firestore)* add native Google Cloud Firestore storage backend ([#331](https://github.com/hekatekey/hekatekey/pull/331))
+
 ## [0.3.0](https://github.com/hekatekey/hekatekey/compare/v0.2.2...v0.3.0) - 2026-12-31
 
 ### Added
