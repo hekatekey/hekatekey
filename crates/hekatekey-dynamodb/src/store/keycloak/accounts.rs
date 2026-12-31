@@ -8,6 +8,7 @@ use super::super::{in_live_org, lost_race, org_key, org_pk, query_org, MAX_RACES
 use super::{service_account_key, DynamoKeycloakStore};
 use crate::item::{Item, REVISION};
 use crate::key::{hashed, Key};
+use crate::table::Table;
 use crate::tx::{backoff, Expr, Tx, MAX_ACTIONS};
 use crate::unique::Unique;
 
@@ -61,6 +62,7 @@ fn account_item(org_id: Uuid, account: &ServiceAccount) -> Item {
     .with_opt("last_name", account.last_name.as_deref())
     .with("attributes", &account.attributes)
     .with("created_at", account.created_at)
+    .with("instance_id", Uuid::now_v7())
 }
 
 fn account_from(item: &Item) -> Result<ServiceAccount, Error> {
@@ -222,6 +224,9 @@ impl DynamoKeycloakStore {
             };
             let revision = current.revision()?;
             let mut item = account_item(org_id, account).with(REVISION, revision + 1);
+            if let Some(instance_id) = current.opt_uuid("instance_id")? {
+                item = item.with("instance_id", instance_id);
+            }
             if let Some(default_role) = current.opt_bool("default_role")? {
                 item = item.with("default_role", default_role);
             }
@@ -294,6 +299,56 @@ impl DynamoKeycloakStore {
         }
         Err(lost_race("delete Keycloak service account"))
     }
+}
+
+pub(crate) async fn delete_client_service_account(
+    table: &Table,
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<(), Error> {
+    let client_value = [client_id];
+    let client_name = client_unique(&client_value);
+    let Some(owner) = client_name.owner(table).await? else {
+        return Ok(());
+    };
+    let user_id = Uuid::parse_str(&owner)
+        .map_err(|_| Error::Database("malformed Keycloak service-account owner".into()))?;
+    let Some(current) = table.get(service_account_key(org_id, user_id)).await? else {
+        return Ok(());
+    };
+    let account = account_from(&current)?;
+    let mappings = query_org(
+        table,
+        org_id,
+        &super::holder_prefix(RoleHolder::ServiceAccount(user_id)),
+    )
+    .await?;
+    let groups = query_org(table, org_id, &service_account_group_prefix(user_id)).await?;
+    if tx.len() + mappings.len() + groups.len() + 5 > MAX_ACTIONS {
+        return Err(Error::bad_request(
+            "too many Keycloak service-account mappings for one deletion",
+        ));
+    }
+    let org = org_id.to_string();
+    let username_value = [org.as_str(), account.username.as_str()];
+    let username = username_unique(&username_value);
+    tx.delete(
+        table,
+        service_account_key(org_id, user_id),
+        Some(Expr::at_revision(current.revision()?)),
+    );
+    client_name.release(table, tx, &owner);
+    username.release(table, tx, &owner);
+    tx.delete(table, service_account_client_key(org_id, client_id), None);
+    tx.delete(table, service_account_pointer_key(user_id), None);
+    for mapping in mappings {
+        tx.delete(table, mapping.key()?, None);
+    }
+    for group in groups {
+        tx.delete(table, group.key()?, None);
+    }
+    Ok(())
 }
 
 impl DynamoKeycloakStore {

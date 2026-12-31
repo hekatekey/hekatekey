@@ -25,6 +25,17 @@ fn reset_key(reset_id: Uuid) -> Key {
 fn token_key(token_hash: &str) -> Key {
     Key::meta(format!("RESETTOKEN#{token_hash}"))
 }
+
+/// Every key these resets have outside their user's partition.
+pub(crate) async fn keys(table: &Table, resets: &[Uuid]) -> Result<Vec<Key>, Error> {
+    let own: Vec<Key> = resets.iter().map(|id| reset_key(*id)).collect();
+    let mut keys = Vec::with_capacity(own.len() * 2);
+    for item in table.get_many(&own).await?.into_iter().flatten() {
+        keys.push(token_key(item.str("token_hash")?));
+        keys.push(item.key()?);
+    }
+    Ok(keys)
+}
 /// The user's newest reset, the only one that can be pending. Every new
 /// reset replaces it on condition that it did not change, so two requests
 /// at once cannot leave two usable links.
