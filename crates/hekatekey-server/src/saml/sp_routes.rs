@@ -444,6 +444,15 @@ async fn accept(
         bad_request("the SAML assertion does not say in one value of a usable length which user it is about")
     })?;
     let identity = upstream_identity(&assertion, subject);
+    crate::keycloak::admin::organizations::enforce_broker_membership_pre_resolve(
+        state,
+        org_id,
+        provider.id,
+        &provider.alias,
+        &identity.subject,
+        identity.email.as_deref(),
+    )
+    .await?;
     let resolved = account::resolve(
         state,
         ctx,

@@ -48,6 +48,14 @@ pub(crate) async fn apply_oidc(
     ctx: Context<'_>,
     identity: &VerifiedUpstreamIdentity,
 ) -> Result<(), ApiError> {
+    crate::keycloak::admin::organizations::enforce_broker_membership_for_user(
+        state,
+        ctx.org_id,
+        ctx.alias,
+        ctx.user_id,
+        identity.email.as_deref(),
+    )
+    .await?;
     let given = claim_text(&identity.raw_claims, "given_name");
     let family = claim_text(&identity.raw_claims, "family_name");
     let upstream = UpstreamProfile {
@@ -73,6 +81,14 @@ pub(crate) async fn apply_saml(
     ctx: Context<'_>,
     assertion: &ValidatedSamlAssertion,
 ) -> Result<(), ApiError> {
+    crate::keycloak::admin::organizations::enforce_broker_membership_for_user(
+        state,
+        ctx.org_id,
+        ctx.alias,
+        ctx.user_id,
+        assertion.email.as_deref(),
+    )
+    .await?;
     let upstream = UpstreamProfile {
         display_name: assertion.display_name.clone(),
         first_name: assertion.given_name.clone(),

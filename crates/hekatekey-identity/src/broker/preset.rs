@@ -15,6 +15,7 @@ pub enum ProviderPreset {
     Microsoft,
     Apple,
     Facebook,
+    Instagram,
     Linkedin,
     Gitlab,
     X,
@@ -103,12 +104,13 @@ fn govbr_endpoints(issuer: &str) -> Endpoints {
 }
 
 impl ProviderPreset {
-    pub const ALL: [ProviderPreset; 20] = [
+    pub const ALL: [ProviderPreset; 21] = [
         ProviderPreset::Google,
         ProviderPreset::Github,
         ProviderPreset::Microsoft,
         ProviderPreset::Apple,
         ProviderPreset::Facebook,
+        ProviderPreset::Instagram,
         ProviderPreset::Linkedin,
         ProviderPreset::Gitlab,
         ProviderPreset::X,
@@ -133,6 +135,7 @@ impl ProviderPreset {
             ProviderPreset::Microsoft => "microsoft",
             ProviderPreset::Apple => "apple",
             ProviderPreset::Facebook => "facebook",
+            ProviderPreset::Instagram => "instagram",
             ProviderPreset::Linkedin => "linkedin",
             ProviderPreset::Gitlab => "gitlab",
             ProviderPreset::X => "x",
@@ -185,6 +188,7 @@ impl ProviderPreset {
             ProviderPreset::Microsoft => "Microsoft",
             ProviderPreset::Apple => "Apple",
             ProviderPreset::Facebook => "Facebook",
+            ProviderPreset::Instagram => "Instagram",
             ProviderPreset::Linkedin => "LinkedIn",
             ProviderPreset::Gitlab => "GitLab",
             ProviderPreset::X => "X",
@@ -214,6 +218,7 @@ impl ProviderPreset {
             ProviderPreset::Github => &["user:email"],
             ProviderPreset::Apple => &["openid", "email", "name"],
             ProviderPreset::Facebook => &["email"],
+            ProviderPreset::Instagram => &["user_profile"],
             ProviderPreset::Gitlab => &["read_user"],
             ProviderPreset::X => &["users.read", "tweet.read", "users.email"],
             ProviderPreset::Bitbucket => &["account", "email"],
@@ -255,6 +260,7 @@ impl ProviderPreset {
             ProviderPreset::Linkedin
             | ProviderPreset::Github
             | ProviderPreset::Facebook
+            | ProviderPreset::Instagram
             | ProviderPreset::Gitlab
             | ProviderPreset::X
             | ProviderPreset::Bitbucket
@@ -282,6 +288,7 @@ impl ProviderPreset {
             self,
             ProviderPreset::Apple
                 | ProviderPreset::Facebook
+                | ProviderPreset::Instagram
                 | ProviderPreset::Linkedin
                 | ProviderPreset::Bitbucket
                 | ProviderPreset::Paypal
@@ -294,6 +301,7 @@ impl ProviderPreset {
         matches!(
             self,
             ProviderPreset::Facebook
+                | ProviderPreset::Instagram
                 | ProviderPreset::X
                 | ProviderPreset::Openshift
                 | ProviderPreset::StackOverflow
@@ -384,6 +392,12 @@ impl ProviderPreset {
                 "https://graph.facebook.com/oauth/access_token",
             )
             .userinfo("https://graph.facebook.com/me"),
+            ProviderPreset::Instagram => endpoints(
+                "https://api.instagram.com",
+                "https://api.instagram.com/oauth/authorize",
+                "https://api.instagram.com/oauth/access_token",
+            )
+            .userinfo("https://graph.instagram.com/me?fields=id,username,account_type"),
             ProviderPreset::Linkedin => endpoints(
                 "https://www.linkedin.com/oauth",
                 "https://www.linkedin.com/oauth/v2/authorization",
@@ -539,7 +553,7 @@ mod tests {
             ProviderPreset::parse("oidc"),
             Some(ProviderPreset::GenericOidc)
         );
-        for unknown in ["unknown", "instagram", ""] {
+        for unknown in ["unknown", "myspace", ""] {
             assert_eq!(ProviderPreset::parse(unknown), None);
         }
     }
@@ -791,6 +805,32 @@ mod tests {
         assert_eq!(
             ep.userinfo.as_deref(),
             Some("https://api.mercadolibre.com/users/me")
+        );
+
+        // Instagram
+        let ig = ProviderPreset::Instagram;
+        assert_eq!(ProviderPreset::parse("instagram"), Some(ig));
+        assert_eq!(ig.as_str(), "instagram");
+        assert_eq!(ig.keycloak_id(), "instagram");
+        assert_eq!(ig.display_name(), "Instagram");
+        assert_eq!(ig.default_scopes(), &["user_profile"]);
+        assert!(!ig.signs_id_tokens());
+        assert_eq!(ig.sign_in_age(), SignInAge::Unknown);
+        assert!(!ig.uses_pkce());
+        assert!(ig.may_lack_email());
+        let ep = ig.endpoints(&none);
+        assert_eq!(ep.issuer.as_deref(), Some("https://api.instagram.com"));
+        assert_eq!(
+            ep.authorization.as_deref(),
+            Some("https://api.instagram.com/oauth/authorize")
+        );
+        assert_eq!(
+            ep.token.as_deref(),
+            Some("https://api.instagram.com/oauth/access_token")
+        );
+        assert_eq!(
+            ep.userinfo.as_deref(),
+            Some("https://graph.instagram.com/me?fields=id,username,account_type")
         );
     }
 }

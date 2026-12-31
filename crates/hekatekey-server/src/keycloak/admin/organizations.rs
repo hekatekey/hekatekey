@@ -15,6 +15,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::keycloak_contents::partial::{KnownOrganization, ResourceType};
 use hekatekey_identity::keycloak_contents::NewOrganization;
 use hekatekey_identity::keycloak_import::ImportSummary;
+use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::scim::precis::user_name_key;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -239,7 +240,10 @@ pub(super) async fn providers(
     let realm = admin.realm(&state, &realm).await?;
     let org = one(&load(&state, &realm).await?, &id)?;
     Ok(Json(
-        provider_ids(&org).into_iter().map(provider_json).collect(),
+        provider_ids(&org)
+            .into_iter()
+            .map(|alias| provider_json_for(&org, alias))
+            .collect(),
     ))
 }
 
@@ -250,17 +254,20 @@ pub(super) async fn add_provider(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let alias = provider_body(&body)?;
-    let alias = known_provider(&state, realm.org_id, &alias).await?;
+    let (raw_alias, auto_redirect) = provider_body(&body)?;
+    let alias = known_provider(&state, realm.org_id, &raw_alias).await?;
     state
         .keycloak()
-        .update_realm_document(realm.org_id, &|doc| link_provider(doc, &id, &alias))
+        .update_realm_document(realm.org_id, &|doc| {
+            link_provider(doc, &id, &alias, auto_redirect)
+        })
         .await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
     created_at(
         &state,
         &realm,
         &format!("organizations/{id}/identity-providers/{alias}"),
-        provider_json(alias),
+        provider_json_for(&org, alias),
     )
     .await
 }
@@ -380,16 +387,24 @@ fn unlink_member(doc: &mut Value, id: &str, member: &str) -> Result<(), Error> {
     })
 }
 
-fn link_provider(doc: &mut Value, id: &str, alias: &str) -> Result<(), Error> {
+fn link_provider(
+    doc: &mut Value,
+    id: &str,
+    alias: &str,
+    auto_redirect: Option<bool>,
+) -> Result<(), Error> {
     edit(doc, id, |org| {
         let mut aliases = provider_ids(org);
-        if aliases.iter().any(|held| held == alias) {
+        if aliases.iter().any(|held| held.eq_ignore_ascii_case(alias)) {
             return Err(Error::Conflict(format!(
                 "provider {alias} is already linked"
             )));
         }
         aliases.push(alias.to_string());
         org["identityProviders"] = json!(aliases);
+        if let Some(redirect) = auto_redirect {
+            set_provider_auto_redirect(org, alias, redirect);
+        }
         Ok(())
     })
 }
@@ -403,6 +418,7 @@ fn unlink_provider(doc: &mut Value, id: &str, alias: &str) -> Result<(), Error> 
             return Err(Error::not_found("Organization identity provider", alias));
         }
         org["identityProviders"] = json!(aliases);
+        clear_provider_config(org, alias);
         Ok(())
     })
 }
@@ -431,7 +447,7 @@ fn draft(id: &str, body: &Map<String, Value>) -> Result<Value, Error> {
         "id": id,
         "name": name,
         "alias": alias,
-        "enabled": flag(body)?.unwrap_or(true),
+        "enabled": bool_field(body, "enabled")?.unwrap_or(true),
         "domains": domains(body.get("domains"))?,
         "attributes": attributes(body.get("attributes"))?,
         "members": [],
@@ -439,6 +455,13 @@ fn draft(id: &str, body: &Map<String, Value>) -> Result<Value, Error> {
     });
     copy_text(&mut org, body, "description")?;
     copy_text(&mut org, body, "redirectUrl")?;
+    copy_alias_field(&mut org, body, "identityProviderAlias")?;
+    if let Some(auto_redirect) = bool_field(body, "autoRedirect")? {
+        org["autoRedirect"] = json!(auto_redirect);
+    }
+    if let Some(req_member) = bool_field(body, "requiresUserMembership")? {
+        org["requiresUserMembership"] = json!(req_member);
+    }
     Ok(org)
 }
 
@@ -450,7 +473,7 @@ fn apply(org: &mut Value, body: &Map<String, Value>) -> Result<(), Error> {
         let alias = required(body, "alias")?;
         org["alias"] = json!(alias);
     }
-    if let Some(enabled) = flag(body)? {
+    if let Some(enabled) = bool_field(body, "enabled")? {
         org["enabled"] = json!(enabled);
     }
     if body.contains_key("domains") {
@@ -461,6 +484,24 @@ fn apply(org: &mut Value, body: &Map<String, Value>) -> Result<(), Error> {
     }
     copy_text(org, body, "description")?;
     copy_text(org, body, "redirectUrl")?;
+    if body.contains_key("identityProviderAlias") {
+        match optional(body, "identityProviderAlias")? {
+            Some(value) if !value.trim().is_empty() => {
+                org["identityProviderAlias"] = json!(bound(value.trim(), "alias")?);
+            }
+            _ => {
+                if let Some(map) = org.as_object_mut() {
+                    map.remove("identityProviderAlias");
+                }
+            }
+        }
+    }
+    if let Some(auto_redirect) = bool_field(body, "autoRedirect")? {
+        org["autoRedirect"] = json!(auto_redirect);
+    }
+    if let Some(req_member) = bool_field(body, "requiresUserMembership")? {
+        org["requiresUserMembership"] = json!(req_member);
+    }
     Ok(())
 }
 
@@ -548,6 +589,13 @@ fn public(org: &Value, brief: bool) -> Value {
     });
     copy_shown(&mut out, org, "description");
     copy_shown(&mut out, org, "redirectUrl");
+    copy_shown(&mut out, org, "identityProviderAlias");
+    if let Some(auto_redirect) = org.get("autoRedirect").and_then(Value::as_bool) {
+        out["autoRedirect"] = json!(auto_redirect);
+    }
+    if let Some(req_member) = org.get("requiresUserMembership").and_then(Value::as_bool) {
+        out["requiresUserMembership"] = json!(req_member);
+    }
     if !brief {
         out["attributes"] = org.get("attributes").cloned().unwrap_or(json!({}));
     }
@@ -595,11 +643,21 @@ fn copy_text(org: &mut Value, body: &Map<String, Value>, key: &str) -> Result<()
     Ok(())
 }
 
-fn flag(body: &Map<String, Value>) -> Result<Option<bool>, Error> {
-    match body.get("enabled") {
+fn copy_alias_field(org: &mut Value, body: &Map<String, Value>, key: &str) -> Result<(), Error> {
+    if let Some(value) = optional(body, key)? {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            org[key] = json!(bound(trimmed, "alias")?);
+        }
+    }
+    Ok(())
+}
+
+fn bool_field(body: &Map<String, Value>, key: &str) -> Result<Option<bool>, Error> {
+    match body.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(Error::bad_request("enabled must be a boolean")),
+        Some(_) => Err(Error::bad_request(format!("{key} must be a boolean"))),
     }
 }
 
@@ -711,13 +769,48 @@ fn member_body(body: &Value) -> Result<String, KcError> {
     Ok(raw.to_string())
 }
 
-fn provider_body(body: &Value) -> Result<String, KcError> {
-    let raw = match body {
-        Value::String(alias) => alias.as_str(),
-        Value::Object(map) => map
-            .get("alias")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KcError::bad_request("alias is required"))?,
+fn parse_config_bool(value: &Value, key: &str) -> Result<bool, KcError> {
+    match value {
+        Value::Bool(v) => Ok(*v),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(KcError::bad_request(format!("{key} must be a boolean"))),
+        },
+        _ => Err(KcError::bad_request(format!("{key} must be a boolean"))),
+    }
+}
+
+fn provider_body(body: &Value) -> Result<(String, Option<bool>), KcError> {
+    let (raw, auto_redirect) = match body {
+        Value::String(alias) => (alias.as_str(), None),
+        Value::Object(map) => {
+            let alias = map
+                .get("alias")
+                .and_then(Value::as_str)
+                .ok_or_else(|| KcError::bad_request("alias is required"))?;
+            let mut auto_redirect = None;
+            if let Some(val) = map.get("autoRedirect").filter(|v| !v.is_null()) {
+                auto_redirect = Some(parse_config_bool(val, "autoRedirect")?);
+            }
+            if let Some(val) = map
+                .get("redirectWhenEmailDomainMatches")
+                .filter(|v| !v.is_null())
+            {
+                auto_redirect = Some(parse_config_bool(val, "redirectWhenEmailDomainMatches")?);
+            }
+            if let Some(cfg) = map.get("config").and_then(Value::as_object) {
+                if let Some(val) = cfg
+                    .get("org.keycloak.organization.broker.redirect")
+                    .or_else(|| cfg.get("kc.org.broker.redirect"))
+                    .or_else(|| cfg.get("autoRedirect"))
+                    .filter(|v| !v.is_null())
+                {
+                    auto_redirect = Some(parse_config_bool(val, "autoRedirect")?);
+                }
+            }
+            (alias, auto_redirect)
+        }
         _ => {
             return Err(KcError::bad_request(
                 "the body must name an identity provider",
@@ -727,11 +820,50 @@ fn provider_body(body: &Value) -> Result<String, KcError> {
     if raw.is_empty() {
         return Err(KcError::bad_request("alias is required"));
     }
-    Ok(raw.to_string())
+    Ok((raw.to_string(), auto_redirect))
 }
 
-fn provider_json(alias: String) -> Value {
-    json!({ "alias": alias })
+fn set_provider_auto_redirect(org: &mut Value, alias: &str, auto_redirect: bool) {
+    if !org
+        .get("identityProviderConfig")
+        .is_some_and(Value::is_object)
+    {
+        org["identityProviderConfig"] = json!({});
+    }
+    if let Some(cfg) = org
+        .get_mut("identityProviderConfig")
+        .and_then(Value::as_object_mut)
+    {
+        cfg.insert(
+            alias.to_ascii_lowercase(),
+            json!({ "autoRedirect": auto_redirect }),
+        );
+    }
+}
+
+fn clear_provider_config(org: &mut Value, alias: &str) {
+    if let Some(cfg) = org
+        .get_mut("identityProviderConfig")
+        .and_then(Value::as_object_mut)
+    {
+        cfg.remove(&alias.to_ascii_lowercase());
+    }
+}
+
+fn provider_auto_redirect(org: &Value, alias: &str) -> Option<bool> {
+    org.get("identityProviderConfig")
+        .and_then(Value::as_object)
+        .and_then(|cfg| cfg.get(&alias.to_ascii_lowercase()))
+        .and_then(|entry| entry.get("autoRedirect"))
+        .and_then(Value::as_bool)
+}
+
+fn provider_json_for(org: &Value, alias: String) -> Value {
+    let mut out = json!({ "alias": alias });
+    if let Some(auto_redirect) = provider_auto_redirect(org, &alias) {
+        out["autoRedirect"] = json!(auto_redirect);
+    }
+    out
 }
 
 async fn member_records(
@@ -978,7 +1110,10 @@ pub(super) async fn export(state: &HekatekeyState, realm: &Realm) -> KcResult<Ve
     let mut out = Vec::with_capacity(orgs.len());
     for org in orgs {
         let mut shown = public(&org, false);
-        let providers: Vec<Value> = provider_ids(&org).into_iter().map(provider_json).collect();
+        let providers: Vec<Value> = provider_ids(&org)
+            .into_iter()
+            .map(|alias| provider_json_for(&org, alias))
+            .collect();
         if !providers.is_empty() {
             shown["identityProviders"] = Value::Array(providers);
         }
@@ -1035,24 +1170,133 @@ fn domain_specificity(pattern: &str, email_domain: &str) -> Option<usize> {
     None
 }
 
+fn attr_first<'a>(org: &'a Value, key: &str) -> Option<&'a str> {
+    org.get("attributes")
+        .and_then(Value::as_object)
+        .and_then(|attrs| attrs.get(key))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(items) => items.first().and_then(Value::as_str),
+            _ => None,
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn attr_bool(org: &Value, key: &str) -> Option<bool> {
+    match attr_first(org, key)?.to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether automatic identity-first broker redirect is enabled for `org`.
+/// Defaults to `true` when omitted.
+fn org_auto_redirect(org: &Value) -> bool {
+    org.get("autoRedirect")
+        .and_then(Value::as_bool)
+        .or_else(|| attr_bool(org, "autoRedirect"))
+        .or_else(|| attr_bool(org, "org.keycloak.organization.broker.redirect"))
+        .unwrap_or(true)
+}
+
+/// Whether `org` requires the email's user to already be a member of the
+/// organization before redirecting to its identity provider.
+fn org_requires_membership(org: &Value) -> bool {
+    org.get("requiresUserMembership")
+        .and_then(Value::as_bool)
+        .or_else(|| attr_bool(org, "requiresUserMembership"))
+        .unwrap_or(false)
+}
+
+/// Explicit preferred identity provider alias for `org`, if configured.
+fn org_preferred_provider(org: &Value) -> Option<String> {
+    text(org, "identityProviderAlias")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| attr_first(org, "identityProviderAlias").map(str::to_string))
+}
+
+/// Choose the linked, enabled identity provider for `org`, honoring
+/// `identityProviderAlias` and `autoRedirect` (both org-level and per-link).
+fn select_org_provider(org: &Value, enabled_aliases: &[String]) -> Option<String> {
+    let linked = provider_ids(org);
+    if linked.is_empty() {
+        return None;
+    }
+    if let Some(preferred) = org_preferred_provider(org) {
+        let is_linked = linked.iter().any(|a| a.eq_ignore_ascii_case(&preferred));
+        if !is_linked {
+            return None;
+        }
+        return enabled_aliases
+            .iter()
+            .find(|enabled| enabled.eq_ignore_ascii_case(&preferred))
+            .cloned();
+    }
+    linked.into_iter().find_map(|alias| {
+        enabled_aliases
+            .iter()
+            .find(|enabled| enabled.eq_ignore_ascii_case(&alias))
+            .cloned()
+    })
+}
+
+/// Resolve an organization's redirectable identity provider, enforcing both
+/// org-level and per-link `autoRedirect`.
+fn redirectable_org_provider(org: &Value, enabled_aliases: &[String]) -> Option<String> {
+    if !org_auto_redirect(org) {
+        return None;
+    }
+    let linked = provider_ids(org);
+    if linked.is_empty() {
+        return None;
+    }
+    if let Some(preferred) = org_preferred_provider(org) {
+        let is_linked = linked.iter().any(|a| a.eq_ignore_ascii_case(&preferred));
+        if !is_linked || provider_auto_redirect(org, &preferred) == Some(false) {
+            return None;
+        }
+        return enabled_aliases
+            .iter()
+            .find(|enabled| enabled.eq_ignore_ascii_case(&preferred))
+            .cloned();
+    }
+    linked.into_iter().find_map(|alias| {
+        if provider_auto_redirect(org, &alias) == Some(false) {
+            return None;
+        }
+        enabled_aliases
+            .iter()
+            .find(|enabled| enabled.eq_ignore_ascii_case(&alias))
+            .cloned()
+    })
+}
+
 /// Match `email` against enabled organizations in `orgs` that have verified
 /// domains and an enabled linked identity provider from `enabled_aliases`.
+///
+/// Honors domain specificity (exact > longest wildcard > `ANY`),
+/// `identityProviderAlias`, and `autoRedirect` (org-level and per-link).
+///
+/// Deliberately does NOT check `requiresUserMembership` during discovery so
+/// the first HTTP response is identical for members, non-members, and unknown
+/// addresses (preventing membership enumeration). Membership is enforced
+/// fail-closed after upstream IdP authentication via
+/// [`enforce_broker_membership_pre_resolve`] and
+/// [`enforce_broker_membership_for_user`].
 fn match_org_provider(orgs: &[Value], enabled_aliases: &[String], email: &str) -> Option<String> {
     let domain = email_domain(email)?;
-    let mut best: Option<(usize, String)> = None;
+    let mut best_score: Option<usize> = None;
+    let mut candidates: Vec<(&Value, usize)> = Vec::new();
     for org in orgs {
         if org.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
-        let linked = provider_ids(org).into_iter().find_map(|alias| {
-            enabled_aliases
-                .iter()
-                .find(|enabled| enabled.eq_ignore_ascii_case(&alias))
-                .cloned()
-        });
-        let Some(provider_alias) = linked else {
+        if select_org_provider(org, enabled_aliases).is_none() {
             continue;
-        };
+        }
         let Some(domains) = org.get("domains").and_then(Value::as_array) else {
             continue;
         };
@@ -1063,12 +1307,227 @@ fn match_org_provider(orgs: &[Value], enabled_aliases: &[String], email: &str) -
             .filter_map(|pattern| domain_specificity(pattern, &domain))
             .max();
         if let Some(score) = best_for_org {
-            if best.as_ref().is_none_or(|(current, _)| score > *current) {
-                best = Some((score, provider_alias));
+            if best_score.is_none_or(|current| score > current) {
+                best_score = Some(score);
+            }
+            candidates.push((org, score));
+        }
+    }
+    let winning_score = best_score?;
+    for (org, score) in candidates {
+        if score != winning_score {
+            continue;
+        }
+        if let Some(alias) = redirectable_org_provider(org, enabled_aliases) {
+            return Some(alias);
+        }
+    }
+    None
+}
+
+/// Organizations linked to `provider_alias` whose `requiresUserMembership`
+/// policy governs an authenticated broker login with `email`.
+///
+/// Returns `Some(orgs)` when membership in at least one of those organizations
+/// is required; returns `None` when no `requiresUserMembership` policy applies.
+fn membership_governing_orgs<'a>(
+    orgs: &'a [Value],
+    provider_alias: &str,
+    email: Option<&str>,
+) -> Option<Vec<&'a Value>> {
+    let linked: Vec<&Value> = orgs
+        .iter()
+        .filter(|org| {
+            org.get("enabled").and_then(Value::as_bool) != Some(false)
+                && provider_ids(org)
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(provider_alias))
+        })
+        .collect();
+    if linked.is_empty() {
+        return None;
+    }
+
+    if let Some(domain) = email.and_then(email_domain) {
+        let mut best_score: Option<usize> = None;
+        let mut matched: Vec<(&Value, usize)> = Vec::new();
+        for org in &linked {
+            let best_for_org = org
+                .get("domains")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.get("verified").and_then(Value::as_bool) == Some(true))
+                .filter_map(|d| d.get("name").and_then(Value::as_str))
+                .filter_map(|pattern| domain_specificity(pattern, &domain))
+                .max();
+            if let Some(score) = best_for_org {
+                if best_score.is_none_or(|current| score > current) {
+                    best_score = Some(score);
+                }
+                matched.push((*org, score));
+            }
+        }
+        if let Some(winning) = best_score {
+            let top: Vec<&Value> = matched
+                .into_iter()
+                .filter_map(|(org, score)| (score == winning).then_some(org))
+                .collect();
+            return top
+                .iter()
+                .all(|org| org_requires_membership(org))
+                .then_some(top);
+        }
+    }
+
+    // If the upstream identity has no email or an unmatched domain, still
+    // enforce membership when every enabled org linked to this IdP requires it.
+    linked
+        .iter()
+        .all(|org| org_requires_membership(org))
+        .then_some(linked)
+}
+
+fn membership_denied() -> crate::ApiError {
+    crate::ApiError::new(
+        StatusCode::FORBIDDEN,
+        "sign-in is not allowed for this organization",
+    )
+}
+
+/// Resolve the active member UUID for `email` strictly inside `realm_org_id`.
+async fn realm_member_id_for_email(
+    state: &HekatekeyState,
+    realm_org_id: Uuid,
+    email: &str,
+) -> Result<Option<Uuid>, crate::ApiError> {
+    if let Some(key) = user_name_key(email) {
+        if let Some(uid) = state
+            .storage
+            .scim
+            .member_named(realm_org_id, &key, true)
+            .await
+            .map_err(|e| crate::internal_error("looking up realm member by email", e))?
+        {
+            match state.orgs.get_membership(realm_org_id, uid).await {
+                Ok(membership) if membership.status == MemberStatus::Active => {
+                    return Ok(Some(uid));
+                }
+                Ok(_) | Err(Error::NotFound { .. }) => {}
+                Err(e) => return Err(crate::internal_error("checking realm membership", e)),
             }
         }
     }
-    best.map(|(_, alias)| alias)
+    let lower = email.trim().to_ascii_lowercase();
+    let user = match state.orgs.get_user_by_email(&lower).await {
+        Ok(user) => user,
+        Err(Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(crate::internal_error("looking up user by email", e)),
+    };
+    let membership = match state.orgs.get_membership(realm_org_id, user.user_id).await {
+        Ok(membership) => membership,
+        Err(Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(crate::internal_error("checking realm membership", e)),
+    };
+    Ok((membership.status == MemberStatus::Active).then_some(user.user_id))
+}
+
+/// Enforce `requiresUserMembership` after upstream IdP authentication and
+/// **before** account resolution / JIT provisioning, refusing non-members and
+/// unknown accounts identically with a generic 403 error.
+pub(crate) async fn enforce_broker_membership_pre_resolve(
+    state: &HekatekeyState,
+    realm_org_id: Uuid,
+    provider_id: Uuid,
+    provider_alias: &str,
+    external_subject: &str,
+    email: Option<&str>,
+) -> Result<(), crate::ApiError> {
+    let Some(kc) = &state.storage.keycloak else {
+        return Ok(());
+    };
+    let doc = kc
+        .realm_document(realm_org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading realm organizations", e))?;
+    let orgs = read_orgs(&doc);
+    let Some(governing) = membership_governing_orgs(&orgs, provider_alias, email) else {
+        return Ok(());
+    };
+
+    let mut candidate: Option<Uuid> = None;
+    if let Some(link) = state
+        .storage
+        .broker_identities
+        .find_by_subject(provider_id, external_subject)
+        .await
+        .map_err(|e| crate::internal_error("checking federated identity link", e))?
+    {
+        if link.org_id == realm_org_id {
+            match state
+                .orgs
+                .get_membership(realm_org_id, link.account_id)
+                .await
+            {
+                Ok(m) if m.status == MemberStatus::Active => candidate = Some(link.account_id),
+                Ok(_) | Err(Error::NotFound { .. }) => {}
+                Err(e) => return Err(crate::internal_error("checking realm membership", e)),
+            }
+        }
+    }
+    if candidate.is_none() {
+        if let Some(email) = email {
+            candidate = realm_member_id_for_email(state, realm_org_id, email).await?;
+        }
+    }
+
+    let allowed = candidate.is_some_and(|uid| {
+        let uid_str = uid.to_string();
+        governing
+            .iter()
+            .any(|org| member_ids(org).iter().any(|held| held == &uid_str))
+    });
+    if !allowed {
+        return Err(membership_denied());
+    }
+    Ok(())
+}
+
+/// Defense-in-depth `requiresUserMembership` enforcement once `user_id` has
+/// been resolved after upstream IdP authentication.
+pub(crate) async fn enforce_broker_membership_for_user(
+    state: &HekatekeyState,
+    realm_org_id: Uuid,
+    provider_alias: &str,
+    user_id: Uuid,
+    email: Option<&str>,
+) -> Result<(), crate::ApiError> {
+    let Some(kc) = &state.storage.keycloak else {
+        return Ok(());
+    };
+    let doc = kc
+        .realm_document(realm_org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading realm organizations", e))?;
+    let orgs = read_orgs(&doc);
+    let Some(governing) = membership_governing_orgs(&orgs, provider_alias, email) else {
+        return Ok(());
+    };
+
+    let active = match state.orgs.get_membership(realm_org_id, user_id).await {
+        Ok(m) => m.status == MemberStatus::Active,
+        Err(Error::NotFound { .. }) => false,
+        Err(e) => return Err(crate::internal_error("checking realm membership", e)),
+    };
+    let uid_str = user_id.to_string();
+    let in_org = active
+        && governing
+            .iter()
+            .any(|org| member_ids(org).iter().any(|held| held == &uid_str));
+    if !in_org {
+        return Err(membership_denied());
+    }
+    Ok(())
 }
 
 /// Resolve the linked, enabled identity provider alias for `email` in
@@ -1098,7 +1557,7 @@ pub(crate) async fn discover_provider(
 }
 
 /// Whether `realm_org_id` has at least one enabled organization with a
-/// verified domain and an enabled linked identity provider.
+/// verified domain and an enabled linked identity provider with auto-redirect.
 pub(crate) async fn has_domain_routing(state: &HekatekeyState, realm_org_id: Uuid) -> bool {
     let Some(kc) = &state.storage.keycloak else {
         return false;
@@ -1124,11 +1583,7 @@ pub(crate) async fn has_domain_routing(state: &HekatekeyState, realm_org_id: Uui
                         .iter()
                         .any(|d| d.get("verified").and_then(Value::as_bool) == Some(true))
                 })
-            && provider_ids(org).iter().any(|alias| {
-                enabled_aliases
-                    .iter()
-                    .any(|enabled| enabled.eq_ignore_ascii_case(alias))
-            })
+            && redirectable_org_provider(org, &enabled_aliases).is_some()
     })
 }
 
@@ -1217,6 +1672,99 @@ mod tests {
         assert_eq!(
             match_org_provider(&orgs[1..], &enabled, "carol@unverified.test"),
             None
+        );
+    }
+
+    #[test]
+    fn identity_provider_alias_auto_redirect_and_requires_membership() {
+        let member_id = Uuid::now_v7();
+        let enabled: Vec<String> = ["primary-idp", "preferred-idp", "fallback-idp"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        // 1. identityProviderAlias selects the preferred linked IdP over the first linked IdP.
+        let orgs = vec![json!({
+            "id": "1",
+            "enabled": true,
+            "domains": [{ "name": "corp.test", "verified": true }],
+            "identityProviders": ["primary-idp", "preferred-idp"],
+            "identityProviderAlias": "preferred-idp"
+        })];
+        assert_eq!(
+            match_org_provider(&orgs, &enabled, "alice@corp.test").as_deref(),
+            Some("preferred-idp")
+        );
+
+        // 2. autoRedirect = false prevents redirect (and does not leak to ANY).
+        let no_redirect = vec![
+            json!({
+                "id": "1",
+                "enabled": true,
+                "autoRedirect": false,
+                "domains": [{ "name": "manual.test", "verified": true }],
+                "identityProviders": ["primary-idp"]
+            }),
+            json!({
+                "id": "2",
+                "enabled": true,
+                "domains": [{ "name": "ANY", "verified": true }],
+                "identityProviders": ["fallback-idp"]
+            }),
+        ];
+        assert_eq!(
+            match_org_provider(&no_redirect, &enabled, "alice@manual.test"),
+            None
+        );
+
+        // 3. Per-provider autoRedirect = false skips that link and uses the next enabled link.
+        let per_link = vec![json!({
+            "id": "1",
+            "enabled": true,
+            "domains": [{ "name": "link.test", "verified": true }],
+            "identityProviders": ["primary-idp", "preferred-idp"],
+            "identityProviderConfig": { "primary-idp": { "autoRedirect": false } }
+        })];
+        assert_eq!(
+            match_org_provider(&per_link, &enabled, "alice@link.test").as_deref(),
+            Some("preferred-idp")
+        );
+
+        // 4. Discovery returns the same redirect target for members and non-members
+        //    (zero pre-auth membership oracle), while `membership_governing_orgs`
+        //    selects the `requiresUserMembership` org for post-auth enforcement.
+        let member_only = vec![
+            json!({
+                "id": "1",
+                "enabled": true,
+                "requiresUserMembership": true,
+                "domains": [{ "name": "members.test", "verified": true }],
+                "identityProviders": ["primary-idp"],
+                "members": [member_id.to_string()]
+            }),
+            json!({
+                "id": "2",
+                "enabled": true,
+                "domains": [{ "name": "ANY", "verified": true }],
+                "identityProviders": ["fallback-idp"]
+            }),
+        ];
+        assert_eq!(
+            match_org_provider(&member_only, &enabled, "unknown@members.test").as_deref(),
+            Some("primary-idp")
+        );
+        let governing =
+            membership_governing_orgs(&member_only, "primary-idp", Some("unknown@members.test"))
+                .expect("members.test must enforce requiresUserMembership");
+        assert_eq!(governing.len(), 1);
+        assert_eq!(governing[0]["id"], "1");
+        assert!(
+            membership_governing_orgs(&member_only, "primary-idp", None).is_some(),
+            "IdP linked exclusively to requiresUserMembership org enforces membership even without email"
+        );
+        assert!(
+            membership_governing_orgs(&member_only, "fallback-idp", Some("other@any.test"))
+                .is_none()
         );
     }
 

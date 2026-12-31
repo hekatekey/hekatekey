@@ -428,6 +428,7 @@ fn apply_attributes(
 pub const SUPPORTED_SAML_MAPPERS: &[&str] = &[
     "saml-user-property-mapper",
     "saml-user-attribute-mapper",
+    "saml-user-session-note-mapper",
     "saml-group-membership-mapper",
     "saml-hardcode-attribute-mapper",
     "saml-hardcoded-attribute-mapper",
@@ -438,7 +439,105 @@ pub const SUPPORTED_SAML_MAPPERS: &[&str] = &[
 ];
 
 /// Maximum number of SAML protocol mappers allowed on one client.
-const MAX_SAML_MAPPERS: usize = 64;
+pub const MAX_SAML_MAPPERS: usize = 64;
+const MAX_MAPPER_NAME_LEN: usize = 255;
+const MAX_MAPPER_CONFIG_ENTRIES: usize = 64;
+const MAX_MAPPER_CONFIG_KEY_LEN: usize = 255;
+const MAX_MAPPER_CONFIG_VAL_LEN: usize = 4096;
+
+/// Parse and validate a SAML protocol mapper `config` object, enforcing entry
+/// count and key/value length bounds symmetrically across inline client writes
+/// and `/protocol-mappers/*` CRUD endpoints.
+fn parse_mapper_config(
+    name: &str,
+    raw: Option<&Value>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut config = BTreeMap::new();
+    let Some(cfg) = raw.and_then(Value::as_object) else {
+        return Ok(config);
+    };
+    if cfg.len() > MAX_MAPPER_CONFIG_ENTRIES {
+        return Err(format!(
+            "protocol mapper {name:?}: at most {MAX_MAPPER_CONFIG_ENTRIES} config entries"
+        ));
+    }
+    for (k, v) in cfg {
+        if k.is_empty() || k.len() > MAX_MAPPER_CONFIG_KEY_LEN {
+            return Err(format!(
+                "protocol mapper {name:?}: invalid config key length"
+            ));
+        }
+        let text = match v {
+            Value::Null => continue,
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if text.len() > MAX_MAPPER_CONFIG_VAL_LEN {
+            return Err(format!(
+                "protocol mapper {name:?}: config value exceeds maximum length"
+            ));
+        }
+        config.insert(k.clone(), text);
+    }
+    Ok(config)
+}
+
+/// Parse and validate a single Keycloak SAML `ProtocolMapperRepresentation`.
+pub fn parse_mapper(
+    mapper: &Value,
+    existing_id: Option<Uuid>,
+) -> Result<SamlProtocolMapper, String> {
+    let Some(obj) = mapper.as_object() else {
+        return Err("protocolMappers: each mapper must be an object".to_string());
+    };
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if name.is_empty() || name.len() > MAX_MAPPER_NAME_LEN {
+        return Err("protocolMappers: mapper name is required".to_string());
+    }
+    let protocol = obj.get("protocol").and_then(Value::as_str);
+    if protocol.is_some_and(|p| p != PROTOCOL) {
+        return Err(format!(
+            "protocol mapper {name:?}: protocol must be {PROTOCOL:?}"
+        ));
+    }
+    let Some(kind) = obj
+        .get("protocolMapper")
+        .and_then(Value::as_str)
+        .filter(|k| SUPPORTED_SAML_MAPPERS.contains(k))
+    else {
+        return Err(format!("protocol mapper {name:?} is not supported"));
+    };
+    let config = parse_mapper_config(name, obj.get("config"))?;
+    let id = existing_id
+        .or_else(|| {
+            obj.get("id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+        })
+        .unwrap_or_else(Uuid::now_v7);
+    Ok(SamlProtocolMapper {
+        id,
+        name: name.to_string(),
+        protocol_mapper: kind.to_string(),
+        config,
+    })
+}
+
+/// Serialize one SAML protocol mapper in Keycloak's `ProtocolMapperRepresentation` shape.
+pub fn mapper_representation(m: &SamlProtocolMapper) -> Value {
+    json!({
+        "id": m.id,
+        "name": m.name,
+        "protocol": PROTOCOL,
+        "protocolMapper": m.protocol_mapper,
+        "consentRequired": false,
+        "config": m.config,
+    })
+}
 
 /// What the assertion says besides the `NameID`: Keycloak's default mapper,
 /// configured SAML protocol mappers, or nothing.
@@ -480,6 +579,7 @@ fn apply_mappings(
     }
     let mut parsed = Vec::with_capacity(items.len());
     let mut seen_names = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     for mapper in items {
         let Some(obj) = mapper.as_object() else {
             return Err("protocolMappers: each mapper must be an object".to_string());
@@ -489,7 +589,7 @@ fn apply_mappings(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if name.is_empty() {
+        if name.is_empty() || name.len() > MAX_MAPPER_NAME_LEN {
             return Err("protocolMappers: mapper name is required".to_string());
         }
         let protocol = obj.get("protocol").and_then(Value::as_str);
@@ -510,20 +610,7 @@ fn apply_mappings(
         if !seen_names.insert(name.to_string()) {
             return Err(format!("protocolMappers: duplicate mapper name {name:?}"));
         }
-        let mut config = BTreeMap::new();
-        if let Some(cfg) = obj.get("config").and_then(Value::as_object) {
-            for (k, v) in cfg {
-                match v {
-                    Value::Null => {}
-                    Value::String(s) => {
-                        config.insert(k.clone(), s.clone());
-                    }
-                    other => {
-                        config.insert(k.clone(), other.to_string());
-                    }
-                }
-            }
-        }
+        let config = parse_mapper_config(name, obj.get("config"))?;
         let id = obj
             .get("id")
             .and_then(Value::as_str)
@@ -537,6 +624,9 @@ fn apply_mappings(
                     .map(|m| m.id)
             })
             .unwrap_or_else(Uuid::now_v7);
+        if !seen_ids.insert(id) {
+            return Err(format!("protocolMappers: duplicate mapper id {id}"));
+        }
         parsed.push(SamlProtocolMapper {
             id,
             name: name.to_string(),
@@ -679,16 +769,7 @@ pub fn representation(sp: &SamlServiceProvider) -> Map<String, Value> {
             settings
                 .protocol_mappers
                 .iter()
-                .map(|m| {
-                    json!({
-                        "id": m.id,
-                        "name": m.name,
-                        "protocol": PROTOCOL,
-                        "protocolMapper": m.protocol_mapper,
-                        "consentRequired": false,
-                        "config": m.config,
-                    })
-                })
+                .map(mapper_representation)
                 .collect(),
         );
     }

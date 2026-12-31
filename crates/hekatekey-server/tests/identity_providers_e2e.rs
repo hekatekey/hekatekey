@@ -1544,7 +1544,7 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
 
     // Refused, rather than kept without effect.
     for (provider, config) in [
-        ("instagram", json!({})),
+        ("unknown-provider", json!({})),
         ("google", json!({"userIp": "true"})),
         ("oidc", json!({"jwtX509HeadersEnabled": "true"})),
         ("oidc", json!({"clientAuthMethod": "tls_client_auth"})),

@@ -6,8 +6,8 @@ use serde_json::{json, Map, Value};
 
 use super::Refusal;
 use crate::broker::{
-    split_scopes, ClaimFilter, ClientAuthMethod, IdentityProvider, ProviderInput, ProviderPreset,
-    ProviderSettings, UpdateProfileMode,
+    is_credential_config_key, split_scopes, ClaimFilter, ClientAuthMethod, IdentityProvider,
+    ProviderInput, ProviderPreset, ProviderSettings, UpdateProfileMode, EXTRA_CONFIG_ALLOWLIST,
 };
 use crate::idp_mapper::SyncMode;
 
@@ -201,6 +201,15 @@ fn unread(
                 "`config.{name}` is not a setting this server knows"
             )));
         }
+        let non_empty_value = value.as_str().is_some_and(|text| !text.trim().is_empty());
+        if non_empty_value
+            && !EXTRA_CONFIG_ALLOWLIST.contains(&name.as_str())
+            && is_credential_config_key(name)
+        {
+            return Err(Refusal::invalid(format!(
+                "`config.{name}` is not a supported credential setting"
+            )));
+        }
         if ignored {
             unread.push(format!("config.{name}"));
         }
@@ -286,12 +295,36 @@ fn read_settings(
         name: name.unwrap_or_default(),
         value: value.unwrap_or_default(),
     });
+
+    if body.get("config").is_some_and(Value::is_object) {
+        let mut known_keys: Vec<&str> = CONFIG_KNOWN.to_vec();
+        known_keys.extend(UNSUPPORTED);
+        known_keys.extend(CONFIG_IN_FORCE.iter().map(|(k, _)| *k));
+        let mut scratch = ProviderSettings::default();
+        known_keys.extend(config_texts(&mut scratch).map(|(k, _)| k));
+        known_keys.extend(config_switches(&mut scratch).map(|(k, _)| k));
+
+        let mut extra = std::collections::BTreeMap::new();
+        for (key, value) in config {
+            if known_keys.contains(&key.as_str()) || !EXTRA_CONFIG_ALLOWLIST.contains(&key.as_str())
+            {
+                continue;
+            }
+            if let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                extra.insert(key.clone(), text.to_string());
+            }
+        }
+        settings.extra_config = extra;
+    }
     Ok(settings)
 }
 
 /// `p` as Keycloak shows it, its secret masked.
 pub fn representation(p: &IdentityProvider) -> Value {
     let mut config = Map::new();
+    for (key, value) in &p.settings.extra_config {
+        config.insert(key.clone(), json!(value));
+    }
     let mut set = |key: &str, value: &str| {
         config.insert(key.into(), json!(value));
     };
@@ -529,5 +562,69 @@ mod tests {
         let top = json!({"providerId": "facebook"});
         let (_, unread) = read(&body(top, json!({"pkceEnabled": "false"})), None).unwrap();
         assert!(unread.is_empty());
+
+        // Non-restrictive allowlisted config keys are preserved in extra_config
+        // for round-tripping while still listed in unread (X-Hekatekey-Without-Effect).
+        let (input, unread) = read(
+            &body(
+                json!({}),
+                json!({
+                    "guiOrder": "2",
+                    "loginHint": "true",
+                    "disableUserInfo": "false",
+                    "useJwksUrl": "true"
+                }),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            input
+                .settings
+                .extra_config
+                .get("guiOrder")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            input
+                .settings
+                .extra_config
+                .get("loginHint")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            input
+                .settings
+                .extra_config
+                .get("disableUserInfo")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!input.settings.extra_config.contains_key("useJwksUrl"));
+        assert!(unread.contains(&"config.guiOrder".to_string()));
+        assert!(unread.contains(&"config.loginHint".to_string()));
+
+        // Credential-like unknown keys are refused hard and never persisted.
+        for bad_key in [
+            "apiKey",
+            "api_key",
+            "authToken",
+            "accessToken",
+            "credential",
+            "passwd",
+            "customSecret",
+            "privateKey",
+            "bearerHeader",
+            "sessionCookie",
+            "signingPem",
+        ] {
+            let refused = read(
+                &body(json!({}), json!({ bad_key: "sensitive-value" })),
+                None,
+            );
+            assert!(refused.is_err(), "{bad_key} must be refused");
+        }
     }
 }

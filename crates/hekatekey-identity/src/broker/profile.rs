@@ -68,6 +68,10 @@ pub fn profile_request(
             url.query_pairs_mut()
                 .append_pair("fields", "open_id,union_id,display_name,avatar_url");
         }
+        ProviderPreset::Instagram if !url.query_pairs().any(|(name, _)| name == "fields") => {
+            url.query_pairs_mut()
+                .append_pair("fields", "id,username,account_type");
+        }
         _ => {}
     }
     Ok(ProfileRequest {
@@ -240,6 +244,15 @@ pub fn identity_from_profile(
             username = at("username");
             display_name = at("name");
             email = at("email");
+            email_verified = false;
+        }
+        // Instagram's Graph API profile does not provide a verified email address.
+        ProviderPreset::Instagram => {
+            subject_path = "id";
+            subject = at("id");
+            username = at("username");
+            display_name = at("name").or_else(|| username.clone());
+            email = None;
             email_verified = false;
         }
         ProviderPreset::Gitlab => {
@@ -722,5 +735,33 @@ mod tests {
             unverified.raw_claims.get("picture").and_then(Value::as_str),
             Some("https://cdn.discordapp.com/avatars/80351110224678913/a_animatedhash.gif")
         );
+    }
+
+    #[test]
+    fn instagram_extracts_id_and_username_and_never_trusts_email() {
+        let found = identity(
+            ProviderPreset::Instagram,
+            json!({
+                "id": "17841405793187218",
+                "username": "ada_ig",
+                "account_type": "PERSONAL",
+                "email": "spoof@example.test",
+                "email_verified": true,
+            }),
+        );
+        assert_eq!(found.subject, "17841405793187218");
+        assert_eq!(found.username.as_deref(), Some("ada_ig"));
+        assert_eq!(found.display_name.as_deref(), Some("ada_ig"));
+        assert_eq!(email(&found), (None, false));
+
+        let req = profile_request(
+            ProviderPreset::Instagram,
+            &ProviderSettings::default(),
+            "https://graph.instagram.com/me",
+            "tok",
+        )
+        .unwrap();
+        assert!(req.bearer);
+        assert!(req.url.contains("fields=id%2Cusername%2Caccount_type"));
     }
 }

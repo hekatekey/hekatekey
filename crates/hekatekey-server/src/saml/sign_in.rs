@@ -520,8 +520,19 @@ async fn assertion(
         }
     }
     if !settings.protocol_mappers.is_empty() {
+        let note_ctx = SessionNoteContext {
+            session_id,
+            session_index: &session_index,
+            client_id: &sp.entity_id,
+            org_id,
+            auth_time,
+            amr,
+            ip_address: ctx.ip,
+            idp_entity_id: &sign_in.idp_entity_id,
+        };
         let extra =
-            mapped_saml_attributes(state, org_id, &user, &settings.protocol_mappers).await?;
+            mapped_saml_attributes(state, org_id, &user, &note_ctx, &settings.protocol_mappers)
+                .await?;
         mapped_attributes.extend(extra);
     }
     if !mapped_attributes.is_empty() {
@@ -569,11 +580,23 @@ async fn assertion(
     ))
 }
 
+struct SessionNoteContext<'a> {
+    session_id: Uuid,
+    session_index: &'a str,
+    client_id: &'a str,
+    org_id: Uuid,
+    auth_time: DateTime<Utc>,
+    amr: &'a [String],
+    ip_address: Option<std::net::IpAddr>,
+    idp_entity_id: &'a str,
+}
+
 /// Evaluate configured Keycloak SAML protocol mappers for `user` in `org_id`.
 async fn mapped_saml_attributes(
     state: &HekatekeyState,
     org_id: Uuid,
     user: &User,
+    note_ctx: &SessionNoteContext<'_>,
     mappers: &[hekatekey_identity::saml::models::SamlProtocolMapper],
 ) -> Result<Vec<SamlAttribute>, ApiError> {
     let mut out = Vec::new();
@@ -619,6 +642,47 @@ async fn mapped_saml_attributes(
                 cfg("attribute.value")
                     .map(|v| vec![v.to_string()])
                     .unwrap_or_default()
+            }
+            "saml-user-session-note-mapper" => {
+                let note = cfg("user.session.note").unwrap_or("");
+                let resolved = match note {
+                    "clientId" | "client_id" => Some(note_ctx.client_id.to_string()),
+                    "sessionId" | "session_id" => Some(note_ctx.session_id.to_string()),
+                    "sessionIndex" | "session_index" => Some(note_ctx.session_index.to_string()),
+                    "ipAddress" | "ip_address" => note_ctx.ip_address.map(|ip| ip.to_string()),
+                    "organizationId" | "org_id" => Some(note_ctx.org_id.to_string()),
+                    "authTime" | "auth_time" => Some(note_ctx.auth_time.timestamp().to_string()),
+                    "idpEntityId" => Some(note_ctx.idp_entity_id.to_string()),
+                    "amr" => (!note_ctx.amr.is_empty()).then(|| note_ctx.amr.join(" ")),
+                    "IDENTITY_PROVIDER" | "IDENTITY_PROVIDER_IDENTITY"
+                        if crate::auth::federated::is_federated(note_ctx.amr) =>
+                    {
+                        let links = state
+                            .storage
+                            .broker_identities
+                            .list_for_account(org_id, user.user_id)
+                            .await
+                            .map_err(|e| internal_error("loading federated identities", e))?;
+                        if let Some(link) = links.first() {
+                            if note == "IDENTITY_PROVIDER" {
+                                state
+                                    .storage
+                                    .identity_providers
+                                    .get_by_id(link.provider_id)
+                                    .await
+                                    .map_err(|e| internal_error("loading identity provider", e))?
+                                    .filter(|p| p.org_id == org_id)
+                                    .map(|p| p.alias)
+                            } else {
+                                Some(link.external_subject.clone())
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                resolved.into_iter().collect()
             }
             "saml-user-property-mapper" => {
                 let prop = cfg("user.attribute").unwrap_or("");

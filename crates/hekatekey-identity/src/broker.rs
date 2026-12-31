@@ -33,7 +33,10 @@ pub use client_auth::{
 };
 pub use preset::{Endpoints, ProviderPreset, SignInAge, GOVBR_ISSUER, GOVBR_STAGING_ISSUER};
 pub use profile::{identity_from_profile, profile_request, ProfileRequest};
-pub use settings::{claim, ClaimFilter, ClaimNames, ProviderSettings, UpdateProfileMode};
+pub use settings::{
+    claim, is_credential_config_key, ClaimFilter, ClaimNames, ProviderSettings, UpdateProfileMode,
+    EXTRA_CONFIG_ALLOWLIST,
+};
 pub use token::{parse_token_response, refresh_due, refreshed_token, token_to_keep};
 
 use async_trait::async_trait;

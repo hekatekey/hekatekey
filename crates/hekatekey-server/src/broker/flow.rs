@@ -530,6 +530,24 @@ async fn complete(
         }
     };
 
+    // 4a. Enforce organization `requiresUserMembership` unconditionally after
+    // upstream IdP authentication and before any first-login pause, account
+    // linking, or JIT provisioning (both interactive and direct flows).
+    if let Err(error) =
+        crate::keycloak::admin::organizations::enforce_broker_membership_pre_resolve(
+            state,
+            org_id,
+            provider.id,
+            &provider.alias,
+            &verified.subject,
+            verified.email.as_deref(),
+        )
+        .await
+    {
+        failed("organization_membership_required").await;
+        return Err(error);
+    }
+
     // 4b. First broker login steps (`idp-confirm-link` / `idp-review-profile`)
     // when this sign-in belongs to an interactive OAuth authorization flow.
     if let Some(ref mut interactive) = interaction {

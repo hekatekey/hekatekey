@@ -3,6 +3,8 @@
 //! A setting that would keep somebody out is enforced, or refused when it is
 //! saved ([`ProviderSettings::validate`]): never kept and ignored.
 
+use std::collections::BTreeMap;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -16,6 +18,53 @@ use crate::jose::JwsAlgorithm;
 
 const MAX_SETTING_LEN: usize = 512;
 const MAX_TOKEN_READERS: usize = 100;
+const MAX_EXTRA_CONFIG_ENTRIES: usize = 64;
+
+/// Explicit allowlist of non-restrictive, non-credential Keycloak `config`
+/// keys preserved in [`ProviderSettings::extra_config`] for Admin API /
+/// Terraform round-trip parity.
+pub const EXTRA_CONFIG_ALLOWLIST: &[&str] = &[
+    "guiOrder",
+    "loginHint",
+    "hideOnLoginPage",
+    "prompt",
+    "uiLocales",
+    "forwardParameters",
+    "caseSensitiveOriginalUsername",
+    "acceptsPromptNoneForwardFromClient",
+    "sendIdTokenOnLogout",
+    "sendClientIdOnLogout",
+    "backchannelSupported",
+    "passMaxAge",
+    "disableUserInfo",
+    "displayName",
+    "iconClasses",
+];
+
+/// Whether an unknown `config` key name looks like a credential, token, or
+/// secret that must be refused and never persisted in plaintext metadata.
+pub fn is_credential_config_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "secret",
+        "password",
+        "passwd",
+        "private",
+        "token",
+        "credential",
+        "apikey",
+        "api_key",
+        "access_key",
+        "auth_key",
+        "bearer",
+        "cookie",
+        "jwt",
+        "pem",
+        "key",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
 
 /// The settings of a provider. All of them have a default, which is what a
 /// provider from before they existed has.
@@ -99,6 +148,11 @@ pub struct ProviderSettings {
     /// Synchronization mode for profile updates and IdP mappers (`IMPORT`, `FORCE`, `LEGACY`).
     #[serde(default, skip_serializing_if = "is_default_sync_mode")]
     pub sync_mode: SyncMode,
+    /// Non-restrictive Keycloak `config` metadata preserved for Admin API
+    /// round-tripping (such as `guiOrder` or `loginHint`). Never holds
+    /// restrictive keys or credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_config: BTreeMap<String, String>,
 }
 
 fn is_default_sync_mode(mode: &SyncMode) -> bool {
@@ -272,6 +326,15 @@ impl ProviderSettings {
             }
         }
         self.token_readers = readers;
+        let mut extra = BTreeMap::new();
+        for (key, value) in std::mem::take(&mut self.extra_config) {
+            let key = key.trim();
+            let value = value.trim();
+            if !key.is_empty() && !value.is_empty() {
+                extra.insert(key.to_string(), value.to_string());
+            }
+        }
+        self.extra_config = extra;
         self
     }
 
@@ -405,6 +468,23 @@ impl ProviderSettings {
         if self.grant_read_token && !self.store_tokens {
             return Err(refuse("grant_read_token", "needs store_tokens"));
         }
+        if self.extra_config.len() > MAX_EXTRA_CONFIG_ENTRIES {
+            return Err(refuse("extra_config", "has too many entries"));
+        }
+        for (key, value) in &self.extra_config {
+            if !EXTRA_CONFIG_ALLOWLIST.contains(&key.as_str()) {
+                return Err(refuse(
+                    "extra_config",
+                    "contains a setting that is not allowed in provider metadata",
+                ));
+            }
+            if value.len() > MAX_SETTING_LEN || value.chars().any(char::is_control) {
+                return Err(refuse(
+                    "extra_config",
+                    "contains an invalid or overlong entry",
+                ));
+            }
+        }
         self.assertion_algorithm(preset).map(|_| ())
     }
 
@@ -492,6 +572,7 @@ impl ProviderSettings {
             grant_read_token: false,
             default_provider: false,
             hide_on_login: false,
+            extra_config: BTreeMap::new(),
             ..self.clone()
         }
     }
@@ -748,5 +829,50 @@ mod tests {
         assert_eq!(before.trust(), stored.trust());
         let widened = settings(json!({"claims": {"subject": "email"}}));
         assert_ne!(before.trust(), widened.trust());
+    }
+
+    #[test]
+    fn extra_config_enforces_allowlist_and_rejects_restrictive_or_credential_keys() {
+        let ok = settings(json!({
+            "extraConfig": {
+                "guiOrder": "1",
+                "loginHint": "true",
+                "disableUserInfo": "false",
+                "iconClasses": "fa fa-instagram"
+            }
+        }));
+        assert_eq!(ok.validate(ProviderPreset::GenericOidc), Ok(()));
+        assert!(!ProviderSettings::default().widened_by(&ok));
+
+        for bad in [
+            json!({"extraConfig": {"hostedDomains": "corp.test"}}),
+            json!({"extraConfig": {"tenantRule": "t1"}}),
+            json!({"extraConfig": {"customFilter": "x"}}),
+            json!({"extraConfig": {"restrictLogin": "true"}}),
+            json!({"extraConfig": {"extraSecret": "s"}}),
+            json!({"extraConfig": {"apiPassword": "p"}}),
+            json!({"extraConfig": {"passwd": "p"}}),
+            json!({"extraConfig": {"apiKey": "k"}}),
+            json!({"extraConfig": {"authToken": "t"}}),
+            json!({"extraConfig": {"accessToken": "t"}}),
+            json!({"extraConfig": {"credential": "c"}}),
+            json!({"extraConfig": {"privateKeyPem": "k"}}),
+            json!({"extraConfig": {"bearerHeader": "b"}}),
+            json!({"extraConfig": {"sessionCookie": "c"}}),
+            json!({"extraConfig": {"arbitraryUnknown": "v"}}),
+            json!({"extraConfig": {"guiOrder": "bad\nval"}}),
+        ] {
+            assert!(
+                settings(bad.clone())
+                    .validate(ProviderPreset::GenericOidc)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+
+        let long_val = "a".repeat(MAX_SETTING_LEN + 1);
+        assert!(settings(json!({"extraConfig": {"guiOrder": long_val}}))
+            .validate(ProviderPreset::GenericOidc)
+            .is_err());
     }
 }
