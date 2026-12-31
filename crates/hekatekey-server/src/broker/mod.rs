@@ -23,9 +23,9 @@ use axum::http::StatusCode;
 use hekatekey_identity::broker::microsoft::Tenant;
 use hekatekey_identity::broker::{
     broker_secret_label, discovery_url_for_issuer, microsoft, parse_discovery_document,
-    same_issuer, validate_alias, validate_provider_fields, ClientAuthMethod, IdentityProvider,
-    NewIdentityProvider, ProviderConfigValidation, ProviderInput, ProviderPreset, SignInAge,
-    MAX_ALIAS_LEN,
+    same_issuer, split_scopes, validate_alias, validate_provider_fields, ClientAuthMethod,
+    IdentityProvider, NewIdentityProvider, ProviderConfigValidation, ProviderInput, ProviderPreset,
+    SignInAge, MAX_ALIAS_LEN,
 };
 use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde_json::Value;
@@ -181,10 +181,20 @@ pub(crate) async fn prepare_provider(
     let display_name =
         non_empty(input.display_name).unwrap_or_else(|| preset.display_name().to_string());
 
-    let known = preset.endpoints(&settings);
+    let known = preset.endpoints_for_issuer(&settings, input.issuer_url.as_deref());
     let asks = preset.authorization_server_metadata_url(&settings);
-    let moved_from =
-        existing.filter(|e| e.provider_preset != preset || !e.settings.same_place(&settings));
+    let govbr_env_changed = |e: &IdentityProvider| {
+        preset == ProviderPreset::Govbr
+            && input
+                .issuer_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|iss| !same_issuer(iss, &e.issuer_url))
+    };
+    let moved_from = existing.filter(|e| {
+        e.provider_preset != preset || !e.settings.same_place(&settings) || govbr_env_changed(e)
+    });
     let given = |value: Option<String>, stored: Option<&str>, derived: bool| {
         let follows = moved_from.is_some() && derived;
         non_empty(value).filter(|v| !follows || Some(v.as_str()) != stored)
@@ -297,10 +307,7 @@ pub(crate) async fn prepare_provider(
 
     let client_id = input.client_id.trim().to_string();
     let scopes = input.scopes.unwrap_or_default();
-    let mut scopes: Vec<String> = scopes
-        .iter()
-        .flat_map(|item| item.split_whitespace().map(str::to_string))
-        .collect();
+    let mut scopes = split_scopes(preset, scopes.iter().map(String::as_str));
     let of_before = existing.is_some_and(|e| e.provider_preset != preset && e.scopes == scopes);
     if scopes.is_empty() || of_before {
         scopes = preset

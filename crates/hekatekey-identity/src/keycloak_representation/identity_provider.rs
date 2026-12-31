@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 
 use super::Refusal;
 use crate::broker::{
-    ClaimFilter, ClientAuthMethod, IdentityProvider, ProviderInput, ProviderPreset,
+    split_scopes, ClaimFilter, ClientAuthMethod, IdentityProvider, ProviderInput, ProviderPreset,
     ProviderSettings, UpdateProfileMode,
 };
 use crate::idp_mapper::SyncMode;
@@ -434,7 +434,7 @@ pub fn read(
     };
 
     let scopes = cfg_str(&config, "defaultScope")
-        .map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .map(|s| split_scopes(preset, [s.as_str()]))
         .or_else(|| existing.map(|p| p.scopes.clone()));
 
     let enabled = switch(body, "enabled")?

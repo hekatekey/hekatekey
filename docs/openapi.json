@@ -12197,7 +12197,7 @@
           },
           "providerPreset": {
             "type": "string",
-            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,\n`generic_oidc` or `generic_oauth2`."
+            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`, `amazon`,\n`tiktok`, `discord`, `govbr`, `slack`, `mercadolivre`,\n`generic_oidc` or `generic_oauth2`."
           },
           "scopes": {
             "type": [
@@ -13641,7 +13641,7 @@
               "boolean",
               "null"
             ],
-            "description": "PayPal."
+            "description": "PayPal and Gov.br: sandbox / staging environment."
           },
           "shareRefreshToken": {
             "type": [
@@ -13761,7 +13761,7 @@
           },
           "providerPreset": {
             "type": "string",
-            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,\n`generic_oidc` or `generic_oauth2`."
+            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`, `amazon`,\n`tiktok`, `discord`, `govbr`, `slack`, `mercadolivre`,\n`generic_oidc` or `generic_oauth2`."
           },
           "scopes": {
             "type": "array",

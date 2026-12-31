@@ -688,15 +688,16 @@ Keycloak Admin API (`/admin/realms/{realm}/identity-provider/instances`).
 
 | `providerPreset` | Keycloak's `providerId` | An email counts as verified when |
 |---|---|---|
-| `google`, `linkedin`, `apple`, `generic_oidc` | `google`, `linkedin-openid-connect`, none, `oidc` | the ID token has `email_verified` |
+| `google`, `linkedin`, `apple`, `govbr`, `slack`, `generic_oidc` | `google`, `linkedin-openid-connect`, none, `govbr`, `slack`, `oidc` | the ID token has `email_verified` |
 | `microsoft` | `microsoft` | the ID token has `xms_edov`, an optional claim to add to the application there |
 | `github` | `github` | the account's list of emails marks it verified, on github.com |
 | `gitlab` | `gitlab` | the account has a `confirmed_at`, on gitlab.com |
 | `bitbucket` | `bitbucket` | the account's list of emails marks it confirmed |
 | `x` | `twitter` | X sends it (`confirmed_email`) |
+| `discord` | `discord` | the profile has `verified: true` |
 | `paypal` | `paypal` | the profile has `email_verified` |
-| `facebook` | `facebook` | never |
-| `openshift`, `stack_overflow` | `openshift-v4`, `stackoverflow` | they send no email |
+| `facebook`, `amazon`, `mercadolivre` | `facebook`, `amazon`, `mercadolivre` | never |
+| `openshift`, `stack_overflow`, `tiktok` | `openshift-v4`, `stackoverflow`, `tiktok` | they send no email |
 | `generic_oauth2` | `oauth2` | the profile has `email_verified`, unless `claims.email` names another claim |
 
 A GitHub Enterprise Server or a GitLab of one's own may not confirm emails at
@@ -712,8 +713,8 @@ with the real service.
 
 Only a verified email links to an account that exists, and only with
 `linkByVerifiedEmail`. Someone who comes without an email from Facebook, X,
-OpenShift or Stack Overflow gets an account of this organization alone, known
-by the user name there, or by `{alias}.{id}` when that is taken.
+OpenShift, Stack Overflow or TikTok gets an account of this organization alone,
+known by the user name there, or by `{alias}.{id}` when that is taken.
 
 X here is OAuth 2.0: the consumer key and secret that Keycloak's `twitter` used
 do not work, and the application needs an OAuth 2.0 client id and secret. Its
@@ -731,7 +732,7 @@ filter) and names the others in the `Hekatekey-Without-Effect` header.
 
 | Setting | Meaning |
 |---|---|
-| `clientAuth` | How this server authenticates at the token endpoint: `client_secret_post` (the default; `client_secret_basic` for X), `client_secret_basic`, `client_secret_basic_unencoded` or `client_secret_jwt`. `private_key_jwt` is refused: it needs a key of the organization's own, which there is not yet. |
+| `clientAuth` | How this server authenticates at the token endpoint: `client_secret_post` (the default; `client_secret_basic` for X and Gov.br), `client_secret_basic`, `client_secret_basic_unencoded` or `client_secret_jwt`. `private_key_jwt` is refused: it needs a key of the organization's own, which there is not yet. |
 | `clientAssertionAlg`, `clientAssertionAudience` | For `client_secret_jwt` only: the algorithm (`HS256` by default) and the `aud` (the token endpoint by default). |
 | `teamId`, `keyId` | Apple. With them `clientSecret` is the key's `.p8` file, and each request carries a secret signed with it that lasts a minute. Without them it is the JWT itself, which somebody has to renew. |
 | `tenantId` | Microsoft: a directory's id or domain, `common` (the default), `organizations` or `consumers`. A token's issuer must be the directory it says it is from, and that directory one the tenant allows. |
@@ -741,7 +742,7 @@ filter) and names the others in the `Hekatekey-Without-Effect` header.
 | `claimFilter` | `{"name", "value"}`: only users who have the claim, with a value that the regular expression matches whole. |
 | `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's, `{baseUrl}/api/v3` unless given. |
 | `confirmsEmails` | GitHub Enterprise Server and a GitLab of one's own: the installation confirms the emails of its accounts. |
-| `sandbox` | PayPal. |
+| `sandbox` | PayPal (sandbox) and Gov.br (staging `https://sso.staging.acesso.gov.br/`, which is also selected when `issuerUrl` names the staging issuer). |
 | `requestKey` | Stack Overflow, which requires it. |
 | `profileFields` | Facebook: more fields to ask for. |
 | `storeTokens` | Keep the tokens the provider issues, sealed under the root key. |
@@ -788,11 +789,11 @@ between the clocks is accepted.
 
 | `providerPreset` | A new or recent sign-in |
 |---|---|
-| `generic_oidc` | Asked with `prompt=login` and `max_age=0`, or with the application's `max_age`. A provider that is sent a `max_age` must return `auth_time` (OpenID Connect Core, section 2). |
+| `generic_oidc`, `govbr` | Asked with `prompt=login` and `max_age=0`, or with the application's `max_age`. A provider that is sent a `max_age` must return `auth_time` (OpenID Connect Core, section 2). |
 | `microsoft` | Asked the same way. Add `auth_time` to the ID token in the app registration, where it is an [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference). |
 | `google` | Asked for `auth_time` with the `claims` parameter. Google returns it only to an app that is in production and verified, with [session age claims](https://developers.google.com/identity/siwg/security-bundle) turned on. Nothing asks Google for a new sign-in: with a Google session already open, `prompt=login` is refused, and `max_age` is accepted while that session is recent enough. |
-| `apple` | Accepted when the ID token has a recent enough `auth_time`. Apple documents neither that claim nor a way to ask for a new sign-in. |
-| `linkedin`, `github`, `gitlab`, `bitbucket`, `x`, `paypal`, `facebook`, `openshift`, `stack_overflow`, `generic_oauth2` | Not available: LinkedIn's ID token does not say when the user signed in, and the others are OAuth 2.0, which has no way to. The user is not sent there and gets an error; as `defaultProvider` it is passed over and the sign-in page opens. |
+| `apple`, `slack` | Accepted when the ID token has a recent enough `auth_time`. Neither documents a way to ask for a new sign-in. |
+| `linkedin`, `github`, `gitlab`, `bitbucket`, `x`, `paypal`, `facebook`, `openshift`, `stack_overflow`, `amazon`, `tiktok`, `discord`, `mercadolivre`, `generic_oauth2` | Not available: LinkedIn's ID token does not say when the user signed in, and the others are OAuth 2.0, which has no way to. The user is not sent there and gets an error; as `defaultProvider` it is passed over and the sign-in page opens. |
 
 ### DPoP (sender-constrained tokens)
 

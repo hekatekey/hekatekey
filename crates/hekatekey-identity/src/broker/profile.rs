@@ -64,6 +64,10 @@ pub fn profile_request(
                 .append_pair("access_token", access_token)
                 .append_pair("key", key);
         }
+        ProviderPreset::Tiktok if !url.query_pairs().any(|(name, _)| name == "fields") => {
+            url.query_pairs_mut()
+                .append_pair("fields", "open_id,union_id,display_name,avatar_url");
+        }
         _ => {}
     }
     Ok(ProfileRequest {
@@ -143,6 +147,27 @@ fn name_in_link(link: &str) -> Option<String> {
     Some(name).filter(|n| !n.is_empty())
 }
 
+/// Build Discord's CDN avatar URL from a validated snowflake `id` and `avatar` hash.
+fn discord_avatar_url(id: &str, avatar: &str) -> Option<String> {
+    if id.is_empty()
+        || avatar.is_empty()
+        || !id.chars().all(|c| c.is_ascii_digit())
+        || !avatar
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let ext = if avatar.starts_with("a_") {
+        "gif"
+    } else {
+        "png"
+    };
+    Some(format!(
+        "https://cdn.discordapp.com/avatars/{id}/{avatar}.{ext}"
+    ))
+}
+
 /// The user that `profile` (and `emails`, when [`ProfileRequest::emails_url`]
 /// was fetched) describes.
 pub fn identity_from_profile(
@@ -161,9 +186,26 @@ pub fn identity_from_profile(
             .get("items")
             .and_then(|items| items.get(0)?.as_object().cloned()),
         ProviderPreset::Bitbucket if text(profile.get("type")).as_deref() != Some("user") => None,
+        ProviderPreset::Slack if profile.get("ok").and_then(Value::as_bool) == Some(false) => None,
+        ProviderPreset::Tiktok => {
+            let api_error = profile
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .is_some_and(|code| !code.eq_ignore_ascii_case("ok"));
+            if api_error {
+                None
+            } else {
+                profile
+                    .get("data")
+                    .and_then(|data| data.get("user"))
+                    .and_then(Value::as_object)
+                    .cloned()
+            }
+        }
         _ => Some(profile),
     };
-    let user = user.ok_or_else(|| missing("the user"))?;
+    let mut user = user.ok_or_else(|| missing("the user"))?;
     let at = |path: &str| text(claim(&user, path));
     let full_name = |given: Option<String>, family: Option<String>| {
         let names: Vec<String> = [given, family].into_iter().flatten().collect();
@@ -243,6 +285,40 @@ pub fn identity_from_profile(
             email = None;
             email_verified = false;
         }
+        ProviderPreset::Amazon => {
+            subject_path = "user_id";
+            subject = at("user_id");
+            username = None;
+            display_name = at("name");
+            email = at("email");
+            // Login with Amazon does not return an explicit email verification flag.
+            email_verified = false;
+        }
+        ProviderPreset::Tiktok => {
+            subject_path = "open_id";
+            subject = at("open_id");
+            username = at("username");
+            display_name = at("display_name");
+            email = None;
+            email_verified = false;
+        }
+        ProviderPreset::Discord => {
+            subject_path = "id";
+            subject = at("id");
+            username = at("username");
+            display_name = at("global_name");
+            email = at("email");
+            email_verified = super::parse_email_verified(user.get("verified"));
+        }
+        ProviderPreset::MercadoLivre => {
+            subject_path = "id";
+            subject = at("id");
+            username = at("nickname");
+            display_name = full_name(at("first_name"), at("last_name"));
+            email = at("email");
+            // Mercado Livre does not return an explicit email verification flag.
+            email_verified = false;
+        }
         _ => {
             let names = &settings.claims;
             let or = |name: &Option<String>, default: &str| at(name.as_deref().unwrap_or(default));
@@ -261,6 +337,21 @@ pub fn identity_from_profile(
         }
     }
     let subject = subject.ok_or_else(|| missing(subject_path))?;
+    // Derive a standard `picture` claim when a social provider returns an
+    // avatar hash or provider-specific avatar URL, without overwriting existing
+    // raw claims.
+    if !user.contains_key("picture") {
+        let picture = match preset {
+            ProviderPreset::Discord => {
+                text(user.get("avatar")).and_then(|hash| discord_avatar_url(&subject, &hash))
+            }
+            ProviderPreset::Tiktok => text(user.get("avatar_url")),
+            _ => None,
+        };
+        if let Some(url) = picture {
+            user.insert("picture".into(), Value::String(url));
+        }
+    }
     let email = email.map(|e| e.to_ascii_lowercase());
     Ok(VerifiedUpstreamIdentity {
         subject,
@@ -455,6 +546,181 @@ mod tests {
         assert_eq!(
             ask(ProviderPreset::Github, json!({})).emails_url.as_deref(),
             Some("https://api.github.com/user/emails")
+        );
+        let tiktok_default = ask(ProviderPreset::Tiktok, json!({}));
+        assert!(tiktok_default.bearer);
+        assert_eq!(
+            tiktok_default.url,
+            "https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name,avatar_url"
+        );
+        let tiktok_bare = profile_request(
+            ProviderPreset::Tiktok,
+            &ProviderSettings::default(),
+            "https://open.tiktokapis.com/v2/user/info/",
+            "tok",
+        )
+        .unwrap();
+        assert!(
+            tiktok_bare
+                .url
+                .contains("fields=open_id%2Cunion_id%2Cdisplay_name%2Cavatar_url"),
+            "{}",
+            tiktok_bare.url
+        );
+    }
+
+    #[test]
+    fn amazon_and_mercado_livre_never_vouch_for_an_email() {
+        let amazon = identity(
+            ProviderPreset::Amazon,
+            json!({
+                "user_id": "amzn1.account.ABC123",
+                "email": "Ada@Example.com",
+                "name": "Ada Lovelace",
+                "email_verified": true,
+            }),
+        );
+        assert_eq!(amazon.subject, "amzn1.account.ABC123");
+        assert_eq!(amazon.display_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(email(&amazon), (Some("ada@example.com"), false));
+
+        let ml = identity(
+            ProviderPreset::MercadoLivre,
+            json!({
+                "id": 987654321,
+                "email": "Ada@Mercado.test",
+                "first_name": "Ada",
+                "last_name": "Lovelace",
+                "nickname": "ADALOVELACE",
+                "email_verified": true,
+            }),
+        );
+        assert_eq!(ml.subject, "987654321");
+        assert_eq!(ml.username.as_deref(), Some("ADALOVELACE"));
+        assert_eq!(ml.display_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(email(&ml), (Some("ada@mercado.test"), false));
+
+        let ml_nick_only = identity(
+            ProviderPreset::MercadoLivre,
+            json!({
+                "id": 42,
+                "email": "nick@mercado.test",
+                "nickname": "ONLYNICK",
+            }),
+        );
+        assert_eq!(ml_nick_only.display_name.as_deref(), Some("ONLYNICK"));
+    }
+
+    #[test]
+    fn tiktok_extracts_nested_user_without_email_and_rejects_api_errors() {
+        let profile = json!({
+            "data": {
+                "user": {
+                    "open_id": "open-123",
+                    "union_id": "union-456",
+                    "display_name": "Ada on TikTok",
+                    "avatar_url": "https://p16.tiktokcdn.example/avatar.jpg",
+                }
+            },
+            "error": { "code": "ok", "message": "", "log_id": "log-1" }
+        });
+        let found = identity(ProviderPreset::Tiktok, profile);
+        assert_eq!(found.subject, "open-123");
+        assert_eq!(found.display_name.as_deref(), Some("Ada on TikTok"));
+        assert_eq!(email(&found), (None, false));
+        assert_eq!(
+            found.raw_claims.get("union_id").and_then(Value::as_str),
+            Some("union-456")
+        );
+        assert_eq!(
+            found.raw_claims.get("avatar_url").and_then(Value::as_str),
+            Some("https://p16.tiktokcdn.example/avatar.jpg")
+        );
+        assert_eq!(
+            found.raw_claims.get("picture").and_then(Value::as_str),
+            Some("https://p16.tiktokcdn.example/avatar.jpg")
+        );
+
+        let union_only = json!({
+            "data": { "user": { "union_id": "union-only", "display_name": "Union User" } },
+            "error": { "code": "ok" }
+        });
+        let missing_open_id = identity_from_profile(
+            ProviderPreset::Tiktok,
+            &ProviderSettings::default(),
+            union_only.as_object().unwrap().clone(),
+            None,
+        );
+        assert!(matches!(
+            missing_open_id,
+            Err(BrokerError::InvalidProfile(_))
+        ));
+
+        let slack_err = json!({
+            "ok": false,
+            "error": "invalid_auth",
+            "sub": "U0R7JM",
+            "email": "spoof@acme.test",
+        });
+        let slack_refused = identity_from_profile(
+            ProviderPreset::Slack,
+            &ProviderSettings::default(),
+            slack_err.as_object().unwrap().clone(),
+            None,
+        );
+        assert!(matches!(slack_refused, Err(BrokerError::InvalidProfile(_))));
+
+        let api_err = json!({
+            "data": { "user": { "open_id": "open-123" } },
+            "error": { "code": "access_token_invalid", "message": "expired" }
+        });
+        let refused = identity_from_profile(
+            ProviderPreset::Tiktok,
+            &ProviderSettings::default(),
+            api_err.as_object().unwrap().clone(),
+            None,
+        );
+        assert!(matches!(refused, Err(BrokerError::InvalidProfile(_))));
+    }
+
+    #[test]
+    fn discord_maps_verified_display_name_and_avatar() {
+        let verified = identity(
+            ProviderPreset::Discord,
+            json!({
+                "id": "80351110224678912",
+                "username": "nelly",
+                "global_name": "Nelly",
+                "email": "Nelly@Discord.test",
+                "verified": true,
+                "avatar": "8342729096ea3675442027381ff50dfe",
+            }),
+        );
+        assert_eq!(verified.subject, "80351110224678912");
+        assert_eq!(verified.username.as_deref(), Some("nelly"));
+        assert_eq!(verified.display_name.as_deref(), Some("Nelly"));
+        assert_eq!(email(&verified), (Some("nelly@discord.test"), true));
+        assert_eq!(
+            verified.raw_claims.get("picture").and_then(Value::as_str),
+            Some("https://cdn.discordapp.com/avatars/80351110224678912/8342729096ea3675442027381ff50dfe.png")
+        );
+
+        let unverified = identity(
+            ProviderPreset::Discord,
+            json!({
+                "id": "80351110224678913",
+                "username": "ada_d",
+                "global_name": null,
+                "email": "ada@discord.test",
+                "verified": false,
+                "avatar": "a_animatedhash",
+            }),
+        );
+        assert_eq!(unverified.display_name.as_deref(), Some("ada_d"));
+        assert_eq!(email(&unverified), (Some("ada@discord.test"), false));
+        assert_eq!(
+            unverified.raw_claims.get("picture").and_then(Value::as_str),
+            Some("https://cdn.discordapp.com/avatars/80351110224678913/a_animatedhash.gif")
         );
     }
 }

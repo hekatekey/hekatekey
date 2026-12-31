@@ -874,6 +874,13 @@ async fn verify_upstream_identity(
                 if verified.display_name.is_none() {
                     verified.display_name = text("name").map(str::to_string);
                 }
+                if !verified.raw_claims.contains_key("picture") {
+                    if let Some(picture) = text("picture") {
+                        verified
+                            .raw_claims
+                            .insert("picture".into(), Value::String(picture.to_string()));
+                    }
+                }
             }
         }
     }
