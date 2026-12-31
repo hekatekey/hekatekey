@@ -42,6 +42,7 @@ pub enum ResourceType {
     RealmRole,
     ClientRole,
     IdentityProvider,
+    IdentityProviderMapper,
     Group,
     User,
 }
@@ -53,6 +54,7 @@ impl ResourceType {
             ResourceType::RealmRole => "REALM_ROLE",
             ResourceType::ClientRole => "CLIENT_ROLE",
             ResourceType::IdentityProvider => "IDP",
+            ResourceType::IdentityProviderMapper => "IDP_MAPPER",
             ResourceType::Group => "GROUP",
             ResourceType::User => "USER",
         }
@@ -109,22 +111,27 @@ pub struct Known {
     pub users: Vec<KnownUser>,
     /// By alias, in lower case.
     pub providers: BTreeMap<String, Uuid>,
+    /// Existing identity provider mappers: `(alias_lower, name) -> mapper id`.
+    pub provider_mappers: BTreeMap<(String, String), String>,
 }
 
 /// What to write.
 pub struct Partial {
     pub contents: Contents,
     pub replaced: Replaced,
+    /// Ids of existing identity provider mappers replaced by `OVERWRITE`.
+    pub replaced_mapper_ids: Vec<String>,
     /// In Keycloak's order.
     pub items: Vec<Item>,
 }
 
 /// What a PartialImportRepresentation has that is read.
-const FIELDS: [&str; 6] = [
+const FIELDS: [&str; 7] = [
     "ifResourceExists",
     "clients",
     "roles",
     "identityProviders",
+    "identityProviderMappers",
     "groups",
     "users",
 ];
@@ -154,6 +161,7 @@ pub fn read_partial(
         replaced_groups: Vec::new(),
         replaced_users: BTreeMap::new(),
         replaced: Replaced::default(),
+        replaced_mapper_ids: Vec::new(),
         items: Vec::new(),
         refused: Refused::default(),
         left_out: LeftOut::default(),
@@ -165,6 +173,7 @@ pub fn read_partial(
         replaced_groups,
         replaced_users,
         replaced,
+        replaced_mapper_ids,
         mut items,
         refused,
         left_out,
@@ -199,6 +208,7 @@ pub fn read_partial(
     reader.roles();
     reader.groups();
     reader.identity_providers();
+    reader.identity_provider_mappers();
     reader.users();
     reader.role_cycles();
     if !reader.refused.is_empty() {
@@ -211,6 +221,7 @@ pub fn read_partial(
     Ok(Partial {
         contents,
         replaced,
+        replaced_mapper_ids,
         items,
     })
 }
@@ -276,6 +287,7 @@ struct Sorter<'a> {
     /// Normalized username key to replaced user id.
     replaced_users: BTreeMap<String, Uuid>,
     replaced: Replaced,
+    replaced_mapper_ids: Vec<String>,
     items: Vec<Item>,
     refused: Refused,
     left_out: LeftOut,
@@ -295,18 +307,9 @@ fn retain(
 
 impl Sorter<'_> {
     fn sort(&mut self, body: &mut Map<String, Value>) {
-        if body
-            .get("identityProviderMappers")
-            .is_some_and(not_supported::holds)
-        {
-            self.refused.unsupported("realm", "identityProviderMappers");
-        }
         for (field, value) in body.iter() {
             // As Keycloak, which reads nothing else.
-            if !FIELDS.contains(&field.as_str())
-                && field != "identityProviderMappers"
-                && not_supported::holds(value)
-            {
+            if !FIELDS.contains(&field.as_str()) && not_supported::holds(value) {
                 self.left_out.add(field.clone());
             }
         }
@@ -320,8 +323,41 @@ impl Sorter<'_> {
         retain(body, "identityProviders", |provider| {
             self.provider(provider)
         });
+        retain(body, "identityProviderMappers", |mapper| {
+            self.provider_mapper(mapper)
+        });
         retain(body, "groups", |group| self.group(group));
         retain(body, "users", |user| self.user(user));
+    }
+
+    fn provider_mapper(&mut self, body: &Map<String, Value>) -> bool {
+        let name = string(body, "name").map(str::trim).unwrap_or_default();
+        let alias = string(body, "identityProviderAlias")
+            .map(str::trim)
+            .unwrap_or_default();
+        if name.is_empty() || alias.is_empty() {
+            return true;
+        }
+        let key = (alias.to_lowercase(), name.to_string());
+        let existing_id = self.known.provider_mappers.get(&key).cloned();
+        let existing = existing_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .or_else(|| existing_id.as_ref().map(|_| Uuid::nil()));
+        let taken = format!("Identity provider mapper '{name}' already exists for '{alias}'");
+        if !self.decide(
+            ResourceType::IdentityProviderMapper,
+            name,
+            Some(alias),
+            existing,
+            taken,
+        ) {
+            return false;
+        }
+        if let Some(id) = existing_id {
+            self.replaced_mapper_ids.push(id);
+        }
+        true
     }
 
     /// Whether the item called `name` is written, when `existing` has its

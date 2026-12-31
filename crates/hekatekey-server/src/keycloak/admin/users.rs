@@ -1251,6 +1251,7 @@ pub(super) async fn update(
         )),
         None => {}
     }
+    let enabling = body.get("enabled").and_then(Value::as_bool) == Some(true);
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         operations.push(replace("active", Value::Bool(enabled)));
     }
@@ -1307,6 +1308,17 @@ pub(super) async fn update(
     // stays, and nothing is lifted.
     let done = apply_extras(&state, &admin, &realm, user_id, &body).await;
     done.map_err(|e| e.after("the user was changed, but not the attributes or emailVerified"))?;
+    if enabling && super::attack::clear_on_enable(&state, &admin, org_id, user_id).await? {
+        admin
+            .audit(
+                &state,
+                org_id,
+                AuditEventType::LockoutCleared,
+                Some(user_id),
+                json!({ "via": "user_enabled" }),
+            )
+            .await;
+    }
     required_actions::demand(&state, &admin, org_id, user_id, &[], &lifted).await?;
     required_actions::report_waiting(&state, &admin, org_id, user_id, &added).await?;
     Ok(StatusCode::NO_CONTENT)

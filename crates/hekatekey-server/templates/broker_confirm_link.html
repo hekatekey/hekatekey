@@ -11,11 +11,20 @@
     <label class="ws-label" for="password">{{ t["broker.confirm_link.password"] }}</label>
     <input class="ws-input" id="password" name="password" type="password" autocomplete="current-password" required autofocus>
   </div>
-  {% if broker.requires_mfa %}
+  {% if broker.requires_totp %}
   <div class="ws-field">
     <label class="ws-label" for="code">{{ t["broker.confirm_link.mfa_code"] }}</label>
-    <input class="ws-input ws-input-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    <input class="ws-input ws-input-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code"{% if not broker.webauthn %} required{% endif %}>
   </div>
+  {% endif %}
+  {% if broker.webauthn %}
+  <div id="webauthn-options" data-options="{{ broker.webauthn.optionsJson }}"></div>
+  <input type="hidden" id="challenge-id" name="challenge-id" value="{{ broker.webauthn.challengeId }}">
+  <input type="hidden" id="credential-id" name="credential-id" value="">
+  <input type="hidden" id="client-data-json" name="client-data-json" value="">
+  <input type="hidden" id="authenticator-data" name="authenticator-data" value="">
+  <input type="hidden" id="signature" name="signature" value="">
+  <input type="hidden" id="user-handle" name="user-handle" value="">
   {% endif %}
   <button class="ws-button" id="broker-confirm-link-submit" type="submit">{{ t["broker.confirm_link.submit"] }}</button>
 </form>

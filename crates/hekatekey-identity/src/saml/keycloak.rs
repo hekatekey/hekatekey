@@ -430,7 +430,11 @@ pub const SUPPORTED_SAML_MAPPERS: &[&str] = &[
     "saml-user-attribute-mapper",
     "saml-group-membership-mapper",
     "saml-hardcode-attribute-mapper",
+    "saml-hardcoded-attribute-mapper",
     "saml-role-list-mapper",
+    "saml-role-name-mapper",
+    "saml-hardcode-role-mapper",
+    "saml-hardcoded-role-mapper",
 ];
 
 /// Maximum number of SAML protocol mappers allowed on one client.

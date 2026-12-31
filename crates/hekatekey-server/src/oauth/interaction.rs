@@ -121,6 +121,48 @@ pub struct PendingBrokerLogin {
     /// Existing local member awaiting ownership verification (`ConfirmLink`).
     #[serde(default)]
     pub existing_user_id: Option<Uuid>,
+    /// Verified upstream claims preserved for post-login IdP mappers.
+    #[serde(default)]
+    pub raw_claims: serde_json::Map<String, serde_json::Value>,
+    /// Upstream token response sealed under the root key when `storeTokens` is
+    /// enabled on the provider (never stored in plaintext).
+    #[serde(default)]
+    pub sealed_tokens: Option<SealedTokenEnvelope>,
+}
+
+/// Serializable envelope mirroring [`hekatekey_identity::signing_key::SealedPrivateKey`]
+/// for temporary sealed token storage inside an interaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedTokenEnvelope {
+    pub kek_id: String,
+    pub wrapped_dek: Vec<u8>,
+    pub dek_nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub nonce: Vec<u8>,
+}
+
+impl From<hekatekey_identity::signing_key::SealedPrivateKey> for SealedTokenEnvelope {
+    fn from(k: hekatekey_identity::signing_key::SealedPrivateKey) -> Self {
+        Self {
+            kek_id: k.kek_id,
+            wrapped_dek: k.wrapped_dek,
+            dek_nonce: k.dek_nonce,
+            ciphertext: k.ciphertext,
+            nonce: k.nonce,
+        }
+    }
+}
+
+impl SealedTokenEnvelope {
+    pub fn to_sealed_key(&self) -> hekatekey_identity::signing_key::SealedPrivateKey {
+        hekatekey_identity::signing_key::SealedPrivateKey {
+            kek_id: self.kek_id.clone(),
+            wrapped_dek: self.wrapped_dek.clone(),
+            dek_nonce: self.dek_nonce.clone(),
+            ciphertext: self.ciphertext.clone(),
+            nonce: self.nonce.clone(),
+        }
+    }
 }
 
 /// What the interaction has established so far. Stored as JSON.

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::client_auth::{check_apple_key, ClientAuthMethod};
 use super::preset::ProviderPreset;
 use super::{validate_https_url, BrokerError};
+use crate::idp_mapper::SyncMode;
 use crate::jose::JwsAlgorithm;
 
 const MAX_SETTING_LEN: usize = 512;
@@ -95,6 +96,13 @@ pub struct ProviderSettings {
     /// First-broker-login profile review mode (`off`, `missing`, `on`).
     #[serde(skip_serializing_if = "UpdateProfileMode::is_off")]
     pub update_profile_on_first_login: UpdateProfileMode,
+    /// Synchronization mode for profile updates and IdP mappers (`IMPORT`, `FORCE`, `LEGACY`).
+    #[serde(default, skip_serializing_if = "is_default_sync_mode")]
+    pub sync_mode: SyncMode,
+}
+
+fn is_default_sync_mode(mode: &SyncMode) -> bool {
+    *mode == SyncMode::Import
 }
 
 /// Whether first-time brokered sign-in pauses for the user to review/complete

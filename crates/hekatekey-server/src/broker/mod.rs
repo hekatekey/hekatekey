@@ -14,6 +14,7 @@ mod client;
 pub mod first_login;
 pub mod flow;
 mod freshness;
+pub(crate) mod mappers;
 pub(crate) mod token;
 
 use std::time::Duration as StdDuration;

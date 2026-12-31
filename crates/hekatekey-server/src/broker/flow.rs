@@ -536,10 +536,13 @@ async fn complete(
         if let Some(step_path) = super::first_login::maybe_pause(
             state,
             client_ctx,
-            org_id,
-            &provider,
-            &verified,
-            auth_time,
+            super::first_login::PauseContext {
+                org_id,
+                provider: &provider,
+                verified: &verified,
+                tokens: &tokens,
+                auth_time,
+            },
             interactive,
         )
         .await?
@@ -587,6 +590,21 @@ async fn complete(
         }
     };
     let user_id = resolved.user_id;
+    let first_login = resolved.how != "existing_link";
+    super::mappers::apply_oidc(
+        state,
+        client_ctx,
+        super::mappers::Context {
+            org_id,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            sync_mode: provider.settings.sync_mode,
+            user_id,
+            first_login,
+        },
+        &verified,
+    )
+    .await?;
     // Before anything else that may end the sign-in: the account is new, and
     // gets the role, only once.
     if provider.settings.store_tokens {
@@ -735,7 +753,7 @@ fn name_in_form(user: &str) -> Option<String> {
 }
 
 /// Keycloak's `addReadTokenRoleOnCreate`.
-async fn allow_reading_tokens(
+pub(super) async fn allow_reading_tokens(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,

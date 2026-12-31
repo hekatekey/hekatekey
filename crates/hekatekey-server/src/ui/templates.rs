@@ -486,7 +486,8 @@ pub fn fixture_context(page: Page) -> Value {
             "broker": {
                 "provider_name": "Corp IdP",
                 "email": "ada@fixture.example",
-                "requires_mfa": false,
+                "requires_totp": false,
+                "webauthn": null,
             },
         }),
     };

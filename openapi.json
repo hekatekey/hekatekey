@@ -14887,6 +14887,14 @@
             "description": "How often a device may ask for its tokens (1 to 60 seconds).",
             "default": null
           },
+          "editUsernameAllowed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether a member may change their own user name through self-service\nprofile endpoints (default `false`; Keycloak's `editUsernameAllowed`).",
+            "default": null
+          },
           "fapiProfile": {
             "oneOf": [
               {

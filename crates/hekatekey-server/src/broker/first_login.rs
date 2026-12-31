@@ -13,6 +13,8 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
@@ -26,6 +28,10 @@ use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::webauthn::{
+    build_authentication_options, generate_challenge, verify_authentication,
+    AuthenticationResponse, WebAuthnChallengeKind,
+};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -70,6 +76,67 @@ async fn has_password_factor(state: &HekatekeyState, org_id: Uuid, user_id: Uuid
         .is_some_and(|link| link.org_id == org_id)
 }
 
+fn pending_token_label(org_id: Uuid, provider_id: Uuid, interaction_id: Uuid) -> String {
+    format!("broker-pending-token:{org_id}:{provider_id}:{interaction_id}")
+}
+
+fn seal_pending_tokens(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    provider: &IdentityProvider,
+    interaction_id: Uuid,
+    tokens: &Map<String, Value>,
+) -> Result<Option<crate::oauth::interaction::SealedTokenEnvelope>, ApiError> {
+    if !provider.settings.store_tokens {
+        return Ok(None);
+    }
+    if state.is_sealed() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server is sealed; unseal it to use the identity provider's tokens",
+        ));
+    }
+    let label = pending_token_label(org_id, provider.id, interaction_id);
+    let raw = serde_json::to_vec(tokens)
+        .map_err(|e| internal_error("serializing pending upstream token", e))?;
+    let sealed = state
+        .tokens
+        .seal_secret(&label, &raw)
+        .map_err(|e| internal_error("sealing pending upstream token", e))?;
+    Ok(Some(sealed.into()))
+}
+
+fn open_pending_tokens(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    provider_id: Uuid,
+    interaction_id: Uuid,
+    sealed: &crate::oauth::interaction::SealedTokenEnvelope,
+) -> Result<Map<String, Value>, ApiError> {
+    if state.is_sealed() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server is sealed; unseal it to use the identity provider's tokens",
+        ));
+    }
+    let label = pending_token_label(org_id, provider_id, interaction_id);
+    let sealed_key = sealed.to_sealed_key();
+    let raw = state
+        .tokens
+        .open_secret(&label, &sealed_key)
+        .map_err(|e| internal_error("opening pending upstream token", e))?;
+    serde_json::from_slice(&raw).map_err(|e| internal_error("parsing pending upstream token", e))
+}
+
+/// Inputs passed from the broker callback to [`maybe_pause`].
+pub(crate) struct PauseContext<'a> {
+    pub org_id: Uuid,
+    pub provider: &'a IdentityProvider,
+    pub verified: &'a VerifiedUpstreamIdentity,
+    pub tokens: &'a Map<String, Value>,
+    pub auth_time: DateTime<Utc>,
+}
+
 /// Inspect a verified upstream identity during an interactive OAuth broker
 /// callback and, when first-broker-login user input is needed
 /// (`idp-confirm-link` or `idp-review-profile`), persist `pending_broker` on
@@ -81,12 +148,16 @@ async fn has_password_factor(state: &HekatekeyState, org_id: Uuid, user_id: Uuid
 pub(crate) async fn maybe_pause(
     state: &HekatekeyState,
     ctx: &ClientContext,
-    org_id: Uuid,
-    provider: &IdentityProvider,
-    verified: &VerifiedUpstreamIdentity,
-    auth_time: DateTime<Utc>,
+    pause: PauseContext<'_>,
     interaction: &mut Interaction,
 ) -> Result<Option<&'static str>, ApiError> {
+    let PauseContext {
+        org_id,
+        provider,
+        verified,
+        tokens,
+        auth_time,
+    } = pause;
     let voucher = Voucher {
         org_id,
         provider: provider.version(),
@@ -131,6 +202,7 @@ pub(crate) async fn maybe_pause(
             return Ok(None);
         }
 
+        let sealed_tokens = seal_pending_tokens(state, org_id, provider, interaction.id, tokens)?;
         interaction.state.pending_broker = Some(PendingBrokerLogin {
             kind: PendingBrokerKind::ConfirmLink,
             org_id,
@@ -149,6 +221,8 @@ pub(crate) async fn maybe_pause(
             display_name: verified.display_name.clone(),
             auth_time,
             existing_user_id: Some(existing.user_id),
+            raw_claims: verified.raw_claims.clone(),
+            sealed_tokens,
         });
         interaction::save(state, interaction).await?;
         return Ok(Some(CONFIRM_LINK_PATH));
@@ -176,6 +250,7 @@ pub(crate) async fn maybe_pause(
         return Ok(None);
     }
 
+    let sealed_tokens = seal_pending_tokens(state, org_id, provider, interaction.id, tokens)?;
     interaction.state.pending_broker = Some(PendingBrokerLogin {
         kind: PendingBrokerKind::ReviewProfile,
         org_id,
@@ -194,6 +269,8 @@ pub(crate) async fn maybe_pause(
         display_name: verified.display_name.clone(),
         auth_time,
         existing_user_id: None,
+        raw_claims: verified.raw_claims.clone(),
+        sealed_tokens,
     });
     interaction::save(state, interaction).await?;
     Ok(Some(REVIEW_PATH))
@@ -399,6 +476,18 @@ pub async fn review_submit(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
+    if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
+        .await
+        .is_some()
+    {
+        return pages::back_to(
+            &state,
+            &mut interaction,
+            REVIEW_PATH,
+            "login.error.rate_limited",
+        )
+        .await;
+    }
     let Some(mut pending) = interaction
         .state
         .pending_broker
@@ -607,6 +696,81 @@ pub async fn review_submit(
             json!({ "reviewedProfile": true }),
         )
         .await;
+    if let Err(e) = super::mappers::apply_oidc(
+        &state,
+        &client_ctx,
+        super::mappers::Context {
+            org_id: pending.org_id,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            sync_mode: provider.settings.sync_mode,
+            user_id: link.account_id,
+            first_login: true,
+        },
+        &VerifiedUpstreamIdentity {
+            subject: pending.subject.clone(),
+            former_subject: None,
+            email: Some(email.clone()),
+            email_verified: pending.email_verified,
+            display_name: pending.display_name.clone(),
+            username: pending.username.clone(),
+            raw_claims: pending.raw_claims.clone(),
+        },
+    )
+    .await
+    {
+        return e.into_response();
+    }
+    if provider.settings.store_tokens {
+        if let Some(sealed) = pending.sealed_tokens.as_ref() {
+            let tokens = match open_pending_tokens(
+                &state,
+                pending.org_id,
+                provider.id,
+                interaction.id,
+                sealed,
+            ) {
+                Ok(tokens) => tokens,
+                Err(e) => {
+                    let _ = account::undo_provisioned(
+                        &state,
+                        &client_ctx,
+                        pending.org_id,
+                        link.account_id,
+                    )
+                    .await;
+                    return e.into_response();
+                }
+            };
+            let kept =
+                super::token::keep(&state, &provider, link.account_id, link.id, tokens).await;
+            if provider.settings.grant_read_token {
+                let given = match kept {
+                    Ok(true) => {
+                        super::flow::allow_reading_tokens(&state, pending.org_id, link.account_id)
+                            .await
+                    }
+                    Ok(false) => Err(account::provider_changed().error),
+                    Err(e) => Err(e),
+                };
+                if let Err(error) = given {
+                    let _ = account::undo_provisioned(
+                        &state,
+                        &client_ctx,
+                        pending.org_id,
+                        link.account_id,
+                    )
+                    .await;
+                    return error.into_response();
+                }
+            } else if let Err(error) = kept {
+                let _ =
+                    account::undo_provisioned(&state, &client_ctx, pending.org_id, link.account_id)
+                        .await;
+                return error.into_response();
+            }
+        }
+    }
 
     match finish_broker_interaction(
         &state,
@@ -658,12 +822,71 @@ pub async fn confirm_link_page(
     let Some(existing_user_id) = pending.existing_user_id else {
         return authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
     };
-    let requires_mfa = state
+    let requires_totp = state
         .hardening
         .mfa
         .is_totp_enabled(existing_user_id)
         .await
         .unwrap_or(false);
+    let passkeys = match state
+        .storage
+        .webauthn
+        .list_credentials_for_account(existing_user_id)
+        .await
+    {
+        Ok(creds) => creds,
+        Err(e) => return internal_error("listing WebAuthn credentials", e).into_response(),
+    };
+    let webauthn = if !passkeys.is_empty() {
+        let locked =
+            login_hardening::is_account_locked(&state, existing_user_id, Some(pending.org_id))
+                .await
+                .unwrap_or(true);
+        if locked {
+            None
+        } else {
+            let (rp, cfg) = match crate::auth::webauthn_routes::resolve_relying_party(&state).await
+            {
+                Ok(pair) => pair,
+                Err(e) => return e.into_response(),
+            };
+            let challenge = match state
+                .storage
+                .webauthn
+                .create_challenge(
+                    &generate_challenge(),
+                    WebAuthnChallengeKind::Authentication,
+                    Some(existing_user_id),
+                    Some(pending.org_id),
+                    cfg.require_user_verification,
+                    cfg.challenge_ttl,
+                )
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return internal_error("starting WebAuthn authentication", e).into_response()
+                }
+            };
+            let options = build_authentication_options(
+                &rp,
+                &challenge.challenge,
+                &passkeys,
+                cfg.require_user_verification,
+                cfg.challenge_ttl,
+            );
+            let options = match serde_json::to_string(&options) {
+                Ok(s) => s,
+                Err(e) => return internal_error("serializing WebAuthn options", e).into_response(),
+            };
+            Some(json!({
+                "challengeId": challenge.id,
+                "optionsJson": options,
+            }))
+        }
+    } else {
+        None
+    };
     pages::render_step_page(
         &state,
         &headers,
@@ -675,7 +898,8 @@ pub async fn confirm_link_page(
                 "broker": {
                     "provider_name": pending.provider_name,
                     "email": pending.email,
-                    "requires_mfa": requires_mfa,
+                    "requires_totp": requires_totp,
+                    "webauthn": webauthn,
                 }
             })
         },
@@ -793,7 +1017,17 @@ pub async fn confirm_link_submit(
         Err(e) => return e.into_response(),
     };
     match checked {
-        Checked::Verified(_) => {}
+        Checked::Verified(verified_pwd) => {
+            if verified_pwd.user.user_id != existing_user_id {
+                return pages::back_to(
+                    &state,
+                    &mut interaction,
+                    CONFIRM_LINK_PATH,
+                    "broker.error.confirm_link_credentials",
+                )
+                .await;
+            }
+        }
         Checked::Wrong => {
             return pages::back_to(
                 &state,
@@ -814,30 +1048,189 @@ pub async fn confirm_link_submit(
         }
     }
 
-    // If the existing account has TOTP MFA enrolled, require a valid second
-    // factor before creating the federated identity link.
+    // If the existing account has ANY second factor enrolled (TOTP or WebAuthn
+    // passkeys), require a valid second-factor proof before creating the
+    // federated identity link. Fail closed when WebAuthn is enrolled and no
+    // valid assertion (or TOTP, if also enrolled) is presented.
     let totp_enabled = match state.hardening.mfa.is_totp_enabled(existing_user_id).await {
         Ok(enabled) => enabled,
         Err(e) => return internal_error("checking MFA status", e).into_response(),
     };
-    if totp_enabled {
-        let code = params
-            .get("code")
-            .ok()
-            .flatten()
-            .map(str::trim)
-            .unwrap_or("");
-        let verified_mfa = match crate::auth::mfa_routes::check_second_factor(
-            &state,
-            existing_user_id,
-            code,
-        )
+    let passkeys = match state
+        .storage
+        .webauthn
+        .list_credentials_for_account(existing_user_id)
         .await
+    {
+        Ok(creds) => creds,
+        Err(e) => return internal_error("listing WebAuthn credentials", e).into_response(),
+    };
+    let has_webauthn = !passkeys.is_empty();
+    if totp_enabled || has_webauthn {
+        if login_hardening::enforce_rate_limit(&state, "mfa", &client_ctx)
+            .await
+            .is_some()
         {
-            Ok(method) => method,
-            Err(e) => return e.into_response(),
-        };
-        let Some(method) = verified_mfa else {
+            return pages::back_to(
+                &state,
+                &mut interaction,
+                CONFIRM_LINK_PATH,
+                "login.error.rate_limited",
+            )
+            .await;
+        }
+        let field = |name: &str| params.get(name).ok().flatten().unwrap_or_default();
+        let has_webauthn_submission = !field("credential-id").is_empty()
+            || !field("client-data-json").is_empty()
+            || !field("authenticator-data").is_empty()
+            || !field("signature").is_empty();
+        if has_webauthn && has_webauthn_submission {
+            let webauthn_ok = async {
+                let challenge_id = Uuid::parse_str(field("challenge-id")).ok();
+                let client_data = field("client-data-json");
+                let ceremony = crate::auth::webauthn_routes::consume_ceremony_challenge(
+                    &state,
+                    challenge_id,
+                    client_data,
+                    WebAuthnChallengeKind::Authentication,
+                )
+                .await?;
+                let Some(ceremony) = ceremony.filter(|c| {
+                    c.account_id == Some(existing_user_id) && c.org_id == Some(pending.org_id)
+                }) else {
+                    return Ok::<bool, ApiError>(false);
+                };
+                let raw_id = field("credential-id");
+                let credential = match URL_SAFE_NO_PAD.decode(raw_id) {
+                    Ok(raw) => state
+                        .storage
+                        .webauthn
+                        .get_credential_by_credential_id(&raw)
+                        .await
+                        .map_err(|e| internal_error("reading a WebAuthn credential", e))?,
+                    Err(_) => None,
+                };
+                let Some(credential) = credential.filter(|c| c.account_id == existing_user_id)
+                else {
+                    return Ok(false);
+                };
+                let (rp, _) = crate::auth::webauthn_routes::resolve_relying_party(&state).await?;
+                let Ok(verified) = verify_authentication(
+                    &rp,
+                    &ceremony.challenge,
+                    ceremony.require_user_verification,
+                    &credential,
+                    &AuthenticationResponse {
+                        id: raw_id.to_string(),
+                        client_data_json: client_data.to_string(),
+                        authenticator_data: field("authenticator-data").to_string(),
+                        signature: field("signature").to_string(),
+                        user_handle: Some(field("user-handle").to_string())
+                            .filter(|raw| !raw.is_empty()),
+                    },
+                ) else {
+                    return Ok(false);
+                };
+                state
+                    .storage
+                    .webauthn
+                    .update_credential_usage(
+                        credential.id,
+                        verified.new_sign_count,
+                        verified.backup_eligible,
+                        verified.backup_state,
+                        Utc::now(),
+                    )
+                    .await
+                    .map_err(|e| internal_error("updating WebAuthn usage", e))
+            }
+            .await;
+            let webauthn_ok = match webauthn_ok {
+                Ok(ok) => ok,
+                Err(e) => return e.into_response(),
+            };
+            if !webauthn_ok {
+                login_hardening::record_credential_failure(
+                    &state,
+                    existing_user_id,
+                    Some(pending.org_id),
+                    FailedFactor::Second,
+                    &client_ctx,
+                )
+                .await;
+                login_hardening::record(
+                    &state,
+                    client_ctx
+                        .event(AuditEventType::MfaFailed)
+                        .org(pending.org_id)
+                        .target_user(existing_user_id)
+                        .metadata(json!({ "method": "webauthn", "via": "confirm_link" })),
+                )
+                .await;
+                return pages::back_to(
+                    &state,
+                    &mut interaction,
+                    CONFIRM_LINK_PATH,
+                    "mfa.error.webauthn",
+                )
+                .await;
+            }
+            login_hardening::record(
+                &state,
+                client_ctx
+                    .event(AuditEventType::MfaVerified)
+                    .org(pending.org_id)
+                    .actor_user(existing_user_id)
+                    .metadata(json!({ "method": "webauthn", "via": "confirm_link" })),
+            )
+            .await;
+        } else if totp_enabled {
+            let code = field("code").trim();
+            let verified_mfa =
+                match crate::auth::mfa_routes::check_second_factor(&state, existing_user_id, code)
+                    .await
+                {
+                    Ok(method) => method,
+                    Err(e) => return e.into_response(),
+                };
+            let Some(method) = verified_mfa else {
+                login_hardening::record_credential_failure(
+                    &state,
+                    existing_user_id,
+                    Some(pending.org_id),
+                    FailedFactor::Second,
+                    &client_ctx,
+                )
+                .await;
+                login_hardening::record(
+                    &state,
+                    client_ctx
+                        .event(AuditEventType::MfaFailed)
+                        .org(pending.org_id)
+                        .target_user(existing_user_id)
+                        .metadata(json!({ "method": SecondFactorCode::classify(code).method() })),
+                )
+                .await;
+                return pages::back_to(
+                    &state,
+                    &mut interaction,
+                    CONFIRM_LINK_PATH,
+                    "mfa.error.code",
+                )
+                .await;
+            };
+            login_hardening::record(
+                &state,
+                client_ctx
+                    .event(AuditEventType::MfaVerified)
+                    .org(pending.org_id)
+                    .actor_user(existing_user_id)
+                    .metadata(json!({ "method": method, "via": "confirm_link" })),
+            )
+            .await;
+        } else {
+            // Passkey/WebAuthn is enrolled without TOTP and no WebAuthn
+            // assertion was submitted: fail closed.
             login_hardening::record_credential_failure(
                 &state,
                 existing_user_id,
@@ -852,26 +1245,17 @@ pub async fn confirm_link_submit(
                     .event(AuditEventType::MfaFailed)
                     .org(pending.org_id)
                     .target_user(existing_user_id)
-                    .metadata(json!({ "method": SecondFactorCode::classify(code).method() })),
+                    .metadata(json!({ "method": "webauthn", "via": "confirm_link" })),
             )
             .await;
             return pages::back_to(
                 &state,
                 &mut interaction,
                 CONFIRM_LINK_PATH,
-                "mfa.error.code",
+                "mfa.error.webauthn",
             )
             .await;
-        };
-        login_hardening::record(
-            &state,
-            client_ctx
-                .event(AuditEventType::MfaVerified)
-                .org(pending.org_id)
-                .actor_user(existing_user_id)
-                .metadata(json!({ "method": method, "via": "confirm_link" })),
-        )
-        .await;
+        }
     }
 
     let began_at = match evidence::begin(&state).await {
@@ -912,6 +1296,50 @@ pub async fn confirm_link_submit(
             json!({ "via": "confirm_link" }),
         )
         .await;
+    if let Err(e) = super::mappers::apply_oidc(
+        &state,
+        &client_ctx,
+        super::mappers::Context {
+            org_id: pending.org_id,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            sync_mode: provider.settings.sync_mode,
+            user_id: existing_user_id,
+            first_login: true,
+        },
+        &VerifiedUpstreamIdentity {
+            subject: pending.subject.clone(),
+            former_subject: None,
+            email: pending.email.clone(),
+            email_verified: pending.email_verified,
+            display_name: pending.display_name.clone(),
+            username: pending.username.clone(),
+            raw_claims: pending.raw_claims.clone(),
+        },
+    )
+    .await
+    {
+        return e.into_response();
+    }
+    if provider.settings.store_tokens {
+        if let Some(sealed) = pending.sealed_tokens.as_ref() {
+            let tokens = match open_pending_tokens(
+                &state,
+                pending.org_id,
+                provider.id,
+                interaction.id,
+                sealed,
+            ) {
+                Ok(tokens) => tokens,
+                Err(e) => return e.into_response(),
+            };
+            if let Err(e) =
+                super::token::keep(&state, &provider, existing_user_id, link.id, tokens).await
+            {
+                return e.into_response();
+            }
+        }
+    }
 
     match finish_broker_interaction(
         &state,

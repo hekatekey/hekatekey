@@ -10,16 +10,26 @@
 
 use std::collections::HashMap;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{Duration, Utc};
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
 use hekatekey_identity::mfa::generate_current_totp_code;
+use hekatekey_identity::webauthn::{
+    cbor, encode_cose_public_key, CosePublicKey, FLAG_ATTESTED_CREDENTIAL_DATA,
+    FLAG_BACKUP_ELIGIBLE, FLAG_BACKUP_STATE, FLAG_USER_PRESENT, FLAG_USER_VERIFIED,
+};
 use hekatekey_server::testing::oauth::now;
 use hekatekey_server::testing::oidc::{query_params, Authorize, Browser, Landing, Page, PASSWORD};
 use hekatekey_server::testing::realm::{world_reaching, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps};
+use rand_core::{OsRng, RngCore};
 use reqwest::Method;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const SECRET: &str = "broker-test-secret-42";
 
@@ -976,6 +986,279 @@ async fn first_broker_login_confirm_link_enforces_totp_mfa_when_enrolled() {
         .await;
     assert_eq!(links_after.body.as_array().unwrap().len(), 1);
     assert_eq!(links_after.body[0]["userId"], "ext-eve-1");
+
+    env.done().await;
+}
+
+struct VirtualPasskey {
+    credential_id: Vec<u8>,
+    key: EcdsaKeyPair,
+}
+
+impl VirtualPasskey {
+    fn new() -> Self {
+        let rng = SystemRandom::new();
+        let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, der.as_ref()).unwrap();
+        let mut credential_id = vec![0; 32];
+        OsRng.fill_bytes(&mut credential_id);
+        Self { credential_id, key }
+    }
+
+    fn registration(&self, rp_id: &str, origin: &str, challenge: &str) -> (String, String, String) {
+        let client_data = serde_json::to_vec(&json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": origin,
+        }))
+        .unwrap();
+        let public = self.key.public_key().as_ref();
+        let cose = encode_cose_public_key(&CosePublicKey::Es256 {
+            x: public[1..33].try_into().unwrap(),
+            y: public[33..65].try_into().unwrap(),
+        });
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data.push(
+            FLAG_USER_PRESENT
+                | FLAG_USER_VERIFIED
+                | FLAG_BACKUP_ELIGIBLE
+                | FLAG_BACKUP_STATE
+                | FLAG_ATTESTED_CREDENTIAL_DATA,
+        );
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0x33; 16]);
+        auth_data.extend_from_slice(&(self.credential_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(&self.credential_id);
+        auth_data.extend_from_slice(&cose);
+        let attestation = cbor::encode(&cbor::CborValue::Map(vec![
+            (
+                cbor::CborValue::Text("fmt".into()),
+                cbor::CborValue::Text("none".into()),
+            ),
+            (
+                cbor::CborValue::Text("attStmt".into()),
+                cbor::CborValue::Map(vec![]),
+            ),
+            (
+                cbor::CborValue::Text("authData".into()),
+                cbor::CborValue::Bytes(auth_data),
+            ),
+        ]));
+        (
+            URL_SAFE_NO_PAD.encode(&self.credential_id),
+            URL_SAFE_NO_PAD.encode(client_data),
+            URL_SAFE_NO_PAD.encode(attestation),
+        )
+    }
+
+    fn assertion(
+        &self,
+        rp_id: &str,
+        origin: &str,
+        challenge: &str,
+    ) -> (String, String, String, String) {
+        let client_data = serde_json::to_vec(&json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": origin,
+        }))
+        .unwrap();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+        auth_data.push(FLAG_USER_PRESENT | FLAG_USER_VERIFIED);
+        auth_data.extend_from_slice(&1u32.to_be_bytes());
+        let mut signed = auth_data.clone();
+        signed.extend_from_slice(&Sha256::digest(&client_data));
+        let signature = self.key.sign(&SystemRandom::new(), &signed).unwrap();
+        (
+            URL_SAFE_NO_PAD.encode(&self.credential_id),
+            URL_SAFE_NO_PAD.encode(client_data),
+            URL_SAFE_NO_PAD.encode(auth_data),
+            URL_SAFE_NO_PAD.encode(signature.as_ref()),
+        )
+    }
+}
+
+fn webauthn_challenge(options: &Value) -> &str {
+    options["publicKey"]["challenge"]
+        .as_str()
+        .or(options["challenge"].as_str())
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_broker_login_confirm_link_enforces_webauthn_passkey_when_enrolled() {
+    let Some(env) = BrokerEnv::new("kc_broker_confirm_link_passkey").await else {
+        return;
+    };
+
+    // Create a local member with password + passkey (NO TOTP).
+    let frank = env
+        .world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "frank",
+                "email": "frank@acme.test",
+                "enabled": true,
+                "credentials": [{ "type": "password", "value": PASSWORD }]
+            }),
+        )
+        .await;
+    assert_eq!(frank.status, 201, "{}", frank.text);
+    let frank_id = frank
+        .header("location")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let frank_api = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let login_resp = send(
+        frank_api
+            .post(env.world.app.url("/auth/login"))
+            .json(&json!({ "email": "frank@acme.test", "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(login_resp.status, 200, "{}", login_resp.text);
+
+    let started = send(
+        frank_api
+            .post(env.world.app.url("/auth/passkeys/register/start"))
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(started.status, 200, "{}", started.text);
+    let passkey = VirtualPasskey::new();
+    let rp_id = url::Url::parse(&env.world.app.base)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    let (cred_id, reg_client_data, attestation) = passkey.registration(
+        &rp_id,
+        &env.world.app.base,
+        webauthn_challenge(&started.body["options"]),
+    );
+    let finished = send(
+        frank_api
+            .post(env.world.app.url("/auth/passkeys/register/finish"))
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({
+                "challengeId": started.body["challengeId"],
+                "label": "Hardware Key",
+                "id": cred_id,
+                "clientDataJson": reg_client_data,
+                "attestationObject": attestation,
+            })),
+    )
+    .await;
+    assert_eq!(finished.status, 201, "{}", finished.text);
+
+    env.create_idp("passkey-idp", json!({ "trustEmail": false }))
+        .await;
+
+    let browser = Browser::new(&env.world.app);
+    let callback = env
+        .broker_callback_for(
+            &browser,
+            "passkey-idp",
+            json!({
+                "sub": "ext-frank-1",
+                "email": "frank@acme.test",
+                "email_verified": false
+            }),
+        )
+        .await;
+    assert_eq!(callback.status, 303, "{}", callback.body);
+    let confirm_page = browser.get(&callback.location().unwrap()).await;
+    assert_eq!(confirm_page.status, 200, "{}", confirm_page.body);
+    assert!(
+        confirm_page.has("#webauthn-options"),
+        "passkey-enrolled user must receive WebAuthn challenge on confirm-link: {}",
+        confirm_page.body
+    );
+
+    let interaction = input_val(&confirm_page, "interaction");
+    let csrf = input_val(&confirm_page, "csrf");
+
+    // 1. Password-only submission (no WebAuthn assertion) MUST FAIL CLOSED and
+    //    create ZERO federated identity link.
+    let password_only = browser
+        .post_form(
+            "/realms/acme/login/broker-confirm-link",
+            &[
+                ("interaction".into(), interaction.clone()),
+                ("csrf".into(), csrf.clone()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    assert_eq!(password_only.status, 303, "{}", password_only.body);
+    let retry_page = browser.get(&password_only.location().unwrap()).await;
+    assert!(
+        retry_page.has("#broker-confirm-link-error"),
+        "password-only confirm-link must fail when passkey is enrolled: {}",
+        retry_page.body
+    );
+    let links_none = env
+        .world
+        .admin(
+            Method::GET,
+            &format!("/users/{frank_id}/federated-identity"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        links_none.body.as_array().unwrap().len(),
+        0,
+        "must not link account without passkey proof"
+    );
+
+    // 2. Password + valid cryptographically signed ES256 WebAuthn assertion
+    //    links the federated identity and issues the OAuth authorization code.
+    let challenge_id = input_val(&retry_page, "challenge-id");
+    let options_raw = retry_page
+        .attr("#webauthn-options", "data-options")
+        .expect("data-options on #webauthn-options");
+    let options: Value = serde_json::from_str(&options_raw).unwrap();
+    let (id, client_data, auth_data, signature) =
+        passkey.assertion(&rp_id, &env.world.app.base, webauthn_challenge(&options));
+    let ok = browser
+        .post_form(
+            "/realms/acme/login/broker-confirm-link",
+            &[
+                ("interaction".into(), interaction),
+                ("csrf".into(), csrf),
+                ("password".into(), PASSWORD.into()),
+                ("challenge-id".into(), challenge_id),
+                ("credential-id".into(), id),
+                ("client-data-json".into(), client_data),
+                ("authenticator-data".into(), auth_data),
+                ("signature".into(), signature),
+            ],
+        )
+        .await;
+    let code = finish_to_code(&browser, ok).await;
+    assert!(!code.is_empty());
+
+    let links_after = env
+        .world
+        .admin(
+            Method::GET,
+            &format!("/users/{frank_id}/federated-identity"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(links_after.body.as_array().unwrap().len(), 1);
+    assert_eq!(links_after.body[0]["userId"], "ext-frank-1");
 
     env.done().await;
 }

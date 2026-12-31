@@ -152,6 +152,14 @@ pub async fn forgot_password(
     if let Some(refused) = enforce_rate_limit(&state, "password_forgot", &client).await {
         return Ok(refused);
     }
+    if let Some(org_id) = body.organization_id {
+        if !state.org_settings(org_id).await?.reset_password_allowed {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "password reset is not allowed for this organization".to_string(),
+            ));
+        }
+    }
     let name = match body.organization_id {
         None => normalize_email(&body.email)?,
         Some(_) => user_name_key(&body.email)
