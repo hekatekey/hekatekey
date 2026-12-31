@@ -3,10 +3,13 @@
 //! They are created before anything is written, because creating one inside of
 //! a transaction conflicts with every other transaction that does.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::Utc;
+use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::otp_channel::normalize_e164;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::error::ErrorKind;
 use mongodb::options::IndexOptions;
@@ -706,6 +709,18 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         for collection in step.collections {
             create(db, collection).await?;
         }
+        let creates_verified_phone_unique = step.indexes.iter().any(|idx| {
+            idx.collection == USERS
+                && idx.unique_string
+                && idx
+                    .keys
+                    .first()
+                    .is_some_and(|(field, _)| *field == "verified_phone_number")
+        });
+        if creates_verified_phone_unique {
+            keep(lease).await?;
+            backfill_verified_phones(db, lease).await?;
+        }
         if db.is_load_balanced() {
             // Managed load-balanced endpoints (such as Firestore Enterprise)
             // execute each single-index creation remotely, so bounded
@@ -903,5 +918,278 @@ async fn create(db: &Db, collection: &str) -> Result<(), Error> {
             Ok(())
         }
         result => result.map_err(db_error),
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct VerifiedPhoneBackfillPlan {
+    /// Users whose `profile.phone_number_verified` must be cleared to `false`
+    /// and `verified_phone_number` unset (malformed or duplicate verified phone),
+    /// paired with the rewritten JSON `profile` string (when present).
+    clear_verified: Vec<(Bson, Option<String>)>,
+    /// Unverified users that still hold a stale `verified_phone_number` field.
+    unset_stale: Vec<Bson>,
+    /// Unique valid verified users needing canonical `verified_phone_number`
+    /// and canonical `profile` JSON string written.
+    set_canonical: Vec<(Bson, String, Option<String>)>,
+}
+
+fn rewrite_profile_json(
+    raw: Option<&str>,
+    verified: bool,
+    canonical_phone: Option<&str>,
+) -> Option<String> {
+    let raw = raw?;
+    let mut val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object_mut()?;
+    obj.insert(
+        "phone_number_verified".to_string(),
+        serde_json::Value::Bool(verified),
+    );
+    if let Some(phone) = canonical_phone {
+        obj.insert(
+            "phone_number".to_string(),
+            serde_json::Value::String(phone.to_string()),
+        );
+    }
+    serde_json::to_string(&val).ok()
+}
+
+struct PhoneCandidate {
+    id: Bson,
+    raw_profile: Option<String>,
+    profile_phone: Option<String>,
+    existing_vphone: Option<String>,
+}
+
+fn plan_verified_phone_backfill(docs: &[Document]) -> VerifiedPhoneBackfillPlan {
+    let mut plan = VerifiedPhoneBackfillPlan::default();
+    let mut by_canonical: HashMap<String, Vec<PhoneCandidate>> = HashMap::new();
+
+    for doc in docs {
+        let Some(id) = doc.get("_id").cloned() else {
+            continue;
+        };
+        let existing_vphone = doc
+            .get_str("verified_phone_number")
+            .ok()
+            .map(str::to_string);
+        let raw_profile = doc.get_str("profile").ok().map(str::to_string);
+        let parsed_profile: Option<serde_json::Value> = raw_profile
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let verified = parsed_profile
+            .as_ref()
+            .and_then(|v| v.get("phone_number_verified"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let profile_phone = parsed_profile
+            .as_ref()
+            .and_then(|v| v.get("phone_number"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+
+        if verified {
+            let raw = profile_phone.as_deref().or(existing_vphone.as_deref());
+            match raw.and_then(|s| normalize_e164(s).ok()) {
+                Some(canonical) => {
+                    by_canonical
+                        .entry(canonical)
+                        .or_default()
+                        .push(PhoneCandidate {
+                            id,
+                            raw_profile,
+                            profile_phone,
+                            existing_vphone,
+                        });
+                }
+                None => {
+                    let rewritten = rewrite_profile_json(raw_profile.as_deref(), false, None);
+                    plan.clear_verified.push((id, rewritten));
+                }
+            }
+        } else if existing_vphone.is_some() {
+            plan.unset_stale.push(id);
+        }
+    }
+
+    for (canonical, owners) in by_canonical {
+        if owners.len() > 1 {
+            for candidate in owners {
+                let rewritten = rewrite_profile_json(candidate.raw_profile.as_deref(), false, None);
+                plan.clear_verified.push((candidate.id, rewritten));
+            }
+        } else if let Some(candidate) = owners.into_iter().next() {
+            if candidate.existing_vphone.as_deref() != Some(canonical.as_str())
+                || candidate.profile_phone.as_deref() != Some(canonical.as_str())
+            {
+                let rewritten = if candidate.profile_phone.as_deref() != Some(canonical.as_str()) {
+                    rewrite_profile_json(candidate.raw_profile.as_deref(), true, Some(&canonical))
+                } else {
+                    None
+                };
+                plan.set_canonical
+                    .push((candidate.id, canonical, rewritten));
+            }
+        }
+    }
+
+    plan
+}
+
+/// Idempotently backfill `verified_phone_number` on pre-upgrade MongoDB user
+/// documents before creating the unique partial index, clearing duplicates and
+/// malformed verified phones fail-closed on every conflicting account.
+async fn backfill_verified_phones(db: &Db, lease: &Lease) -> Result<(), Error> {
+    let users = db.collection::<Document>(USERS);
+    let cursor = users
+        .find(doc! {
+            "$or": [
+                { "profile": { "$type": "string" } },
+                { "verified_phone_number": { "$type": "string" } },
+            ]
+        })
+        .await
+        .map_err(db_error)?;
+    let docs: Vec<Document> = cursor.try_collect().await.map_err(db_error)?;
+    if docs.is_empty() {
+        return Ok(());
+    }
+
+    let plan = plan_verified_phone_backfill(&docs);
+    for (idx, (id, rewritten_profile)) in plan.clear_verified.iter().enumerate() {
+        if idx % 100 == 0 {
+            keep(lease).await?;
+        }
+        let mut update = doc! {
+            "$unset": { "verified_phone_number": "" },
+            "$inc": { "rev": 1_i64 },
+        };
+        if let Some(profile_json) = rewritten_profile {
+            update.insert("$set", doc! { "profile": profile_json });
+        }
+        users
+            .update_one(doc! { "_id": id }, update)
+            .await
+            .map_err(db_error)?;
+    }
+    for (idx, id) in plan.unset_stale.iter().enumerate() {
+        if idx % 100 == 0 {
+            keep(lease).await?;
+        }
+        users
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$unset": { "verified_phone_number": "" },
+                    "$inc": { "rev": 1_i64 },
+                },
+            )
+            .await
+            .map_err(db_error)?;
+    }
+    for (idx, (id, canonical, rewritten_profile)) in plan.set_canonical.iter().enumerate() {
+        if idx % 100 == 0 {
+            keep(lease).await?;
+        }
+        let mut set_doc = doc! { "verified_phone_number": canonical };
+        if let Some(profile_json) = rewritten_profile {
+            set_doc.insert("profile", profile_json);
+        }
+        users
+            .update_one(
+                doc! { "_id": id },
+                doc! {
+                    "$set": set_doc,
+                    "$inc": { "rev": 1_i64 },
+                },
+            )
+            .await
+            .map_err(db_error)?;
+    }
+
+    if !plan.clear_verified.is_empty() {
+        tracing::warn!(
+            count = plan.clear_verified.len(),
+            "cleared phone_number_verified on accounts with duplicate or invalid verified phones during MongoDB schema migration"
+        );
+    }
+    if !plan.set_canonical.is_empty() {
+        tracing::info!(
+            count = plan.set_canonical.len(),
+            "backfilled canonical verified_phone_number on MongoDB user documents"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_phone_backfill_deduplicates_fail_closed_and_canonicalizes() {
+        let docs = vec![
+            doc! {
+                "_id": "dup-a",
+                "profile": r#"{"phone_number":"+55 (11) 99999-1234","phone_number_verified":true,"given_name":"Ada"}"#,
+            },
+            doc! {
+                "_id": "dup-b",
+                "profile": r#"{"phone_number":"+5511999991234","phone_number_verified":true}"#,
+                "verified_phone_number": "+5511999991234",
+            },
+            doc! {
+                "_id": "bad-ext",
+                "profile": r#"{"phone_number":"+15551234567;ext=1","phone_number_verified":true}"#,
+            },
+            doc! {
+                "_id": "stale",
+                "profile": r#"{"phone_number":"+15550001111","phone_number_verified":false}"#,
+                "verified_phone_number": "+15550001111",
+            },
+            doc! {
+                "_id": "unique-legacy",
+                "profile": r#"{"phone_number":"+1 (555) 222-3333","phone_number_verified":true,"given_name":"Grace"}"#,
+            },
+            doc! {
+                "_id": "already-clean",
+                "profile": r#"{"phone_number":"+15554445555","phone_number_verified":true}"#,
+                "verified_phone_number": "+15554445555",
+            },
+        ];
+
+        let plan = plan_verified_phone_backfill(&docs);
+        assert_eq!(plan.clear_verified.len(), 3);
+        let cleared_ids: Vec<&Bson> = plan.clear_verified.iter().map(|(id, _)| id).collect();
+        assert!(cleared_ids.contains(&&Bson::String("dup-a".into())));
+        assert!(cleared_ids.contains(&&Bson::String("dup-b".into())));
+        assert!(cleared_ids.contains(&&Bson::String("bad-ext".into())));
+        // Preserves unrelated profile claims when clearing phone_number_verified.
+        let dup_a_profile: serde_json::Value = serde_json::from_str(
+            plan.clear_verified
+                .iter()
+                .find(|(id, _)| id == &Bson::String("dup-a".into()))
+                .unwrap()
+                .1
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dup_a_profile["phone_number_verified"], false);
+        assert_eq!(dup_a_profile["given_name"], "Ada");
+
+        assert_eq!(plan.unset_stale, vec![Bson::String("stale".into())]);
+        assert_eq!(plan.set_canonical.len(), 1);
+        assert_eq!(
+            plan.set_canonical[0].0,
+            Bson::String("unique-legacy".into())
+        );
+        assert_eq!(plan.set_canonical[0].1, "+15552223333");
+        let uniq_profile: serde_json::Value =
+            serde_json::from_str(plan.set_canonical[0].2.as_deref().unwrap()).unwrap();
+        assert_eq!(uniq_profile["phone_number"], "+15552223333");
+        assert_eq!(uniq_profile["phone_number_verified"], true);
+        assert_eq!(uniq_profile["given_name"], "Grace");
     }
 }

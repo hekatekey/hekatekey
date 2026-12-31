@@ -293,21 +293,41 @@ async fn organizations_of(table: &Table, user_id: Uuid) -> Result<Vec<Uuid>, Err
 /// Delete everything of an account without an email that is left without an
 /// organization: nobody could sign in to it.
 pub(crate) async fn delete_unreachable(table: &Table, user_id: Uuid) -> Result<(), Error> {
-    let Some(user) = table.get(user_key(user_id)).await? else {
-        return Ok(());
-    };
-    if user.opt_str("email")?.is_some() || !organizations_of(table, user_id).await?.is_empty() {
-        return Ok(());
+    let mut deleted = false;
+    for attempt in 0..MAX_RACES {
+        let Some(user) = table.get(user_key(user_id)).await? else {
+            return Ok(());
+        };
+        if user.opt_str("email")?.is_some() || !organizations_of(table, user_id).await?.is_empty() {
+            return Ok(());
+        }
+        // The account first, if it is still the one read: a membership added
+        // or profile update meanwhile changed it, and one added later requires it.
+        let mut tx = Tx::new();
+        let unchanged = Expr::at_revision(user.revision()?);
+        let account = tx.delete(table, user_key(user_id), Some(unchanged));
+        let mut phone_release = None;
+        if let Some(phone) = user.opt_str("verified_phone_number")? {
+            phone_release = Some(super::oidc::phone_sentinel(&[phone]).release(
+                table,
+                &mut tx,
+                &user_id.to_string(),
+            ));
+        }
+        match table.commit(tx).await {
+            Ok(()) => {
+                deleted = true;
+                break;
+            }
+            Err(e) if e.failed_at(account) || phone_release.is_some_and(|idx| e.failed_at(idx)) => {
+                backoff(attempt).await;
+                continue;
+            }
+            Err(e) => return Err(e.unexpected("delete account")),
+        }
     }
-    // The account first, if it is still the one read: a membership added
-    // meanwhile changed it, and one added later requires it.
-    let mut tx = Tx::new();
-    let unchanged = Expr::at_revision(user.revision()?);
-    let account = tx.delete(table, user_key(user_id), Some(unchanged));
-    match table.commit(tx).await {
-        Ok(()) => {}
-        Err(e) if e.failed_at(account) => return Ok(()),
-        Err(e) => return Err(e.unexpected("delete account")),
+    if !deleted {
+        return Ok(());
     }
     let mut keys = Vec::new();
     for item in table.query(&user_pk(user_id), "").await? {

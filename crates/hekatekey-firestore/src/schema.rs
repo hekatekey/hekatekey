@@ -3,6 +3,7 @@
 //! They are created before anything is written, because creating one inside of
 //! a transaction conflicts with every other transaction that does.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use bson::{doc, Bson, Document};
@@ -11,7 +12,9 @@ use firestore::{
     FirestoreConsistencySelector, FirestoreDocument, FirestoreTransactionOps,
     FirestoreWritePrecondition,
 };
+use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::otp_channel::normalize_e164;
 
 use crate::db::{
     build_write, db_error, decode_native_document, document_id, encode_native_fields,
@@ -38,9 +41,11 @@ use crate::store::{
     SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
     USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
+use crate::transaction;
 use crate::tx::LOCKS;
 use crate::tx::{chunk_ids, MAX_ATTEMPTS, MAX_WRITE_BATCH};
 use crate::unique::UNIQUE;
+use crate::value::{uuid, Fields};
 use crate::work::WORK;
 
 const SCHEMA: &str = "schema";
@@ -566,6 +571,10 @@ const STEPS: &[Step] = &[
             ),
         ],
     },
+    Step {
+        collections: &[],
+        indexes: &[index(USERS, &[("verified_phone_number", 1)])],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -670,8 +679,11 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
     backfill_promoted_fields(db, lease).await?;
     keep(lease).await?;
     crate::store::ssf::index_existing_subject_keys(db).await?;
-    // Schema backfill and subject-key indexing are idempotent, so an older
-    // database reaches the current version cleanly.
+    keep(lease).await?;
+    backfill_verified_phones(db, lease).await?;
+    // Schema backfill, subject-key indexing, and verified-phone sentinel
+    // backfill are idempotent, so an older database reaches the current
+    // version cleanly.
     db.collection::<Document>(SCHEMA)
         .update_one(
             doc! { "_id": SCHEMA },
@@ -805,6 +817,296 @@ async fn keep(lease: &Lease) -> Result<(), Error> {
     ))
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct VerifiedPhoneBackfillPlan {
+    clear_verified: Vec<(uuid::Uuid, Option<String>, Option<String>)>,
+    unset_stale: Vec<(uuid::Uuid, String)>,
+    ensure_canonical: Vec<(uuid::Uuid, String, Option<String>, Option<String>)>,
+}
+
+fn rewrite_profile_json(
+    raw: Option<&str>,
+    verified: bool,
+    canonical_phone: Option<&str>,
+) -> Option<String> {
+    let raw = raw?;
+    let mut val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object_mut()?;
+    obj.insert(
+        "phone_number_verified".to_string(),
+        serde_json::Value::Bool(verified),
+    );
+    if let Some(phone) = canonical_phone {
+        obj.insert(
+            "phone_number".to_string(),
+            serde_json::Value::String(phone.to_string()),
+        );
+    }
+    serde_json::to_string(&val).ok()
+}
+
+struct PhoneCandidate {
+    user_id: uuid::Uuid,
+    raw_profile: Option<String>,
+    profile_phone: Option<String>,
+    existing_vphone: Option<String>,
+}
+
+fn plan_verified_phone_backfill(docs: &[Document]) -> VerifiedPhoneBackfillPlan {
+    let mut plan = VerifiedPhoneBackfillPlan::default();
+    let mut by_canonical: HashMap<String, Vec<PhoneCandidate>> = HashMap::new();
+
+    for doc in docs {
+        let Ok(user_id) = doc.uuid("_id") else {
+            continue;
+        };
+        let existing_vphone = doc
+            .get_str("verified_phone_number")
+            .ok()
+            .map(str::to_string);
+        let raw_profile = doc.get_str("profile").ok().map(str::to_string);
+        let parsed_profile: Option<serde_json::Value> = raw_profile
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let verified = parsed_profile
+            .as_ref()
+            .and_then(|v| v.get("phone_number_verified"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let profile_phone = parsed_profile
+            .as_ref()
+            .and_then(|v| v.get("phone_number"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+
+        if verified {
+            let raw = profile_phone.as_deref().or(existing_vphone.as_deref());
+            match raw.and_then(|s| normalize_e164(s).ok()) {
+                Some(canonical) => {
+                    by_canonical
+                        .entry(canonical)
+                        .or_default()
+                        .push(PhoneCandidate {
+                            user_id,
+                            raw_profile,
+                            profile_phone,
+                            existing_vphone,
+                        });
+                }
+                None => {
+                    let rewritten = rewrite_profile_json(raw_profile.as_deref(), false, None);
+                    plan.clear_verified
+                        .push((user_id, rewritten, existing_vphone));
+                }
+            }
+        } else if let Some(stale) = existing_vphone {
+            plan.unset_stale.push((user_id, stale));
+        }
+    }
+
+    for (canonical, owners) in by_canonical {
+        if owners.len() > 1 {
+            for candidate in owners {
+                let rewritten = rewrite_profile_json(candidate.raw_profile.as_deref(), false, None);
+                plan.clear_verified
+                    .push((candidate.user_id, rewritten, candidate.existing_vphone));
+            }
+        } else if let Some(candidate) = owners.into_iter().next() {
+            let rewritten = if candidate.profile_phone.as_deref() != Some(canonical.as_str()) {
+                rewrite_profile_json(candidate.raw_profile.as_deref(), true, Some(&canonical))
+            } else {
+                None
+            };
+            plan.ensure_canonical.push((
+                candidate.user_id,
+                canonical,
+                rewritten,
+                candidate.existing_vphone,
+            ));
+        }
+    }
+
+    plan
+}
+
+/// Idempotently backfill canonical `verified_phone_number` fields and atomic
+/// `verified_phone` uniqueness sentinels on pre-upgrade Firestore `USERS`
+/// documents, clearing duplicates and malformed verified phones fail-closed on
+/// every conflicting account.
+async fn backfill_verified_phones(db: &Db, lease: &Lease) -> Result<(), Error> {
+    let users = db.collection::<Document>(USERS);
+    let docs: Vec<Document> = users
+        .find(doc! {})
+        .await
+        .map_err(db_error)?
+        .try_collect()
+        .await
+        .map_err(db_error)?;
+    if docs.is_empty() {
+        return Ok(());
+    }
+
+    let plan = plan_verified_phone_backfill(&docs);
+    for (idx, (user_id, rewritten_profile, old_vphone)) in plan.clear_verified.iter().enumerate() {
+        if idx % 50 == 0 {
+            keep(lease).await?;
+        }
+        let uid = *user_id;
+        let owner = uid.to_string();
+        transaction!(db, |tx| {
+            if tx.find(USERS, doc! { "_id": uuid(uid) }).await?.is_none() {
+                return Ok(());
+            }
+            if let Some(old) = old_vphone.as_deref() {
+                let parts = [old];
+                let claim = crate::store::oidc::verified_phone_value(&parts);
+                if claim.owner_in(tx).await?.as_deref() == Some(owner.as_str()) {
+                    claim.release(tx, &owner).await?;
+                }
+            }
+            let mut update = doc! {
+                "$unset": { "verified_phone_number": "" },
+                "$inc": { "rev": 1_i64 },
+            };
+            if let Some(profile_json) = rewritten_profile.as_deref() {
+                update.insert("$set", doc! { "profile": profile_json });
+            }
+            tx.update(USERS, uuid(uid), update).await?;
+            Ok(())
+        })?;
+    }
+
+    for (idx, (user_id, stale)) in plan.unset_stale.iter().enumerate() {
+        if idx % 50 == 0 {
+            keep(lease).await?;
+        }
+        let uid = *user_id;
+        let owner = uid.to_string();
+        transaction!(db, |tx| {
+            if tx.find(USERS, doc! { "_id": uuid(uid) }).await?.is_none() {
+                return Ok(());
+            }
+            let parts = [stale.as_str()];
+            let claim = crate::store::oidc::verified_phone_value(&parts);
+            if claim.owner_in(tx).await?.as_deref() == Some(owner.as_str()) {
+                claim.release(tx, &owner).await?;
+            }
+            tx.update(
+                USERS,
+                uuid(uid),
+                doc! {
+                    "$unset": { "verified_phone_number": "" },
+                    "$inc": { "rev": 1_i64 },
+                },
+            )
+            .await?;
+            Ok(())
+        })?;
+    }
+
+    let mut backfilled = 0_usize;
+    let mut cleared_race = 0_usize;
+    for (idx, (user_id, canonical, rewritten_profile, old_vphone)) in
+        plan.ensure_canonical.iter().enumerate()
+    {
+        if idx % 50 == 0 {
+            keep(lease).await?;
+        }
+        let uid = *user_id;
+        let owner = uid.to_string();
+        let mut did_backfill = false;
+        let mut did_clear = false;
+        transaction!(db, |tx| {
+            did_backfill = false;
+            did_clear = false;
+            let Some(current) = tx.find(USERS, doc! { "_id": uuid(uid) }).await? else {
+                return Ok(());
+            };
+            if let Some(old) = old_vphone.as_deref() {
+                if old != canonical {
+                    let old_parts = [old];
+                    let old_claim = crate::store::oidc::verified_phone_value(&old_parts);
+                    if old_claim.owner_in(tx).await?.as_deref() == Some(owner.as_str()) {
+                        old_claim.release(tx, &owner).await?;
+                    }
+                }
+            }
+            let canon_parts = [canonical.as_str()];
+            let claim = crate::store::oidc::verified_phone_value(&canon_parts);
+            match claim.owner_in(tx).await? {
+                Some(existing) if existing == owner => {}
+                Some(_) => {
+                    // Another account already owns this verified phone sentinel:
+                    // fail closed by clearing verification on this account.
+                    let cleared_json =
+                        rewrite_profile_json(current.get_str("profile").ok(), false, None);
+                    let mut update = doc! {
+                        "$unset": { "verified_phone_number": "" },
+                        "$inc": { "rev": 1_i64 },
+                    };
+                    if let Some(profile_json) = cleared_json {
+                        update.insert("$set", doc! { "profile": profile_json });
+                    }
+                    tx.update(USERS, uuid(uid), update).await?;
+                    did_clear = true;
+                    return Ok(());
+                }
+                None => {
+                    claim
+                        .claim(tx, &owner, || {
+                            Error::Conflict(
+                                "this phone number is already verified on another account"
+                                    .to_string(),
+                            )
+                        })
+                        .await?;
+                    did_backfill = true;
+                }
+            }
+            let needs_user_write = current.get_str("verified_phone_number").ok()
+                != Some(canonical.as_str())
+                || rewritten_profile.is_some();
+            if needs_user_write {
+                let mut set_doc = doc! { "verified_phone_number": canonical };
+                if let Some(profile_json) = rewritten_profile.as_deref() {
+                    set_doc.insert("profile", profile_json);
+                }
+                tx.update(
+                    USERS,
+                    uuid(uid),
+                    doc! {
+                        "$set": set_doc,
+                        "$inc": { "rev": 1_i64 },
+                    },
+                )
+                .await?;
+                did_backfill = true;
+            }
+            Ok(())
+        })?;
+        if did_backfill {
+            backfilled += 1;
+        }
+        if did_clear {
+            cleared_race += 1;
+        }
+    }
+
+    if !plan.clear_verified.is_empty() || cleared_race > 0 {
+        tracing::warn!(
+            count = plan.clear_verified.len() + cleared_race,
+            "cleared phone_number_verified on accounts with duplicate or invalid verified phones during Firestore schema migration"
+        );
+    }
+    if backfilled > 0 {
+        tracing::info!(
+            count = backfilled,
+            "backfilled canonical verified_phone_number and sentinels on Firestore user documents"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -821,7 +1123,50 @@ mod tests {
 
     #[test]
     fn schema_version_includes_promoted_field_backfill_step() {
-        assert_eq!(VERSION, 25);
+        assert_eq!(VERSION, 26);
+    }
+
+    #[test]
+    fn verified_phone_backfill_deduplicates_fail_closed_and_canonicalizes() {
+        let dup_a = Uuid::new_v4();
+        let dup_b = Uuid::new_v4();
+        let bad_ext = Uuid::new_v4();
+        let stale = Uuid::new_v4();
+        let unique_legacy = Uuid::new_v4();
+        let docs = vec![
+            doc! {
+                "_id": crate::value::uuid(dup_a),
+                "profile": r#"{"phone_number":"+55 (11) 99999-1234","phone_number_verified":true,"given_name":"Ada"}"#,
+            },
+            doc! {
+                "_id": crate::value::uuid(dup_b),
+                "profile": r#"{"phone_number":"+5511999991234","phone_number_verified":true}"#,
+            },
+            doc! {
+                "_id": crate::value::uuid(bad_ext),
+                "profile": r#"{"phone_number":"+15551234567;ext=1","phone_number_verified":true}"#,
+            },
+            doc! {
+                "_id": crate::value::uuid(stale),
+                "profile": r#"{"phone_number":"+15550001111","phone_number_verified":false}"#,
+                "verified_phone_number": "+15550001111",
+            },
+            doc! {
+                "_id": crate::value::uuid(unique_legacy),
+                "profile": r#"{"phone_number":"+1 (555) 222-3333","phone_number_verified":true}"#,
+            },
+        ];
+
+        let plan = super::plan_verified_phone_backfill(&docs);
+        assert_eq!(plan.clear_verified.len(), 3);
+        let cleared: Vec<Uuid> = plan.clear_verified.iter().map(|(id, _, _)| *id).collect();
+        assert!(cleared.contains(&dup_a));
+        assert!(cleared.contains(&dup_b));
+        assert!(cleared.contains(&bad_ext));
+        assert_eq!(plan.unset_stale, vec![(stale, "+15550001111".to_string())]);
+        assert_eq!(plan.ensure_canonical.len(), 1);
+        assert_eq!(plan.ensure_canonical[0].0, unique_legacy);
+        assert_eq!(plan.ensure_canonical[0].1, "+15552223333");
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn slug_sentinel<'a>(lower: &'a [&'a str]) -> Unique<'a> {
     }
 }
 
-pub(super) fn phone_sentinel<'a>(phone: &'a [&'a str]) -> Unique<'a> {
+pub(crate) fn phone_sentinel<'a>(phone: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "VERIFIED_PHONE",
         value: phone,

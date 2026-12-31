@@ -61,7 +61,7 @@ pub(super) fn org_slug_value<'a>(slug_lower: &'a [&'a str]) -> Unique<'a> {
 }
 
 /// Unique claim for a user's verified canonical E.164 phone number.
-pub(super) fn verified_phone_value<'a>(phone: &'a [&'a str]) -> Unique<'a> {
+pub(crate) fn verified_phone_value<'a>(phone: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "verified_phone",
         value: phone,

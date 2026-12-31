@@ -298,6 +298,14 @@ impl OtpChallenge {
     }
 }
 
+fn update_length_prefixed(mac: &mut HmacSha256, bytes: &[u8]) -> Result<(), Error> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| Error::bad_request("OTP challenge field exceeds maximum length"))?;
+    mac.update(&len.to_be_bytes());
+    mac.update(bytes);
+    Ok(())
+}
+
 fn compute_otp_mac(
     hmac_key: &[u8],
     salt_hex: &str,
@@ -309,21 +317,21 @@ fn compute_otp_mac(
 ) -> Result<[u8; 32], Error> {
     let mut mac = HmacSha256::new_from_slice(hmac_key)
         .map_err(|_| Error::Internal("initializing OTP HMAC".to_string()))?;
-    mac.update(OTP_HASH_DOMAIN.as_bytes());
-    mac.update(b"\0");
-    mac.update(salt_hex.as_bytes());
-    mac.update(b"\0");
-    mac.update(channel.as_str().as_bytes());
-    mac.update(b"\0");
-    mac.update(purpose.as_str().as_bytes());
-    mac.update(b"\0");
-    if let Some(uid) = user_id {
-        mac.update(uid.as_bytes());
+    update_length_prefixed(&mut mac, OTP_HASH_DOMAIN.as_bytes())?;
+    update_length_prefixed(&mut mac, salt_hex.as_bytes())?;
+    update_length_prefixed(&mut mac, channel.as_str().as_bytes())?;
+    update_length_prefixed(&mut mac, purpose.as_str().as_bytes())?;
+    match user_id {
+        Some(uid) => {
+            mac.update(&[1u8]);
+            mac.update(uid.as_bytes());
+        }
+        None => {
+            mac.update(&[0u8]);
+        }
     }
-    mac.update(b"\0");
-    mac.update(recipient.as_bytes());
-    mac.update(b"\0");
-    mac.update(code.as_bytes());
+    update_length_prefixed(&mut mac, recipient.as_bytes())?;
+    update_length_prefixed(&mut mac, code.as_bytes())?;
     Ok(mac.finalize().into_bytes().into())
 }
 
@@ -790,6 +798,29 @@ mod tests {
             burn.verify_and_consume(key, &burn_code, now + Duration::seconds(3)),
             OtpVerifyOutcome::Exhausted
         );
+
+        // Length-prefixed framing prevents NUL-byte cross-field collisions.
+        let mac_a = compute_otp_mac(
+            key,
+            "00112233445566778899aabbccddeeff",
+            OtpChannel::Email,
+            OtpPurpose::Login,
+            None,
+            "user@example.test\x00123",
+            "456",
+        )
+        .unwrap();
+        let mac_b = compute_otp_mac(
+            key,
+            "00112233445566778899aabbccddeeff",
+            OtpChannel::Email,
+            OtpPurpose::Login,
+            None,
+            "user@example.test",
+            "123\x00456",
+        )
+        .unwrap();
+        assert_ne!(mac_a, mac_b);
     }
 
     #[test]

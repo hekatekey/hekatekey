@@ -47,7 +47,7 @@ mod logout;
 pub(crate) mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
-mod oidc;
+pub(crate) mod oidc;
 pub(crate) mod org;
 mod owners;
 mod par;

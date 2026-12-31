@@ -301,6 +301,85 @@ pub async fn a_verified_phone_is_unique_and_released_on_delete_in(
     // Bob can now claim the released verified phone immediately.
     oidc.set_user_profile(bob, &bob_profile).await.unwrap();
     assert_eq!(oidc.user_by_verified_phone(phone).await.unwrap(), Some(bob));
+
+    // Email-less user whose last org membership ends releases the verified phone sentinel.
+    let phone2 = "+5511988887777";
+    let emailless_write = UserWrite {
+        user_name: "emailless-member".to_string(),
+        user_name_key: user_name_key("emailless-member").unwrap(),
+        document: serde_json::Map::new(),
+        domain: String::new(),
+        external_id: None,
+        role: None,
+        active: Some(true),
+        password_hash: None,
+        keep_passwords: 0,
+        account_email: AccountEmail::Set(None),
+        account_display_name: None,
+        allow_existing_account: true,
+        acting_as: Role::Owner,
+        required_actions: Vec::new(),
+    };
+    let emailless = scim
+        .create_user(org, &emailless_write)
+        .await
+        .unwrap()
+        .user_id;
+    let mut emailless_profile = oidc.user_profile(emailless).await.unwrap().unwrap();
+    emailless_profile.phone_number = Some(phone2.to_string());
+    emailless_profile.phone_number_verified = Some(true);
+    oidc.set_user_profile(emailless, &emailless_profile)
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.user_by_verified_phone(phone2).await.unwrap(),
+        Some(emailless)
+    );
+
+    orgs.remove_member(org, emailless).await.unwrap();
+    assert_eq!(oidc.user_by_verified_phone(phone2).await.unwrap(), None);
+
+    bob_profile.phone_number = Some(phone2.to_string());
+    bob_profile.phone_number_verified = Some(true);
+    oidc.set_user_profile(bob, &bob_profile).await.unwrap();
+    assert_eq!(
+        oidc.user_by_verified_phone(phone2).await.unwrap(),
+        Some(bob)
+    );
+
+    // Email-less user whose sole organization is deleted releases the verified phone sentinel.
+    let temp_org = orgs
+        .create_organization("TempPhoneOrg")
+        .await
+        .unwrap()
+        .org_id;
+    let phone3 = "+5511977776666";
+    let temp_user = scim
+        .create_user(temp_org, &emailless_write)
+        .await
+        .unwrap()
+        .user_id;
+    let mut temp_profile = oidc.user_profile(temp_user).await.unwrap().unwrap();
+    temp_profile.phone_number = Some(phone3.to_string());
+    temp_profile.phone_number_verified = Some(true);
+    oidc.set_user_profile(temp_user, &temp_profile)
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.user_by_verified_phone(phone3).await.unwrap(),
+        Some(temp_user)
+    );
+
+    orgs.delete_organization(temp_org).await.unwrap();
+    assert_eq!(oidc.user_by_verified_phone(phone3).await.unwrap(), None);
+
+    bob_profile.phone_number = Some(phone3.to_string());
+    bob_profile.phone_number_verified = Some(true);
+    oidc.set_user_profile(bob, &bob_profile).await.unwrap();
+    assert_eq!(
+        oidc.user_by_verified_phone(phone3).await.unwrap(),
+        Some(bob)
+    );
 }
 
 pub async fn an_address_is_proved_in_one_organization(stores: &Stores) {
