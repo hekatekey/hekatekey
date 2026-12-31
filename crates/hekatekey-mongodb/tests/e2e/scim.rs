@@ -1161,3 +1161,117 @@ async fn delete_organization_removes_email_less_members_across_chunks() {
 
     test.drop().await;
 }
+
+#[tokio::test]
+async fn scim_delete_user_clears_keycloak_roles_and_keycloak_rename_bumps_scim_revision() {
+    use hekatekey_identity::keycloak_storage::{KeycloakRole, KeycloakStore, RoleHolder};
+    use hekatekey_mongodb::store::MongoKeycloakStore;
+
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let scim = MongoScimStore::new(test.db.clone());
+    let kc = MongoKeycloakStore::new(test.db.clone());
+
+    let org_a = orgs.create_organization("Org A").await.unwrap().org_id;
+    let org_b = orgs.create_organization("Org B").await.unwrap().org_id;
+
+    // 1. Multi-org user holding a Keycloak realm role in Org A is removed via
+    // SCIM (account survives because of Org B). Rejoining Org A as a plain
+    // member must NOT restore the previous Keycloak role.
+    let created = scim
+        .create_user(org_a, &write("alice", Some("alice@multi.test")))
+        .await
+        .unwrap();
+    orgs.add_member(org_b, created.user_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+
+    let role_id = Uuid::now_v7();
+    assert!(kc
+        .create_role(
+            org_a,
+            &KeycloakRole {
+                role_id,
+                client_id: None,
+                name: "kc-privileged".into(),
+                description: None,
+                attributes: json!({}),
+            },
+        )
+        .await
+        .unwrap());
+    kc.set_role_mapping(org_a, RoleHolder::User(created.user_id), role_id, true)
+        .await
+        .unwrap();
+    let before = kc.role_claims(org_a, created.user_id).await.unwrap();
+    assert!(before.realm.iter().any(|r| r == "kc-privileged"));
+
+    let deleted = scim.delete_user(org_a, created.user_id).await.unwrap();
+    assert!(!deleted.account_deleted);
+
+    orgs.add_member(org_a, created.user_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    let after = kc.role_claims(org_a, created.user_id).await.unwrap();
+    assert!(
+        !after.realm.iter().any(|r| r == "kc-privileged"),
+        "Keycloak role mappings must be removed on SCIM delete_user: {after:?}"
+    );
+
+    // 2. Keycloak rename_group must bump top-level scim_revision so a stale
+    // SCIM If-Match update is rejected with RevisionMismatch.
+    let group_id = scim
+        .create_group(
+            org_a,
+            &GroupWrite {
+                display_name: "InitialGroup".into(),
+                members: vec![],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Admin,
+            },
+        )
+        .await
+        .unwrap();
+    let rev_before = scim
+        .get_group(org_a, "default", group_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert_eq!(rev_before, 1);
+
+    kc.rename_group(org_a, group_id, "RenamedViaKeycloak")
+        .await
+        .unwrap();
+
+    let stale = scim
+        .update_group(
+            org_a,
+            group_id,
+            rev_before,
+            &GroupWrite {
+                display_name: "StaleOverwrite".into(),
+                members: vec![],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Admin,
+            },
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(ScimStoreError::RevisionMismatch)),
+        "stale SCIM update after Keycloak rename_group must fail with RevisionMismatch: {stale:?}"
+    );
+    let current = scim
+        .get_group(org_a, "default", group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.name, "RenamedViaKeycloak");
+    assert_eq!(current.revision, rev_before + 1);
+
+    test.drop().await;
+}

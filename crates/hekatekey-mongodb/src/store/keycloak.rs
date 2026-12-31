@@ -70,7 +70,7 @@ use crate::work::{Job, Pending};
 /// ownership queries.
 const SCIM_USERS_COLLECTION: &str = "scim_users";
 
-const DELETED_BATCH: i64 = 50;
+const DELETED_BATCH: i64 = 30;
 
 /// Clients given a scope by one transaction, with two writes each.
 const LINKED_BATCH: usize = 150;
@@ -1238,7 +1238,8 @@ pub(crate) async fn delete_org_keycloak(
             Ok(())
         })?;
     }
-    // 2. Roles.
+    // 2. Roles (child composites and mappings are swept in bounded batches by
+    // `Job::Organization`).
     loop {
         let batch: Vec<Document> = db
             .collection::<Document>(KEYCLOAK_ROLES)
@@ -1264,13 +1265,18 @@ pub(crate) async fn delete_org_keycloak(
                     .find(KEYCLOAK_ROLES, doc! { "_id": uuid(*role_id) })
                     .await?
                 {
-                    delete_role_in(tx, org_id, &role).await?;
+                    let client_id = role.opt_text("client_id")?;
+                    let name = role.text("name")?;
+                    release_role_name(tx, org_id, client_id.as_deref(), &name, *role_id).await?;
+                    tx.delete(KEYCLOAK_ROLES, doc! { "_id": uuid(*role_id) })
+                        .await?;
                 }
             }
             Ok(())
         })?;
     }
-    // 3. Service accounts.
+    // 3. Service accounts (child group links and role mappings are swept in
+    // bounded batches by `Job::Organization`).
     loop {
         let batch: Vec<Document> = db
             .collection::<Document>(SERVICE_ACCOUNTS)
@@ -1291,12 +1297,23 @@ pub(crate) async fn delete_org_keycloak(
             .collect::<Result<_, _>>()?;
         transaction!(db, |tx| {
             work.require(tx).await?;
+            let org = org_id.to_string();
             for user_id in &ids {
                 if let Some(account) = tx
                     .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(*user_id) })
                     .await?
                 {
-                    delete_service_account_in(tx, org_id, &account).await?;
+                    let client_id = account.text("client_id")?;
+                    let username = account.text("username")?;
+                    let owner = user_id.to_string();
+                    service_account_client_value(&[client_id.as_str()])
+                        .release(tx, &owner)
+                        .await?;
+                    service_account_username_value(&[org.as_str(), username.as_str()])
+                        .release(tx, &owner)
+                        .await?;
+                    tx.delete(SERVICE_ACCOUNTS, doc! { "_id": uuid(*user_id) })
+                        .await?;
                 }
             }
             Ok(())
@@ -3264,10 +3281,10 @@ impl KeycloakStore for MongoKeycloakStore {
                 return Ok(());
             };
             authorization_changed(tx, org_id).await?;
-            let update = if group.get_document("scim").is_ok() {
+            let update = if group.get("scim_revision").is_some() {
                 doc! {
-                    "$set": { "name": name, "scim.updated_at": micros(now()) },
-                    "$inc": { "scim.revision": 1_i64 },
+                    "$set": { "name": name, "scim_updated_at": micros(now()) },
+                    "$inc": { "scim_revision": 1_i64 },
                 }
             } else {
                 doc! { "$set": { "name": name } }

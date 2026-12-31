@@ -28,8 +28,8 @@ use crate::store::{
     PROTOCOL_MAPPERS, REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS,
     REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS,
     SAML_REALM_KEYS, SCIM_TOKENS, SCOPE_MAPPINGS, SERVICE_ACCOUNT_GROUPS, SESSIONS,
-    SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES,
-    WEBAUTHN_CHALLENGES,
+    SESSION_ACTIVITY, SSF_DELIVERIES, SSF_STREAM_SUBJECTS, SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE,
+    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -71,6 +71,8 @@ pub(crate) enum Job {
     DirectoryComponent(Uuid, String),
     /// Scopes, resources, and policies of a disabled or deleted authorization server instance.
     AuthzServer(String, Uuid),
+    /// Subjects, subject keys, and deliveries of a deleted SSF stream.
+    SsfStream(String),
 }
 
 impl Job {
@@ -96,6 +98,7 @@ impl Job {
             Job::SamlParticipants(_, _) => "saml_participants",
             Job::DirectoryComponent(_, _) => "directory_component",
             Job::AuthzServer(_, _) => "authz_server",
+            Job::SsfStream(_) => "ssf_stream",
         }
     }
 
@@ -120,7 +123,7 @@ impl Job {
             | Job::SamlParticipants(org_id, user_id) => {
                 vec![*org_id, *user_id]
             }
-            Job::RevokeFamilies(FamilyRevokeScope::Client(_)) => Vec::new(),
+            Job::RevokeFamilies(FamilyRevokeScope::Client(_)) | Job::SsfStream(_) => Vec::new(),
             Job::Groups(ids) => ids.clone(),
         }
     }
@@ -135,6 +138,7 @@ impl Job {
             Job::DirectoryComponent(_, component_id) => Some(component_id.as_str()),
             Job::AuthzServer(client_id, _) => Some(client_id.as_str()),
             Job::Import(_, slug) => Some(slug.as_str()),
+            Job::SsfStream(stream_id) => Some(stream_id.as_str()),
             _ => None,
         }
     }
@@ -146,7 +150,8 @@ impl Job {
             | Job::SamlParticipants(org_id, user_id) => {
                 format!("{}:{org_id}:{user_id}", self.kind())
             }
-            Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => {
+            Job::RevokeFamilies(FamilyRevokeScope::Client(client_id))
+            | Job::SsfStream(client_id) => {
                 format!("{}:{}", self.kind(), hashed(&[client_id]))
             }
             Job::DirectoryComponent(org_id, component_id) => {
@@ -205,6 +210,7 @@ impl Job {
             ("authz_server", [instance_id]) => {
                 Ok(Job::AuthzServer(document.text("client_id")?, *instance_id))
             }
+            ("ssf_stream", _) => Ok(Job::SsfStream(document.text("client_id")?)),
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
     }
@@ -456,6 +462,13 @@ impl Pending {
             Job::AuthzServer(client_id, instance_id) => {
                 authorization_services::delete_server_data(db, client_id, *instance_id, self)
                     .await?;
+            }
+            Job::SsfStream(stream_id) => {
+                let of_stream = doc! { "stream_id": stream_id.as_str() };
+                self.delete_all(db, SSF_STREAM_SUBJECT_KEYS, &of_stream)
+                    .await?;
+                self.delete_all(db, SSF_STREAM_SUBJECTS, &of_stream).await?;
+                self.delete_all(db, SSF_DELIVERIES, &of_stream).await?;
             }
         }
         Ok(())
