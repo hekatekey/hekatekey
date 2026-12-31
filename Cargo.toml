@@ -10,6 +10,7 @@ members = [
     "crates/hekatekey-storage-contract",
     "crates/hekatekey-server",
     "crates/hekatekey-resource",
+    "crates/hekatekey-mcp",
     "crates/hekatekey",
     "crates/hekatekey-lambda",
 ]
@@ -51,6 +52,7 @@ hekatekey-firestore = { path = "crates/hekatekey-firestore", version = "0.7.0" }
 hekatekey-storage-contract = { path = "crates/hekatekey-storage-contract" }
 hekatekey-server = { path = "crates/hekatekey-server", version = "0.7.0" }
 hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.7.0" }
+hekatekey-mcp = { path = "crates/hekatekey-mcp", version = "0.7.0" }
 
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace", "timeout"] }

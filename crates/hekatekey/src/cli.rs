@@ -72,6 +72,10 @@ enum Command {
     /// Re-running updates in place. Exits 3, writing nothing, when the
     /// report of a realm has errors.
     ImportKeycloak(ImportKeycloakArgs),
+    /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 stdio server,
+    /// exposing Hekatekey identity, Keycloak Admin API, PQC, federation,
+    /// authentication flow, UMA 2.0, and audit operations as MCP tools.
+    Mcp(McpArgs),
 }
 
 #[derive(Args, Debug)]
@@ -237,6 +241,41 @@ pub struct OpenapiArgs {
     pub output: Option<PathBuf>,
 }
 
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    /// Base URL of the Hekatekey server (`https://...` or loopback `http://...`).
+    /// Falls back to `HEKATEKEY_URL`.
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Static Bearer token (API key `wsk_...` or admin JWT).
+    /// Prefer setting `HEKATEKEY_TOKEN` in the environment instead of CLI flags.
+    #[arg(long)]
+    pub token: Option<String>,
+    /// OAuth 2.0 `client_credentials` client ID. Falls back to `HEKATEKEY_CLIENT_ID`.
+    #[arg(long)]
+    pub client_id: Option<String>,
+    /// OAuth 2.0 `client_credentials` client secret.
+    /// Prefer setting `HEKATEKEY_CLIENT_SECRET` in the environment instead of CLI flags.
+    #[arg(long)]
+    pub client_secret: Option<String>,
+    /// Realm used for OAuth 2.0 `client_credentials` token requests (default `master`).
+    /// Falls back to `HEKATEKEY_AUTH_REALM`.
+    #[arg(long)]
+    pub auth_realm: Option<String>,
+    /// Restrict the MCP server to read-only tools, hiding and blocking all
+    /// mutating and destructive operations. Also enabled by `HEKATEKEY_MCP_READ_ONLY=true`.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Permit plain `http://` connections to non-loopback hosts (local development only).
+    /// Also enabled by `HEKATEKEY_MCP_ALLOW_INSECURE_HTTP=true`.
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+    /// HTTP request timeout in seconds (1..=300, default 30).
+    /// Falls back to `HEKATEKEY_MCP_TIMEOUT_SECS`.
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+}
+
 pub async fn run(cli: Cli) -> ExitCode {
     let result = match cli.command {
         Command::Serve(args) => serve(args, &cli.log_level, cli.log_format).await,
@@ -251,6 +290,10 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::ImportKeycloak(args) => {
             let _guard = init_logging(&cli.log_level, cli.log_format, None);
             crate::import_keycloak::import_keycloak(args).await
+        }
+        Command::Mcp(args) => {
+            let _guard = init_logging(&cli.log_level, cli.log_format, None);
+            crate::mcp::run_mcp(args).await
         }
     };
     match result {
