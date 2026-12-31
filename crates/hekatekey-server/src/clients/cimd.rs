@@ -16,7 +16,7 @@
 //!   and not kept.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -25,6 +25,7 @@ use hekatekey_identity::cimd::{
 };
 use hekatekey_identity::oauth_client::{OAuthClient, RegistrationPolicy};
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use super::fetch::{get_json, FetchError, FetchLimits, Fetcher};
 use super::registration::confirm_sector;
@@ -34,10 +35,35 @@ use super::settings::ClientSettings;
 /// one expiring first.
 const MAX_ENTRIES: usize = 1000;
 
+/// Maximum distinct client ID metadata URLs fetched concurrently.
+const MAX_INFLIGHT: usize = 256;
+
+type CimdFetchResult = Result<(Value, Option<String>), CimdError>;
+type CimdInflightCell = Arc<OnceCell<CimdFetchResult>>;
+
+struct CimdInflightGuard<'a> {
+    map: &'a Mutex<HashMap<String, CimdInflightCell>>,
+    url: String,
+    cell: CimdInflightCell,
+}
+
+impl Drop for CimdInflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if inflight
+            .get(&self.url)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.cell))
+        {
+            inflight.remove(&self.url);
+        }
+    }
+}
+
 /// See the module doc comment.
 #[derive(Default)]
 pub struct CimdResolver {
     cache: Mutex<HashMap<String, (Value, Instant)>>,
+    inflight: Mutex<HashMap<String, CimdInflightCell>>,
 }
 
 impl CimdResolver {
@@ -64,19 +90,44 @@ impl CimdResolver {
         let cached = self
             .cache
             .lock()
-            .expect("cimd cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(client_id)
             .and_then(|(document, expires)| (*expires > Instant::now()).then(|| document.clone()));
         if let Some(document) = cached {
             return validate_document(&url, &document, policy, Utc::now());
         }
+        let (cell, leader) = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = inflight.get(client_id) {
+                (Arc::clone(existing), false)
+            } else {
+                if inflight.len() >= MAX_INFLIGHT {
+                    return Err(CimdError::Fetch(FetchError::Timeout.to_string()));
+                }
+                let cell = Arc::new(OnceCell::new());
+                inflight.insert(client_id.to_string(), Arc::clone(&cell));
+                (cell, true)
+            }
+        };
+        let _guard = leader.then(|| CimdInflightGuard {
+            map: &self.inflight,
+            url: client_id.to_string(),
+            cell: Arc::clone(&cell),
+        });
         let limits = FetchLimits {
             max_bytes: settings.metadata_document_max_bytes,
             timeout: settings.metadata_document_timeout,
         };
-        let (document, response) = get_json(fetcher, &url.raw, limits)
+        let fetched = cell
+            .get_or_init(|| async {
+                get_json(fetcher, &url.raw, limits)
+                    .await
+                    .map(|(document, response)| (document, response.cache_control))
+                    .map_err(|e| CimdError::Fetch(e.to_string()))
+            })
             .await
-            .map_err(|e: FetchError| CimdError::Fetch(e.to_string()))?;
+            .clone();
+        let (document, cache_control) = fetched?;
         let client = validate_document(&url, &document, policy, Utc::now())?;
         confirm_sector(
             fetcher,
@@ -85,15 +136,13 @@ impl CimdResolver {
         )
         .await
         .map_err(|e| CimdError::InvalidDocument(e.description))?;
-        if let Some(lifetime) = cache_lifetime(
-            response.cache_control.as_deref(),
-            &settings.metadata_document_cache,
-        )
-        .and_then(|lifetime| lifetime.to_std().ok())
-        .filter(|lifetime| !lifetime.is_zero())
+        if let Some(lifetime) =
+            cache_lifetime(cache_control.as_deref(), &settings.metadata_document_cache)
+                .and_then(|lifetime| lifetime.to_std().ok())
+                .filter(|lifetime| !lifetime.is_zero())
         {
             let now = Instant::now();
-            let mut cache = self.cache.lock().expect("cimd cache lock");
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= MAX_ENTRIES {
                 cache.retain(|_, (_, expires)| *expires > now);
                 if cache.len() >= MAX_ENTRIES {
@@ -143,7 +192,7 @@ impl CimdResolver {
 
     /// Drop every cached document (tests, or after a policy change).
     pub fn clear(&self) {
-        self.cache.lock().expect("cimd cache lock").clear();
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Whether `client_id` is cached and fresh.
@@ -308,5 +357,89 @@ mod tests {
             resolver.resolve_cached(&settings, &policy, &denied, client_id),
             Err(CimdError::HostNotAllowed)
         ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_resolves_coalesce_via_singleflight() {
+        struct DelayedFetcher {
+            body: Vec<u8>,
+            hits: AtomicUsize,
+        }
+        #[async_trait]
+        impl Fetcher for DelayedFetcher {
+            async fn get(
+                &self,
+                _url: &str,
+                _limits: FetchLimits,
+            ) -> Result<FetchedResponse, FetchError> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                Ok(FetchedResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    cache_control: Some("max-age=600".into()),
+                    body: self.body.clone(),
+                })
+            }
+            async fn check_url(&self, _url: &str) -> Result<(), FetchError> {
+                Ok(())
+            }
+            async fn get_with_bearer(
+                &self,
+                _url: &str,
+                _bearer: &str,
+                _limits: FetchLimits,
+            ) -> Result<FetchedResponse, FetchError> {
+                Err(FetchError::Transport)
+            }
+            async fn post_form(
+                &self,
+                _url: &str,
+                _form: &[(String, String)],
+                _basic_auth: Option<(&str, &str)>,
+                _limits: FetchLimits,
+            ) -> Result<FetchedResponse, FetchError> {
+                Err(FetchError::Transport)
+            }
+        }
+        let client_id = "https://app.example.com/coalesce.json";
+        let doc = json!({
+            "client_id": client_id,
+            "client_name": "Coalesce App",
+            "redirect_uris": ["https://app.example.com/cb"],
+            "grant_types": ["authorization_code"],
+            "token_endpoint_auth_method": "none"
+        });
+        let fetcher = Arc::new(DelayedFetcher {
+            body: serde_json::to_vec(&doc).unwrap(),
+            hits: AtomicUsize::new(0),
+        });
+        let resolver = Arc::new(CimdResolver::default());
+        let settings = Arc::new(ClientSettings {
+            metadata_documents_enabled: true,
+            ..crate::clients::settings::ClientSettingsDocument::default().to_effective()
+        });
+        let policy = Arc::new(RegistrationPolicy {
+            grant_types: vec!["authorization_code".into()],
+            ..RegistrationPolicy::default()
+        });
+        let domains = Arc::new(DomainPolicy::default());
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let fetcher = Arc::clone(&fetcher);
+            let resolver = Arc::clone(&resolver);
+            let settings = Arc::clone(&settings);
+            let policy = Arc::clone(&policy);
+            let domains = Arc::clone(&domains);
+            tasks.push(tokio::spawn(async move {
+                resolver
+                    .resolve(fetcher.as_ref(), &settings, &policy, &domains, client_id)
+                    .await
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap().is_ok());
+        }
+        assert_eq!(fetcher.hits.load(Ordering::SeqCst), 1);
     }
 }

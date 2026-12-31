@@ -109,6 +109,33 @@ impl VerifiedSecrets {
         );
     }
 
+    /// Evict `client_id` unconditionally (call only on explicit secret
+    /// rotation, revocation, or client deletion — never on a failed
+    /// unauthenticated attempt).
+    pub(crate) fn remove(&self, client_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(client_id);
+    }
+
+    /// Evict `client_id` only if `current_hash` is `None` or differs from the
+    /// cached entry's stored hash, preventing unauthenticated wrong-secret
+    /// floods from evicting a valid cached entry.
+    pub(crate) fn remove_if_hash_changed(&self, client_id: &str, current_hash: Option<&str>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = match (entries.get(client_id), current_hash) {
+            (Some(_), None) => true,
+            (Some(entry), Some(hash)) => {
+                !bool::from(entry.stored_hash.as_bytes().ct_eq(hash.as_bytes()))
+            }
+            (None, _) => false,
+        };
+        if stale {
+            entries.remove(client_id);
+        }
+    }
+
     #[cfg(test)]
     fn age(&self, client_id: &str, by: Duration) {
         let mut entries = self.entries.lock().unwrap();
@@ -157,5 +184,22 @@ mod tests {
     fn two_processes_derive_different_macs() {
         let (a, b) = (VerifiedSecrets::default(), VerifiedSecrets::default());
         assert_ne!(a.mac("c1", "s3cret"), b.mac("c1", "s3cret"));
+    }
+
+    #[test]
+    fn wrong_secret_does_not_evict_but_rotation_or_removal_does() {
+        let cache = VerifiedSecrets::default();
+        cache.insert("c1", "hash-a", "s3cret");
+        assert!(!cache.contains("c1", "hash-a", "wrong"));
+        // Same stored hash must NOT evict.
+        cache.remove_if_hash_changed("c1", Some("hash-a"));
+        assert!(cache.contains("c1", "hash-a", "s3cret"));
+        // Changed stored hash evicts.
+        cache.remove_if_hash_changed("c1", Some("hash-b"));
+        assert!(!cache.contains("c1", "hash-a", "s3cret"));
+        // Explicit remove evicts.
+        cache.insert("c1", "hash-b", "s3cret2");
+        cache.remove("c1");
+        assert!(!cache.contains("c1", "hash-b", "s3cret2"));
     }
 }

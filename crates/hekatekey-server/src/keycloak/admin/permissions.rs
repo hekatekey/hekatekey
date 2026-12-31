@@ -426,6 +426,28 @@ impl Admin {
                 return Err(exceeds());
             }
         }
+        // Check the owning client BEFORE the `Access::Full` early return so
+        // non-operator realm admins cannot disable, delete, or modify the
+        // service account of an `all_organizations: true` client.
+        if let RoleHolder::ServiceAccount(id) = holder {
+            if let Some(account) = state
+                .keycloak()
+                .service_account(realm.org_id, id)
+                .await
+                .map_err(db("reading a service account"))?
+            {
+                match state
+                    .oauth
+                    .store
+                    .get_in_org(realm.org_id, &account.client_id)
+                    .await
+                {
+                    Ok(client) => self.check_client(state, realm, &client).await?,
+                    Err(e) if e.is_not_found() => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let Access::Limited(held) = &self.access else {
             return Ok(());
         };
@@ -436,26 +458,7 @@ impl Admin {
                 }
                 id
             }
-            RoleHolder::ServiceAccount(id) => {
-                if let Some(account) = state
-                    .keycloak()
-                    .service_account(realm.org_id, id)
-                    .await
-                    .map_err(db("reading a service account"))?
-                {
-                    match state
-                        .oauth
-                        .store
-                        .get_in_org(realm.org_id, &account.client_id)
-                        .await
-                    {
-                        Ok(client) => self.check_client(state, realm, &client).await?,
-                        Err(e) if e.is_not_found() => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                id
-            }
+            RoleHolder::ServiceAccount(id) => id,
             RoleHolder::Group(_) => return Ok(()),
         };
         if held.covers(&admin_roles(state, realm.org_id, user_id).await?) {
@@ -466,15 +469,26 @@ impl Admin {
     }
 
     /// Refuse to change a client, or see its secret, when what it can do
-    /// exceeds the caller: its service account holds more, a scope it
-    /// registered administers the organization, or it is an
-    /// agent's.
+    /// exceeds the caller: it is open to all organizations (unless the caller
+    /// is a platform operator), its service account holds more, a scope it
+    /// registered administers the organization, or it is an agent's.
     pub(super) async fn check_client(
         &self,
         state: &HekatekeyState,
         realm: &Realm,
         client: &OAuthClient,
     ) -> KcResult<()> {
+        if !self.operator {
+            let policy = state
+                .provider
+                .oidc
+                .client_policy(&client.client_id)
+                .await
+                .map_err(db("reading a client's policy"))?;
+            if policy.all_organizations {
+                return Err(KcError::forbidden());
+            }
+        }
         let Access::Limited(held) = &self.access else {
             return Ok(());
         };

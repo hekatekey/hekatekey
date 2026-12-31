@@ -1247,21 +1247,35 @@ pub async fn change_password(
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
-    auth.tokens
-        .refresh
-        .revoke_families_for_user(user.user_id, Some(user.session_id))
-        .await
-        .map_err(|e| internal_error("revoking refresh tokens after a password change", e))?;
+    // A federated (directory) session only revokes sessions and refresh
+    // families in its own organization so it never disrupts other orgs.
+    let federated = super::federated::is_federated_session(auth, user.session_id).await?;
+    if federated {
+        auth.tokens
+            .refresh
+            .revoke_families_in_org(
+                user.org_id,
+                Some(user.user_id),
+                FamilyRevocationReason::Revoked,
+            )
+            .await
+            .map_err(|e| internal_error("revoking refresh tokens after a password change", e))?;
+    } else {
+        auth.tokens
+            .refresh
+            .revoke_families_for_user(user.user_id, Some(user.session_id))
+            .await
+            .map_err(|e| internal_error("revoking refresh tokens after a password change", e))?;
+    }
     let sessions = auth
         .sessions
         .list_active_sessions_for_user(user.user_id)
         .await
         .map_err(|e| internal_error("listing sessions after a password change", e))?;
     let mut revoked = 0usize;
-    for session in sessions
-        .iter()
-        .filter(|session| session.session_id != user.session_id)
-    {
+    for session in sessions.iter().filter(|session| {
+        session.session_id != user.session_id && (!federated || session.org_id == user.org_id)
+    }) {
         match auth.sessions.revoke_session(session.session_id).await {
             Ok(()) => {
                 revoked += 1;
@@ -2339,6 +2353,9 @@ pub async fn revoke_api_key(
         .revoke_client(user.org_id, key_id)
         .await
         .map_err(|e| platform("revoking an API key", e))?;
+    auth.oauth
+        .verified_secrets
+        .remove(&format!("{}_{key_id}", super::API_KEY_PREFIX));
     record_action(
         auth,
         &client,

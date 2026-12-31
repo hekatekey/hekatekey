@@ -406,7 +406,19 @@ fn window<T>(mut items: Vec<T>, pairs: &[(String, String)]) -> KcResult<Vec<T>> 
         items.reverse();
     }
     let first = number(pairs, "first")?.unwrap_or(0);
-    let max = number(pairs, "max")?.unwrap_or(DEFAULT_MAX);
+    let max = match one(pairs, "max") {
+        None => DEFAULT_MAX,
+        Some(raw) => {
+            let n = raw
+                .parse::<i64>()
+                .map_err(|_| KcError::bad_request("Invalid value for max"))?;
+            if n < 0 {
+                super::MAX_PAGE
+            } else {
+                (n as usize).min(super::MAX_PAGE)
+            }
+        }
+    };
     Ok(items.into_iter().skip(first).take(max).collect())
 }
 

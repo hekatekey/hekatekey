@@ -145,7 +145,16 @@ pub async fn pushed_authorization_request(
         Err(e) => return e.into_response(),
     };
     let nonce = state.dpop.fresh_nonce(&config);
-    let result = push(&state, &config, &headers, &uri, &body, certificate).await;
+    let result = push(
+        &state,
+        &client_ctx,
+        &config,
+        &headers,
+        &uri,
+        &body,
+        certificate,
+    )
+    .await;
     let mut response = match result {
         Ok(created) => {
             let mut response = (StatusCode::CREATED, Json(created)).into_response();
@@ -160,6 +169,7 @@ pub async fn pushed_authorization_request(
 
 async fn push(
     state: &HekatekeyState,
+    client_ctx: &ClientContext,
     config: &crate::auth::token_routes::TokenConfig,
     headers: &HeaderMap,
     uri: &Uri,
@@ -216,7 +226,8 @@ async fn push(
         get("client_assertion"),
     )
     .map_err(client_auth_error)?
-    .with_certificate(certificate.0.clone());
+    .with_certificate(certificate.0.clone())
+    .with_client_context(client_ctx.clone());
     if credentials.is_empty() {
         return Err(OAuthError::invalid_client(false));
     }

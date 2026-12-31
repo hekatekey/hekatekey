@@ -162,14 +162,22 @@ pub fn validate_document(
             "it must list redirect_uris".into(),
         ));
     }
-    // Only public clients or private_key_jwt, whatever the deployment's
-    // registration policy allows otherwise.
+    // Intersect the deployment's allowed auth methods with what a metadata
+    // document may use (`none`, `private_key_jwt`), and preserve
+    // `allow_public_clients` so FAPI and strict policies cannot be bypassed.
+    let auth_methods = policy
+        .auth_methods
+        .iter()
+        .copied()
+        .filter(|m| {
+            matches!(
+                m,
+                TokenEndpointAuthMethod::None | TokenEndpointAuthMethod::PrivateKeyJwt
+            )
+        })
+        .collect();
     let policy = RegistrationPolicy {
-        auth_methods: vec![
-            TokenEndpointAuthMethod::None,
-            TokenEndpointAuthMethod::PrivateKeyJwt,
-        ],
-        allow_public_clients: true,
+        auth_methods,
         ..policy.clone()
     };
     let metadata = validate_metadata(metadata, &policy).map_err(invalid)?;
@@ -413,6 +421,37 @@ mod tests {
         let client = validated(id, d).unwrap();
         assert_eq!(client.auth_method(), TokenEndpointAuthMethod::PrivateKeyJwt);
         assert!(client.inline_jwks().is_some());
+    }
+
+    #[test]
+    fn validate_document_preserves_allow_public_clients_and_auth_methods() {
+        let id = "https://app.example.com/client.json";
+        let url = parse_client_id_url(id).unwrap();
+
+        // When the deployment policy forbids public clients (e.g. FAPI 2.0),
+        // a metadata document defaulting to `none` MUST be rejected.
+        let strict_no_public = RegistrationPolicy {
+            allow_public_clients: false,
+            auth_methods: vec![TokenEndpointAuthMethod::PrivateKeyJwt],
+            ..RegistrationPolicy::default()
+        };
+        assert!(validate_document(&url, &doc(id), &strict_no_public, Utc::now()).is_err());
+
+        // `private_key_jwt` remains allowed when permitted by policy.
+        let mut pkey_doc = doc(id);
+        pkey_doc["token_endpoint_auth_method"] = json!("private_key_jwt");
+        pkey_doc["jwks"] = json!({"keys": [{"kty": "EC", "crv": "P-256",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]});
+        assert!(validate_document(&url, &pkey_doc, &strict_no_public, Utc::now()).is_ok());
+
+        // When policy excludes `private_key_jwt`, a document using it MUST be rejected.
+        let no_pkey = RegistrationPolicy {
+            auth_methods: vec![TokenEndpointAuthMethod::None],
+            ..RegistrationPolicy::default()
+        };
+        assert!(validate_document(&url, &pkey_doc, &no_pkey, Utc::now()).is_err());
+        assert!(validate_document(&url, &doc(id), &no_pkey, Utc::now()).is_ok());
     }
 
     // req: cimd-4.2-a

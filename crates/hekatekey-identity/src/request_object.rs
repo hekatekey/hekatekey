@@ -77,6 +77,19 @@ impl JarError {
             JarError::RequestUriNotSupported => "the request_uri parameter is not supported".into(),
         }
     }
+
+    /// Whether this error indicates that a cached remote JWKS may be stale
+    /// (unknown `kid` or signature verification failure) and a throttled
+    /// key refetch is justified.
+    pub fn is_key_mismatch(&self) -> bool {
+        match self {
+            JarError::InvalidRequestObject(description) => {
+                description == &JwsError::NoMatchingKey.to_string()
+                    || description == &JwsError::BadSignature.to_string()
+            }
+            _ => false,
+        }
+    }
 }
 
 /// How an authorization request carries its request object.

@@ -3841,7 +3841,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Replace every backup code with a new set, shown only here. Needs the\ncurrent password or a current code.",
+        "summary": "Replace every backup code with a new set, shown only here. Requires a\ncurrent TOTP code or unused backup code (not a password alone).",
         "operationId": "regenerate_backup_codes",
         "requestBody": {
           "content": {
@@ -3865,7 +3865,7 @@
             }
           },
           "400": {
-            "description": "MFA is off, or neither a password nor a code was given",
+            "description": "MFA is off, or a current TOTP or backup code was not given",
             "content": {
               "application/json": {
                 "schema": {
@@ -3875,7 +3875,7 @@
             }
           },
           "401": {
-            "description": "Wrong password or code",
+            "description": "Wrong code",
             "content": {
               "application/json": {
                 "schema": {
@@ -3993,7 +3993,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Turn MFA off. Needs the current password or a current code.",
+        "summary": "Turn MFA off. When MFA is active, requires a current TOTP code or unused\nbackup code (not a password alone).",
         "operationId": "disable_mfa",
         "requestBody": {
           "content": {
@@ -4010,7 +4010,7 @@
             "description": "MFA is off; the secret and backup codes are deleted"
           },
           "400": {
-            "description": "Neither a password nor a code was given",
+            "description": "A current TOTP or backup code is required when MFA is active",
             "content": {
               "application/json": {
                 "schema": {

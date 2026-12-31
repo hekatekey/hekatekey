@@ -1449,8 +1449,9 @@ async fn an_agent_limited_to_resources_names_one() {
     world.db.cleanup().await;
 }
 
-/// The default sender reaches a private client only when its host is
-/// allowed and its certificate authority trusted by the operator.
+/// A private notification endpoint is rejected at registration time unless its
+/// host is explicitly allowed by the operator, and once allowed (with its CA
+/// trusted) notifications are delivered while cloud metadata IPs stay blocked.
 #[tokio::test]
 async fn private_notification_endpoints_need_the_operator() {
     let receiver = TestHttps::start().await;
@@ -1464,6 +1465,33 @@ async fn private_notification_endpoints_need_the_operator() {
         let Some(world) = world(label, json!({}), reaching).await else {
             return;
         };
+        if !allowed {
+            let (status, _, body) = call(
+                world
+                    .user
+                    .api
+                    .post(
+                        world
+                            .app
+                            .url(&format!("/admin/organizations/{}/clients", world.user.org)),
+                    )
+                    .json(&json!({
+                        "client_name": "Checkout Terminal",
+                        "client_uri": "https://pos.example.test",
+                        "grant_types": [CIBA_GRANT],
+                        "response_types": [],
+                        "backchannel_token_delivery_mode": "ping",
+                        "scope": "openid profile reports:read",
+                        "backchannel_client_notification_endpoint": receiver.url("/cb"),
+                    })),
+            )
+            .await;
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(body["error"], "invalid_client_metadata", "{body}");
+            assert!(receiver.requests("/cb").is_empty());
+            world.db.cleanup().await;
+            continue;
+        }
         let client = ciba_client(
             &world,
             "ping",
@@ -1490,11 +1518,32 @@ async fn private_notification_endpoints_need_the_operator() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(
+        assert!(
             receiver.requests("/cb").len() > before,
-            allowed,
-            "allowed: {allowed}"
+            "allowed private notification endpoint must receive callback"
         );
+        // Cloud metadata endpoints stay blocked even when `localhost` is allowed.
+        let (status, _, body) = call(
+            world
+                .user
+                .api
+                .post(world.app.url(&format!(
+                    "/admin/organizations/{}/clients",
+                    world.user.org
+                )))
+                .json(&json!({
+                    "client_name": "Metadata Terminal",
+                    "client_uri": "https://pos.example.test",
+                    "grant_types": [CIBA_GRANT],
+                    "response_types": [],
+                    "backchannel_token_delivery_mode": "ping",
+                    "scope": "openid",
+                    "backchannel_client_notification_endpoint": "https://169.254.169.254/latest/meta-data/",
+                })),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"], "invalid_client_metadata", "{body}");
         world.db.cleanup().await;
     }
 }

@@ -200,14 +200,15 @@ async fn a_proxy_is_no_way_around_the_address_check() {
     assert_eq!(proxy.heads().len(), 2);
 }
 
-/// `private_key_jwt` with a `jwks_uri` on the private network: the client's
-/// owner registers it, only the operator can make it reachable.
+/// `private_key_jwt` with a `jwks_uri` on the private network: rejected at
+/// registration time unless the operator allows that private host, while cloud
+/// metadata endpoints remain rejected even when a private host is allowed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_jwks_uri_works_only_when_the_operator_allows_it() {
     const ISSUER: &str = "https://issuer.example.test";
-    for (label, private_hosts, expected) in [
-        ("outbound_jwks_ok", vec!["localhost"], 200),
-        ("outbound_jwks_no", vec!["other.corp"], 401),
+    for (label, private_hosts, allowed) in [
+        ("outbound_jwks_ok", vec!["localhost"], true),
+        ("outbound_jwks_no", vec!["other.corp"], false),
     ] {
         let Some(db) = database(label).await else {
             return;
@@ -239,7 +240,7 @@ async fn a_private_jwks_uri_works_only_when_the_operator_allows_it() {
             .await
             .unwrap();
         let org = me["organization"]["organizationId"].as_str().unwrap();
-        let created: Value = owner
+        let register_resp = owner
             .post(app.url(&format!("/admin/organizations/{org}/clients")))
             .json(&json!({
                 "grant_types": ["client_credentials"], "response_types": [],
@@ -248,10 +249,17 @@ async fn a_private_jwks_uri_works_only_when_the_operator_allows_it() {
             }))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        let reg_status = register_resp.status().as_u16();
+        let created: Value = register_resp.json().await.unwrap();
+        if !allowed {
+            assert_eq!(reg_status, 400, "{label}: {created}");
+            assert_eq!(created["error"], "invalid_client_metadata", "{created}");
+            assert_eq!(web.hits("/jwks"), 0);
+            db.cleanup().await;
+            continue;
+        }
+        assert_eq!(reg_status, 201, "{label}: {created}");
         let client_id = created["clientId"].as_str().expect("a client");
         let now = Utc::now().timestamp();
         let assertion = key
@@ -276,8 +284,31 @@ async fn a_private_jwks_uri_works_only_when_the_operator_allows_it() {
             .unwrap();
         let status = response.status().as_u16();
         let body = response.text().await.unwrap();
-        assert_eq!(status, expected, "{label}: {body}");
-        assert_eq!(web.hits("/jwks"), usize::from(expected == 200));
+        assert_eq!(status, 200, "{label}: {body}");
+        assert_eq!(web.hits("/jwks"), 1);
+
+        // Cloud metadata endpoints stay blocked even when `localhost` is allowed.
+        for metadata_url in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://168.63.129.16/metadata",
+        ] {
+            let blocked = owner
+                .post(app.url(&format!("/admin/organizations/{org}/clients")))
+                .json(&json!({
+                    "grant_types": ["client_credentials"], "response_types": [],
+                    "scope": "reports:read", "token_endpoint_auth_method": "private_key_jwt",
+                    "jwks_uri": metadata_url,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                blocked.status().as_u16(),
+                400,
+                "metadata URL {metadata_url} must always be rejected"
+            );
+        }
         db.cleanup().await;
     }
 }

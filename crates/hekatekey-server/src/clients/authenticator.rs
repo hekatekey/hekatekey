@@ -49,7 +49,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, StatusCode};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::cimd::is_metadata_document_client_id;
@@ -65,9 +65,11 @@ use hekatekey_identity::mtls::{
 use hekatekey_identity::oauth_client::{
     looks_like_client_id, ClientSource, OAuthClient, TokenEndpointAuthMethod,
 };
+use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 
 use super::{lookup_client_with_secret_hash, ClientLookupError};
+use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{form_decode, token_config};
 use crate::state::HekatekeyState;
 
@@ -99,6 +101,9 @@ pub struct PresentedCredentials {
     /// credential of the mTLS methods, and what certificate-bound tokens
     /// are bound to.
     pub certificate: Option<Arc<ClientCertificate>>,
+    /// The caller's network context (resolved client IP and User-Agent) for
+    /// per-IP / per-client Argon2id rate limiting on uncached secret checks.
+    pub client_context: Option<ClientContext>,
 }
 
 impl std::fmt::Debug for PresentedCredentials {
@@ -117,6 +122,13 @@ pub enum ClientAuthError {
     /// `invalid_client` (401). `basic`: the client tried HTTP Basic, so the
     /// response carries a `Basic` challenge (RFC 6749 §5.2).
     InvalidClient { description: String, basic: bool },
+    /// `too_many_requests` (429) or `temporarily_unavailable` (503) when
+    /// uncached client-secret verification exceeds the rate limit.
+    RateLimited {
+        status: StatusCode,
+        description: String,
+        headers: HeaderMap,
+    },
     /// The server could not decide (500, or 503 while sealed).
     Server { description: String, sealed: bool },
 }
@@ -233,12 +245,19 @@ impl PresentedCredentials {
             client_assertion_type: client_assertion_type.map(str::to_string),
             client_assertion: client_assertion.map(str::to_string),
             certificate: None,
+            client_context: None,
         })
     }
 
     /// These credentials with the request's TLS client certificate.
     pub fn with_certificate(mut self, certificate: Option<Arc<ClientCertificate>>) -> Self {
         self.certificate = certificate;
+        self
+    }
+
+    /// These credentials with the caller's resolved [`ClientContext`].
+    pub fn with_client_context(mut self, context: ClientContext) -> Self {
+        self.client_context = Some(context);
         self
     }
 
@@ -277,8 +296,14 @@ impl PresentedCredentials {
 }
 
 /// HTTP Basic client credentials, form-decoded. `None` without a Basic
-/// `Authorization` header.
+/// `Authorization` header. Multiple `Authorization` headers are refused
+/// (`invalid_request`) to prevent header smuggling / parser disagreement.
 fn basic(headers: &HeaderMap) -> Result<Option<(String, String)>, ClientAuthError> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(ClientAuthError::InvalidRequest(
+            "multiple Authorization headers are not allowed".into(),
+        ));
+    }
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return Ok(None);
     };
@@ -313,24 +338,76 @@ async fn verify_secret(stored: Option<String>, presented: &str) -> Result<bool, 
         &UNKNOWN_CLIENT_HASH,
     )
     .await
-    .map_err(|e| ClientAuthError::server("client secret verification", e))
+    .map_err(|e| {
+        if crate::auth::argon2_pool::is_overloaded(&e) {
+            ClientAuthError::Server {
+                description: "temporarily unavailable; try again".into(),
+                sealed: true,
+            }
+        } else {
+            ClientAuthError::server("client secret verification", e)
+        }
+    })
+}
+
+/// Enforce per-IP and per-client rate limits BEFORE invoking Argon2id on an
+/// uncached client-secret verification (cached valid secrets bypass Argon2id
+/// and are never throttled here). Uses the deployment's credential-guessing
+/// `rateLimit` policy (default 30/300s) per source IP and `2x` per `client_id`.
+async fn enforce_secret_rate_limit(
+    state: &HekatekeyState,
+    client_id: &str,
+    client_ctx: Option<&ClientContext>,
+) -> Result<(), ClientAuthError> {
+    let settings = state
+        .global_settings()
+        .await
+        .map_err(|e| ClientAuthError::server("loading settings", e.message().to_string()))?;
+    let ip_policy = settings.hardening.rate_limit;
+    let fallback = ClientContext::default();
+    let ctx = client_ctx.unwrap_or(&fallback);
+    let ip_bucket = login_hardening::rate_limit_bucket(ctx.ip);
+    let to_err = |over: login_hardening::OverLimit| ClientAuthError::RateLimited {
+        status: over.status,
+        description: match over.status {
+            StatusCode::SERVICE_UNAVAILABLE => "temporarily unavailable; try again".into(),
+            _ => over.message.into(),
+        },
+        headers: over.headers,
+    };
+    login_hardening::count_request(state, "client-secret", &ip_bucket, ctx, ip_policy)
+        .await
+        .map_err(to_err)?;
+    let client_policy = RateLimitPolicy {
+        max_requests: ip_policy.max_requests.saturating_mul(2),
+        window: ip_policy.window,
+    };
+    login_hardening::count_request(state, "client-secret-id", client_id, ctx, client_policy)
+        .await
+        .map_err(to_err)?;
+    Ok(())
 }
 
 /// [`verify_secret`] for a known client, skipping Argon2id when this exact
 /// secret recently verified against this exact stored hash (see
-/// `super::secret_cache`).
+/// `super::secret_cache`). Never evicts a valid entry on a wrong secret;
+/// only evicts when `stored` is `None` or has changed. Rate-limits uncached
+/// Argon2id checks before touching the blocking pool.
 async fn verify_client_secret(
     state: &HekatekeyState,
     client_id: &str,
     stored: Option<String>,
     presented: &str,
+    client_ctx: Option<&ClientContext>,
 ) -> Result<bool, ClientAuthError> {
     let cache = &state.oauth.verified_secrets;
+    cache.remove_if_hash_changed(client_id, stored.as_deref());
     if let Some(hash) = stored.as_deref() {
         if !presented.is_empty() && cache.contains(client_id, hash, presented) {
             return Ok(true);
         }
     }
+    enforce_secret_rate_limit(state, client_id, client_ctx).await?;
     let hash = stored.clone();
     let verified = verify_secret(stored, presented).await?;
     if let Some(hash) = hash.filter(|_| verified && !presented.is_empty()) {
@@ -434,6 +511,8 @@ pub async fn authenticate(
                 .as_deref()
                 .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()))
             {
+                enforce_secret_rate_limit(state, &client_id, credentials.client_context.as_ref())
+                    .await?;
                 let _ = verify_secret(None, secret).await?;
             }
             return Err(ClientAuthError::client(
@@ -442,11 +521,24 @@ pub async fn authenticate(
             ));
         }
     };
+    let presented_secret = credentials
+        .client_secret
+        .as_deref()
+        .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()));
     if let Some(org_id) = client.org_id {
         let blocked = crate::auth::admin_routes::access_blocked(state, None, org_id)
             .await
             .map_err(|e| ClientAuthError::server("checking access", e.message().to_string()))?;
         if blocked {
+            if let Some(secret) = presented_secret {
+                enforce_secret_rate_limit(
+                    state,
+                    &client.client_id,
+                    credentials.client_context.as_ref(),
+                )
+                .await?;
+                let _ = verify_secret(None, secret).await?;
+            }
             return Err(ClientAuthError::client(
                 "client authentication failed",
                 via_basic,
@@ -477,8 +569,20 @@ pub async fn authenticate(
         other => other == registered,
     };
     if !method_matches {
+        // Burn dummy Argon2id work when a secret was presented and return a
+        // uniform failure message so callers cannot distinguish unknown
+        // clients from clients registered with a different auth method.
+        if let Some(secret) = presented_secret {
+            enforce_secret_rate_limit(
+                state,
+                &client.client_id,
+                credentials.client_context.as_ref(),
+            )
+            .await?;
+            let _ = verify_secret(None, secret).await?;
+        }
         return Err(ClientAuthError::client(
-            format!("this client must authenticate with {}", registered.as_str()),
+            "client authentication failed",
             via_basic,
         ));
     }
@@ -504,8 +608,14 @@ pub async fn authenticate(
                 .as_deref()
                 .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()))
                 .unwrap_or_default();
-            let verified =
-                verify_client_secret(state, &client.client_id, stored_secret_hash, secret).await?;
+            let verified = verify_client_secret(
+                state,
+                &client.client_id,
+                stored_secret_hash,
+                secret,
+                credentials.client_context.as_ref(),
+            )
+            .await?;
             if !verified || secret.is_empty() {
                 return Err(ClientAuthError::client(
                     "client authentication failed",

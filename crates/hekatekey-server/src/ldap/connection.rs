@@ -152,7 +152,7 @@ impl Connection {
         let host = server.host.trim_end_matches('.').to_string();
         let name = ServerName::try_from(host)
             .map_err(|_| DirectoryError::Tls("the host name cannot be verified".into()))?;
-        let handshake = outbound.connector().connect(name, stream);
+        let handshake = Box::pin(outbound.connector().connect(name, stream));
         match tokio::time::timeout(timeout, handshake).await {
             Err(_) => Err(DirectoryError::Timeout),
             Ok(Ok(tls)) => Ok(Box::new(tls)),
