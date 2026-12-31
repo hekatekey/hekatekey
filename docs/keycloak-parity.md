@@ -29,10 +29,10 @@ working client flow cannot hide a missing server or embedded-console feature.
 | [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 65 | 28 | 65 | 64 | 2 | 43 | 84 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 49 | 9 | 109 | 55 | 19 | 76 | 69 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 31 | 17 | 57 | 72 | 18 | 76 | 35 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 33 | 21 | 63 | 67 | 17 | 42 | 71 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 36 | 21 | 63 | 64 | 12 | 44 | 71 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 30 | 12 | 34 | 47 | 9 | 40 | 32 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 72 | 67 | 3 | 81 | 55 |
-| **Total** | 1119 | 222 | 125 | 400 | 372 | 68 | 358 | 346 |
+| **Total** | 1119 | 225 | 125 | 400 | 369 | 63 | 360 | 346 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,

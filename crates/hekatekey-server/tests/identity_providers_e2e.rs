@@ -1580,7 +1580,7 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
     assert_eq!(created.status, 201, "{}", created.text);
     assert_eq!(
         created.header("hekatekey-without-effect").as_deref(),
-        Some("firstBrokerLoginFlowAlias, config.guiOrder, config.syncMode")
+        Some("firstBrokerLoginFlowAlias, config.guiOrder")
     );
 
     // A server without an issuer is known by its address.

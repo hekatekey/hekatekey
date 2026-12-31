@@ -784,6 +784,7 @@ pub struct ImportPlan {
     pub service_accounts: Vec<PlannedServiceAccount>,
     pub identity_providers: Vec<NewIdentityProvider>,
     pub saml_identity_providers: Vec<NewSamlIdentityProvider>,
+    pub identity_provider_mappers: Vec<Value>,
     pub findings: Vec<Finding>,
 }
 
@@ -956,6 +957,7 @@ pub fn plan_import(
         user_profile: None,
         identity_providers: Vec::new(),
         saml_identity_providers: Vec::new(),
+        identity_provider_mappers: Vec::new(),
         roles,
         groups,
         client_scopes,

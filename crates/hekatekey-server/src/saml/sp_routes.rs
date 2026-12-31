@@ -15,7 +15,6 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     validate_return_to, AccountResolutionPolicy, ProviderVersion, VerifiedUpstreamIdentity,
 };
-use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::saml::idp::{post_binding_csp, render_post_binding_html};
 use hekatekey_identity::saml::metadata::generate_sp_metadata;
 use hekatekey_identity::saml::models::{
@@ -467,24 +466,21 @@ async fn accept(
     )
     .await?;
     let user_id = resolved.user_id;
-    if resolved.provisioned
-        && (identity.display_name.is_some()
-            || assertion.given_name.is_some()
-            || assertion.surname.is_some())
-    {
-        let profile = UserProfile {
-            name: identity.display_name.clone(),
-            given_name: assertion.given_name.clone(),
-            family_name: assertion.surname.clone(),
-            ..UserProfile::default()
-        };
-        state
-            .provider
-            .oidc
-            .set_user_profile(user_id, &profile)
-            .await
-            .map_err(|e| internal_error("storing a provisioned user's profile", e))?;
-    }
+    let first_login = resolved.how != "existing_link";
+    crate::broker::mappers::apply_saml(
+        state,
+        ctx,
+        crate::broker::mappers::Context {
+            org_id,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            sync_mode: provider.settings.sync_mode,
+            user_id,
+            first_login,
+        },
+        &assertion,
+    )
+    .await?;
 
     // 6. The groups the provider decides about.
     group_sync::apply(state, ctx, provider, user_id, &assertion.groups).await?;

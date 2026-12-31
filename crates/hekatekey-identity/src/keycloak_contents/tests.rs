@@ -100,6 +100,7 @@ fn every_collection_is_read_or_refused() {
         "defaultOptionalClientScopes",
         "groups",
         "identityProviders",
+        "identityProviderMappers",
         "roles",
         "scopeMappings",
         "clientScopeMappings",
@@ -138,10 +139,6 @@ fn each_unsupported_part_is_named_without_its_value() {
             json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
                 "firstBrokerLoginFlowAlias": "hidden" }] }),
             "a flow of its own",
-        ),
-        (
-            json!({ "identityProviderMappers": [{ "name": "hidden" }] }),
-            "identityProviderMappers",
         ),
         (json!({ "defaultGroups": ["/hidden"] }), "defaultGroups"),
         (
@@ -267,8 +264,7 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
     let up = "identityProviders up";
     let secret = format!("{up}: clientSecret (masked: set it again)");
     let pkce = format!("{up}: config.pkceEnabled");
-    let mode = format!("{up}: config.syncMode");
-    assert_eq!(told, [secret, pkce, mode]);
+    assert_eq!(told, [secret, pkce]);
 
     // What SAML has no place for, and what nobody knows the effect of.
     let saml = json!({ "alias": "corp", "providerId": "saml", "storeToken": true,
@@ -278,10 +274,9 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
         .unwrap();
     let corp = "identityProviders corp";
     let signature = format!("{corp}: config.validateSignature");
-    let mode = format!("{corp}: config.syncMode");
     let told = contents.left_out.told();
     let token = format!("{corp}: storeToken");
-    assert_eq!(told, [mode, signature, token]);
+    assert_eq!(told, [signature, token]);
     let refused = refused(
         json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
         "config": { "clientId": "x", "somethingNew": "hidden" } }] }),
@@ -577,6 +572,7 @@ mod partial_import {
                 email: Some("ada@example.test".into()),
             }],
             providers: [("hub".to_string(), ID(11))].into(),
+            provider_mappers: BTreeMap::new(),
         }
     }
 
@@ -722,8 +718,14 @@ mod partial_import {
         for left_out in ["clients.account", "roles.account", "verifyEmail"] {
             assert!(partial.contents.left_out.contains(left_out), "{left_out}");
         }
-        let mappers = json!({ "identityProviderMappers": [{ "name": "x" }] });
-        assert!(!refused(mappers).unsupported.is_empty());
+        let bad_mapper = json!({
+            "identityProviderMappers": [{
+                "name": "x",
+                "identityProviderAlias": "missing-idp",
+                "identityProviderMapper": "oidc-role-idp-mapper",
+            }]
+        });
+        assert!(!refused(bad_mapper).invalid.is_empty());
         let nowhere = json!({ "roles": { "client": { "nowhere": [{ "name": "x" }] } } });
         assert!(!refused(nowhere).invalid.is_empty());
     }

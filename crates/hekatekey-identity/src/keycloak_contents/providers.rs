@@ -2,6 +2,7 @@
 //! route; here is what that mapping has no place for.
 
 use super::*;
+use crate::idp_mapper;
 use crate::keycloak_representation::identity_provider::{self, MASKED_SECRET};
 
 const KNOWN: [&str; 9] = [
@@ -34,7 +35,7 @@ const NOT_OF_SAML: [&str; 4] = [
 const FIRST_LOGIN: &str = "first broker login";
 
 /// `config` of a SAML provider.
-const SAML: [&str; 10] = [
+const SAML: [&str; 11] = [
     "idpEntityId",
     "singleSignOnServiceUrl",
     "signingCertificate",
@@ -45,11 +46,12 @@ const SAML: [&str; 10] = [
     "principalAttribute",
     "metadataDescriptorUrl",
     "useMetadataDescriptorUrl",
+    "syncMode",
 ];
 
 /// Keycloak's settings without effect here that let nobody in who would not
 /// be there. Any other setting is refused.
-const REPORTED: [&str; 36] = [
+const REPORTED: [&str; 35] = [
     "acceptsPromptNoneForwardFromClient",
     "addExtensionsElementWithKeyInfo",
     "allowCreate",
@@ -80,7 +82,6 @@ const REPORTED: [&str; 36] = [
     "signatureAlgorithm",
     "signSpMetadata",
     "singleLogoutServiceUrl",
-    "syncMode",
     "tokenIntrospectionUrl",
     "uiLocales",
     "useJwksUrl",
@@ -191,11 +192,106 @@ impl Reader<'_> {
             for message in found.left_out {
                 self.left_out(format!("{subject}: {message}"));
             }
-            self.providers.insert(alias.to_lowercase());
+            let lower = alias.to_lowercase();
+            self.providers.insert(lower.clone());
+            self.provider_aliases.insert(lower, alias.to_string());
             self.contents.identity_providers.push(NewProvider {
                 alias: alias.to_string(),
                 representation: body.clone(),
             });
+        }
+    }
+
+    pub(super) fn identity_provider_mappers(&mut self) {
+        const MAPPER_KNOWN: [&str; 5] = [
+            "id",
+            "name",
+            "identityProviderAlias",
+            "identityProviderMapper",
+            "config",
+        ];
+        let mut seen = BTreeSet::new();
+        for body in self.list(self.body, "identityProviderMappers") {
+            let name = string(body, "name").map(str::trim).unwrap_or_default();
+            let alias = string(body, "identityProviderAlias")
+                .map(str::trim)
+                .unwrap_or_default();
+            let kind = string(body, "identityProviderMapper")
+                .map(str::trim)
+                .unwrap_or_default();
+            let subject = if name.is_empty() {
+                "identityProviderMappers".to_string()
+            } else {
+                format!("identityProviderMappers {name}")
+            };
+            if name.is_empty() || name.len() > idp_mapper::MAX_NAME_LEN {
+                self.refused.invalid(
+                    &subject,
+                    &format!("name must be 1 to {} characters", idp_mapper::MAX_NAME_LEN),
+                );
+                continue;
+            }
+            if alias.is_empty() {
+                self.refused
+                    .invalid(&subject, "identityProviderAlias is required");
+                continue;
+            }
+            let alias_lower = alias.to_lowercase();
+            if !self.providers.contains(&alias_lower) {
+                self.refused
+                    .invalid(&subject, "identityProviderAlias names no provider");
+                continue;
+            }
+            if kind.is_empty() || !idp_mapper::is_known_kind(kind) {
+                self.refused
+                    .invalid(&subject, "unknown identityProviderMapper type");
+                continue;
+            }
+            for field in body.keys() {
+                if !MAPPER_KNOWN.contains(&field.as_str()) {
+                    self.refused.invalid(
+                        &subject,
+                        &format!(
+                            "Unrecognized field (class IdentityProviderMapperRepresentation): {field}"
+                        ),
+                    );
+                }
+            }
+            let config = match idp_mapper::validate_config(body.get("config")) {
+                Ok(config) => config,
+                Err(message) => {
+                    self.refused.invalid(&subject, &message);
+                    continue;
+                }
+            };
+            if !seen.insert((alias_lower.clone(), name.to_string())) {
+                self.refused.conflict(&subject, "named twice for provider");
+                continue;
+            }
+            if self.contents.identity_provider_mappers.len() >= idp_mapper::MAX_MAPPERS {
+                self.refused.invalid(
+                    "identityProviderMappers",
+                    "too many identity provider mappers",
+                );
+                break;
+            }
+            let canonical_alias = self
+                .provider_aliases
+                .get(&alias_lower)
+                .cloned()
+                .unwrap_or_else(|| alias.to_string());
+            let id = string(body, "id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && id.len() <= idp_mapper::MAX_NAME_LEN)
+                .map(str::to_string)
+                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            self.contents.identity_provider_mappers.push(json!({
+                "id": id,
+                "name": name,
+                "identityProviderAlias": canonical_alias,
+                "identityProviderMapper": kind,
+                "config": config,
+            }));
         }
     }
 }

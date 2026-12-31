@@ -839,6 +839,11 @@ pub(super) async fn create(
             .map_err(|e| KcError::internal("writing organization settings", e))?
     };
     let enabled = body.get("enabled") != Some(&Value::Bool(false));
+    let mut document = kept_document(json!({}), &body);
+    if !plan.identity_provider_mappers.is_empty() {
+        document[hekatekey_identity::idp_mapper::REALM_DOC_FIELD] =
+            Value::Array(plan.identity_provider_mappers.clone());
+    }
     let plan = ImportPlan {
         display_name: display_name.clone(),
         ..plan
@@ -850,7 +855,7 @@ pub(super) async fn create(
         mail_server: mail.flatten(),
         tokens_not_before: not_before.flatten(),
         enabled,
-        document: kept_document(json!({}), &body),
+        document,
     };
     let location = format!("/admin/realms/{name}");
     let new = NewContents {

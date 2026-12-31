@@ -26,7 +26,7 @@ use crate::{HekatekeyState, Principal};
 
 /// Every group of the organization with its path (`/parent/child`), in
 /// path order.
-pub(super) async fn group_paths(
+pub(crate) async fn group_paths(
     state: &HekatekeyState,
     org_id: Uuid,
 ) -> KcResult<Vec<(String, Group)>> {

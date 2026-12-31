@@ -25,6 +25,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     IdentityProvider, NewIdentityProvider, ProviderPreset, UpdateIdentityProvider,
 };
+use hekatekey_identity::idp_mapper::SyncMode;
 use hekatekey_identity::keycloak_contents::{unmapped, Unmapped};
 use hekatekey_identity::keycloak_representation::identity_provider::{read, representation};
 use hekatekey_identity::keycloak_representation::{string, switch};
@@ -123,6 +124,11 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
     // Keycloak keeps the attribute of a provider that went back to SUBJECT.
     let principal_attribute = cfg_str(config, "principalAttribute")
         .filter(|_| principal_type != SamlPrincipalType::Subject);
+    let sync_mode = match cfg_str(config, "syncMode") {
+        None => SyncMode::Import,
+        Some(raw) => SyncMode::parse(&raw)
+            .ok_or_else(|| KcError::bad_request("config.syncMode: IMPORT, FORCE or LEGACY"))?,
+    };
     Ok(saml::ProviderInput {
         display_name: string(body, "displayName")
             .filter(|name| !name.trim().is_empty())
@@ -143,6 +149,7 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
         principal_attribute,
         metadata_url,
         metadata_certificate_pem: None,
+        sync_mode,
     })
 }
 
@@ -156,6 +163,7 @@ fn saml_representation(p: &SamlIdentityProvider) -> Value {
         "nameIDPolicyFormat": p.name_id_format,
         "wantAssertionsSigned": p.want_assertions_signed.to_string(),
         "validateSignature": "true",
+        "syncMode": p.settings.sync_mode.as_str(),
     });
     let (kind, attribute) = match &p.settings.principal {
         SamlPrincipal::Subject => ("SUBJECT", None),

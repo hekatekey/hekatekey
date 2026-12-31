@@ -9,6 +9,7 @@ use crate::broker::{
     ClaimFilter, ClientAuthMethod, IdentityProvider, ProviderInput, ProviderPreset,
     ProviderSettings,
 };
+use crate::idp_mapper::SyncMode;
 
 /// What Keycloak shows in place of a stored secret.
 pub const MASKED_SECRET: &str = "**********";
@@ -66,7 +67,7 @@ fn switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 4] {
 const UNSUPPORTED: [&str; 3] = ["userIp", "jwtX509HeadersEnabled", "doNotStoreUsers"];
 
 /// The other members of `config` this server reads.
-const CONFIG_KNOWN: [&str; 16] = [
+const CONFIG_KNOWN: [&str; 17] = [
     "issuer",
     "authorizationUrl",
     "tokenUrl",
@@ -82,6 +83,7 @@ const CONFIG_KNOWN: [&str; 16] = [
     "filteredByClaim",
     "claimFilterName",
     "claimFilterValue",
+    "syncMode",
     TOKEN_READERS,
 ];
 
@@ -91,12 +93,11 @@ const SEPARATOR: &str = "##";
 
 /// What this server does whatever `config` says, and the value that says it.
 /// A provider that is sent no PKCE has none of it.
-const CONFIG_IN_FORCE: [(&str, &str); 5] = [
+const CONFIG_IN_FORCE: [(&str, &str); 4] = [
     ("useJwksUrl", "true"),
     ("validateSignature", "true"),
     ("pkceEnabled", "true"),
     ("pkceMethod", "S256"),
-    ("syncMode", "IMPORT"),
 ];
 
 /// The members of an instance this server reads or repeats.
@@ -230,6 +231,11 @@ fn read_settings(
     if let Some(readers) = text(TOKEN_READERS) {
         settings.token_readers = readers.split(SEPARATOR).map(str::to_string).collect();
     }
+    if let Some(raw_sync) = text("syncMode").filter(|s| !s.trim().is_empty()) {
+        settings.sync_mode = SyncMode::parse(raw_sync).ok_or_else(|| {
+            Refusal::invalid("`config.syncMode` must be IMPORT, FORCE, or LEGACY")
+        })?;
+    }
     if let Some(method) = text("clientAuthMethod").filter(|m| !m.is_empty()) {
         let known = ClientAuthMethod::parse(method).ok_or_else(|| {
             Refusal::invalid(match method {
@@ -290,6 +296,7 @@ pub fn representation(p: &IdentityProvider) -> Value {
     set("linkByVerifiedEmail", on_off(p.link_by_verified_email));
 
     let mut settings = p.settings.clone();
+    set("syncMode", settings.sync_mode.as_str());
     set(
         "clientAuthMethod",
         settings.client_auth(p.provider_preset).as_str(),
@@ -469,6 +476,7 @@ mod tests {
             (json!({}), json!({"clientAuthMethod": "private_key_jwt"})),
             (json!({"postBrokerLoginFlowAlias": "otp"}), json!({})),
             (json!({"linkOnly": "maybe"}), json!({})),
+            (json!({}), json!({"syncMode": "BOGUS"})),
         ] {
             let refused = read(&body(top.clone(), config.clone()), None);
             assert!(refused.is_err(), "{top} {config}");
@@ -477,7 +485,8 @@ mod tests {
         let config = json!({"syncMode": "FORCE", "useJwksUrl": true, "hostedDomains": ""});
         let (input, unread) = read(&body(top, config), None).unwrap();
         assert_eq!(input.client_id, "app");
-        assert_eq!(unread, ["organizationId", "config.syncMode"]);
+        assert_eq!(input.settings.sync_mode, SyncMode::Force);
+        assert_eq!(unread, ["organizationId"]);
 
         let config = json!({"pkceEnabled": "true", "pkceMethod": "S256"});
         for (provider, named) in [
