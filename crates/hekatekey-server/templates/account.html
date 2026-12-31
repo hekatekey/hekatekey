@@ -1,0 +1,174 @@
+{% extends "base_builtin.html" %}
+{% block title %}{{ t["account.title"] }}{% endblock %}
+{% block content %}
+<div class="ws-account-header">
+  <h1 class="ws-title">{{ t["account.heading"] }}</h1>
+  <p class="ws-subtitle">{{ t["account.signed_in_as"] }} <strong>{{ account.user_label }}</strong></p>
+  {% if account.referrer %}
+  <p class="ws-note"><a id="account-referrer-link" href="{{ account.referrer.uri }}">{{ t["account.back_to"] }} {{ account.referrer.name }}</a></p>
+  {% endif %}
+</div>
+
+<nav class="ws-account-nav" aria-label="{{ t['account.nav'] }}">
+  <a id="nav-personal-info" class="ws-account-tab{% if account.tab == 'personal-info' %} ws-account-tab-active{% endif %}" href="{{ account.urls.personal_info }}"{% if account.tab == 'personal-info' %} aria-current="page"{% endif %}>{{ t["account.tab.personal_info"] }}</a>
+  <a id="nav-signing-in" class="ws-account-tab{% if account.tab == 'signing-in' %} ws-account-tab-active{% endif %}" href="{{ account.urls.signing_in }}"{% if account.tab == 'signing-in' %} aria-current="page"{% endif %}>{{ t["account.tab.signing_in"] }}</a>
+  <a id="nav-device-activity" class="ws-account-tab{% if account.tab == 'device-activity' %} ws-account-tab-active{% endif %}" href="{{ account.urls.device_activity }}"{% if account.tab == 'device-activity' %} aria-current="page"{% endif %}>{{ t["account.tab.device_activity"] }}</a>
+  <a id="nav-linked-accounts" class="ws-account-tab{% if account.tab == 'linked-accounts' %} ws-account-tab-active{% endif %}" href="{{ account.urls.linked_accounts }}"{% if account.tab == 'linked-accounts' %} aria-current="page"{% endif %}>{{ t["account.tab.linked_accounts"] }}</a>
+</nav>
+
+{% if account.error %}<div class="ws-alert" role="alert" id="account-error">{{ account.error }}</div>{% endif %}
+{% if account.notice %}<div class="ws-notice" role="status" id="account-notice">{{ account.notice }}</div>{% endif %}
+
+{% if account.tab == "personal-info" %}
+<section id="account-personal-info" class="ws-account-section">
+  <h2 class="ws-section">{{ t["account.tab.personal_info"] }}</h2>
+  <form class="ws-form" id="personal-info-form" method="post" action="{{ account.urls.personal_info }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="ws-field">
+      <label class="ws-label" for="username">{{ t["action.username"] }}</label>
+      <input class="ws-input" id="username" name="username" type="text" value="{{ account.profile.username or '' }}"{% if not account.profile.username_editable %} readonly{% endif %}>
+    </div>
+    <div class="ws-field">
+      <label class="ws-label" for="email">{{ t["action.email"] }}</label>
+      <input class="ws-input" id="email" name="email" type="email" required value="{{ account.profile.email or '' }}">
+    </div>
+    <div class="ws-field">
+      <label class="ws-label" for="firstName">{{ t["action.first_name"] }}</label>
+      <input class="ws-input" id="firstName" name="firstName" type="text" required value="{{ account.profile.first_name or '' }}">
+    </div>
+    <div class="ws-field">
+      <label class="ws-label" for="lastName">{{ t["action.last_name"] }}</label>
+      <input class="ws-input" id="lastName" name="lastName" type="text" required value="{{ account.profile.last_name or '' }}">
+    </div>
+    <button class="ws-button" id="personal-info-submit" type="submit">{{ t["account.save"] }}</button>
+  </form>
+</section>
+{% endif %}
+
+{% if account.tab == "signing-in" %}
+<section id="account-signing-in" class="ws-account-section">
+  <h2 class="ws-section">{{ t["account.password.heading"] }}</h2>
+  {% if account.credentials.has_password %}
+  <p class="ws-muted">{{ t["account.password.set"] }}</p>
+  <form class="ws-form" id="password-change-form" method="post" action="{{ account.urls.change_password }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="ws-field">
+      <label class="ws-label" for="currentPassword">{{ t["account.password.current"] }}</label>
+      <input class="ws-input" id="currentPassword" name="currentPassword" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="ws-field">
+      <label class="ws-label" for="newPassword">{{ t["action.password_new"] }}</label>
+      <input class="ws-input" id="newPassword" name="newPassword" type="password" autocomplete="new-password" required>
+    </div>
+    <div class="ws-field">
+      <label class="ws-label" for="confirmPassword">{{ t["action.password_confirm"] }}</label>
+      <input class="ws-input" id="confirmPassword" name="confirmPassword" type="password" autocomplete="new-password" required>
+    </div>
+    <button class="ws-button" id="password-change-submit" type="submit">{{ t["account.password.submit"] }}</button>
+  </form>
+  {% else %}
+  <p class="ws-muted">{{ t["account.password.none"] }}</p>
+  {% endif %}
+
+  <h2 class="ws-section">{{ t["account.totp.heading"] }}</h2>
+  {% if account.credentials.totp_enabled %}
+  <p class="ws-muted" id="totp-status">{{ t["account.totp.enabled"] }}</p>
+  <form class="ws-form" id="totp-disable-form" method="post" action="{{ account.urls.disable_totp }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="ws-field">
+      <label class="ws-label" for="totpCurrentPassword">{{ t["account.password.current"] }}</label>
+      <input class="ws-input" id="totpCurrentPassword" name="currentPassword" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="ws-field">
+      <label class="ws-label" for="totpCode">{{ t["mfa.code"] }}</label>
+      <input class="ws-input ws-input-code" id="totpCode" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    </div>
+    <button class="ws-button ws-button-secondary" id="totp-disable-submit" type="submit">{{ t["account.totp.disable"] }}</button>
+  </form>
+  {% else %}
+  <p class="ws-muted" id="totp-status">{{ t["account.totp.disabled"] }}</p>
+  {% endif %}
+
+  <h2 class="ws-section">{{ t["account.passkeys.heading"] }}</h2>
+  {% if account.credentials.passkeys %}
+  <ul class="ws-account-list" id="passkey-list">
+    {% for pk in account.credentials.passkeys %}
+    <li class="ws-account-row">
+      <div>
+        <strong>{{ pk.label }}</strong>
+        <div class="ws-muted">{{ pk.algorithm }} · {{ pk.created_at }}</div>
+      </div>
+      <form method="post" action="{{ account.urls.delete_passkey }}" class="ws-account-inline-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="credentialId" value="{{ pk.id }}">
+        {% if account.credentials.has_password %}
+        <input class="ws-input" name="currentPassword" type="password" autocomplete="current-password" required aria-label="{{ t['account.password.current'] }}">
+        {% endif %}
+        <button class="ws-button ws-button-secondary" type="submit">{{ t["account.remove"] }}</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="ws-muted">{{ t["account.passkeys.none"] }}</p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if account.tab == "device-activity" %}
+<section id="account-device-activity" class="ws-account-section">
+  <h2 class="ws-section">{{ t["account.tab.device_activity"] }}</h2>
+  <form method="post" action="{{ account.urls.sign_out_all }}" id="sign-out-all-form" class="ws-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="ws-button ws-button-secondary" id="sign-out-all-submit" type="submit">{{ t["account.sessions.sign_out_others"] }}</button>
+  </form>
+  <ul class="ws-account-list" id="session-list">
+    {% for s in account.sessions %}
+    <li class="ws-account-row" data-session-ref="{{ s.id }}">
+      <div>
+        <strong>{{ s.browser }} · {{ s.os }}</strong>{% if s.current %} <span class="ws-badge">{{ t["account.sessions.current"] }}</span>{% endif %}
+        <div class="ws-muted">{{ s.ip_address or "-" }} · {{ s.started }} · {{ s.last_access }}</div>
+      </div>
+      <form method="post" action="{{ account.urls.sign_out_one }}" class="ws-account-inline-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="sessionRef" value="{{ s.id }}">
+        <button class="ws-button ws-button-secondary" type="submit">{{ t["account.sessions.sign_out"] }}</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if account.tab == "linked-accounts" %}
+<section id="account-linked-accounts" class="ws-account-section">
+  <h2 class="ws-section">{{ t["account.tab.linked_accounts"] }}</h2>
+  {% if account.linked_accounts %}
+  <ul class="ws-account-list" id="linked-accounts-list">
+    {% for p in account.linked_accounts %}
+    <li class="ws-account-row" data-provider="{{ p.alias }}">
+      <div>
+        <strong>{{ p.display_name }}</strong>
+        <div class="ws-muted">{% if p.connected %}{{ p.linked_username }}{% else %}{{ t["account.linked.not_connected"] }}{% endif %}</div>
+      </div>
+      {% if p.connected %}
+      <form method="post" action="{{ account.urls.unlink }}" class="ws-account-inline-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="providerAlias" value="{{ p.alias }}">
+        <button class="ws-button ws-button-secondary" type="submit">{{ t["account.linked.unlink"] }}</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="ws-muted">{{ t["account.linked.none"] }}</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<form method="post" action="{{ account.urls.logout }}" id="account-logout-form" class="ws-account-footer-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="ws-button ws-button-secondary" id="account-logout-submit" type="submit">{{ t["account.sign_out"] }}</button>
+</form>
+{% endblock %}

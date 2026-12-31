@@ -1,0 +1,690 @@
+//! End-to-end tests for the hosted Keycloak-compatible Account Console Web UI
+//! (`/realms/{realm}/account`: Personal info, Signing in, Device activity,
+//! Linked accounts, content negotiation, CSRF, referrer validation, and IDOR
+//! protection).
+
+use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::mfa::generate_current_totp_code;
+use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionToken};
+use hekatekey_server::testing::oidc::{Browser, PASSWORD};
+use hekatekey_server::testing::realm::{world, World, REDIRECT};
+use hekatekey_server::testing::Stored as _;
+use reqwest::Method;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+async fn create_member(
+    world: &World,
+    username: &str,
+    email: &str,
+    first: &str,
+    last: &str,
+    with_password: bool,
+) -> String {
+    let mut body = json!({
+        "username": username,
+        "email": email,
+        "firstName": first,
+        "lastName": last,
+        "enabled": true,
+        "emailVerified": true,
+    });
+    if with_password {
+        body["credentials"] = json!([{ "type": "password", "value": PASSWORD }]);
+    }
+    let created = world.admin(Method::POST, "/users", body).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    created
+        .header("location")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn sign_in_realm_browser(world: &World, browser: &Browser, email: &str, password: &str) {
+    let (landing, request) = world.authorize(browser, "openid").await;
+    let landing = browser.login(&landing.page(), email, password).await;
+    assert!(
+        landing.param("code").is_some(),
+        "realm OIDC sign-in failed for {email}"
+    );
+    world.redeem(&landing, &request).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_content_negotiation_login_redirect_csp_and_referrer_validation() {
+    let Some(world) = world("kc_p0_account_console_base").await else {
+        return;
+    };
+    create_member(&world, "ada", "ada@example.com", "Ada", "Lovelace", true).await;
+
+    // 1. JSON content negotiation still hits the Account REST API (401 without Bearer).
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let json_anon = http
+        .get(world.app.url("/realms/acme/account/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_anon.status(), 401);
+
+    // 2. content.json returns the Account Console navigation manifest.
+    let manifest: Value = http
+        .get(world.app.url("/realms/acme/account/content.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = manifest
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "personal-info",
+            "signing-in",
+            "device-activity",
+            "linked-accounts"
+        ]
+    );
+
+    // 3. Unauthenticated HTML request redirects to /realms/acme/account/login.
+    let unauth = http
+        .get(world.app.url("/realms/acme/account/personal-info"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 303);
+    let loc = unauth.headers()["location"].to_str().unwrap();
+    assert!(
+        loc.starts_with("/realms/acme/account/login?return_to="),
+        "{loc}"
+    );
+
+    // 4. Open redirect attempt on return_to is neutralized to /realms/acme/account.
+    let browser = Browser::new(&world.app);
+    let login_page = browser
+        .get("/realms/acme/account/login?return_to=https://evil.example/phish")
+        .await;
+    assert_eq!(login_page.status, 200);
+    assert_eq!(
+        login_page.attr("input[name=return_to]", "value").as_deref(),
+        Some("/realms/acme/account"),
+        "untrusted return_to must be discarded"
+    );
+
+    // Direct Account Console login establishes a realm session and redirects into the console.
+    let csrf = login_page.attr("input[name=csrf]", "value").unwrap();
+    let posted = browser
+        .post_form(
+            "/realms/acme/account/login",
+            &[
+                ("csrf".into(), csrf),
+                ("return_to".into(), "/realms/acme/account/signing-in".into()),
+                ("email".into(), "ada@example.com".into()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    assert_eq!(posted.status, 303, "{}", posted.body);
+    assert_eq!(
+        posted.headers["location"].to_str().unwrap(),
+        "/realms/acme/account/signing-in"
+    );
+    let console = browser.follow(posted).await.page();
+    assert!(console.has("#account-signing-in"), "{}", console.body);
+
+    // Strict CSP & security headers on Account Console HTML pages.
+    let csp = console.headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("script-src 'none'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(console.headers["x-content-type-options"], "nosniff");
+    assert_eq!(console.headers["cache-control"], "no-store");
+
+    // 5. Referrer validation: registered client redirect URI renders link; evil URI is dropped.
+    let valid_ref = browser
+        .get(&format!(
+            "/realms/acme/account?referrer=web&referrer_uri={}",
+            form_urlencoded::byte_serialize(REDIRECT.as_bytes()).collect::<String>()
+        ))
+        .await;
+    assert_eq!(valid_ref.status, 200);
+    assert_eq!(
+        valid_ref.attr("#account-referrer-link", "href").as_deref(),
+        Some(REDIRECT)
+    );
+
+    let evil_ref = browser
+        .get("/realms/acme/account?referrer=web&referrer_uri=https%3A%2F%2Fevil.example%2Fcb")
+        .await;
+    assert_eq!(evil_ref.status, 200);
+    assert!(
+        !evil_ref.has("#account-referrer-link"),
+        "unregistered referrer_uri must never be rendered"
+    );
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_personal_info_csrf_and_username_policy() {
+    let Some(world) = world("kc_p0_account_personal_info").await else {
+        return;
+    };
+    let ada_id = create_member(&world, "ada", "ada@example.com", "Ada", "Lovelace", true).await;
+    let browser = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &browser, "ada@example.com", PASSWORD).await;
+
+    let page = browser.get("/realms/acme/account/personal-info").await;
+    assert_eq!(page.status, 200);
+    assert!(page.has("#account-personal-info"), "{}", page.body);
+    let csrf = page
+        .attr("#personal-info-form input[name=csrf]", "value")
+        .unwrap();
+
+    // Bad CSRF token is rejected with 403 and leaves profile untouched.
+    let bad_csrf = browser
+        .post_form(
+            "/realms/acme/account/personal-info",
+            &[
+                ("csrf".into(), "forged-token".into()),
+                ("username".into(), "ada".into()),
+                ("email".into(), "ada@example.com".into()),
+                ("firstName".into(), "Hacked".into()),
+                ("lastName".into(), "Name".into()),
+            ],
+        )
+        .await;
+    assert_eq!(bad_csrf.status, 403, "{}", bad_csrf.body);
+    assert!(bad_csrf.has("#account-error"), "{}", bad_csrf.body);
+
+    // editUsernameAllowed=false refuses changing username.
+    let readonly_user = browser
+        .post_form(
+            "/realms/acme/account/personal-info",
+            &[
+                ("csrf".into(), csrf.clone()),
+                ("username".into(), "countess".into()),
+                ("email".into(), "ada@example.com".into()),
+                ("firstName".into(), "Ada".into()),
+                ("lastName".into(), "Byron".into()),
+            ],
+        )
+        .await;
+    assert_eq!(readonly_user.status, 400, "{}", readonly_user.body);
+    assert!(
+        readonly_user.has("#account-error"),
+        "{}",
+        readonly_user.body
+    );
+
+    // Valid profile update persists firstName, lastName, and email.
+    let updated = browser
+        .post_form(
+            "/realms/acme/account/personal-info",
+            &[
+                ("csrf".into(), csrf),
+                ("username".into(), "ada".into()),
+                ("email".into(), "ada.byron@example.com".into()),
+                ("firstName".into(), "Augusta".into()),
+                ("lastName".into(), "King".into()),
+            ],
+        )
+        .await;
+    assert_eq!(updated.status, 200, "{}", updated.body);
+    assert!(updated.has("#account-notice"), "{}", updated.body);
+
+    let read = world
+        .admin(Method::GET, &format!("/users/{ada_id}"), Value::Null)
+        .await;
+    assert_eq!(read.status, 200);
+    assert_eq!(read.body["firstName"], "Augusta");
+    assert_eq!(read.body["lastName"], "King");
+    assert_eq!(read.body["email"], "ada.byron@example.com");
+    assert_eq!(read.body["username"], "ada");
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
+    let Some(world) = world("kc_p0_account_signing_in").await else {
+        return;
+    };
+    world.set(json!({ "passwordPolicy": "length(16)" })).await;
+    create_member(
+        &world,
+        "grace",
+        "grace@example.com",
+        "Grace",
+        "Hopper",
+        true,
+    )
+    .await;
+
+    // Start two browser sessions so we verify password change revokes the other session.
+    let browser = Browser::new(&world.app);
+    let other_browser = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &browser, "grace@example.com", PASSWORD).await;
+    sign_in_realm_browser(&world, &other_browser, "grace@example.com", PASSWORD).await;
+
+    let page = browser.get("/realms/acme/account/signing-in").await;
+    assert_eq!(page.status, 200);
+    assert!(page.has("#password-change-form"), "{}", page.body);
+    let csrf = page
+        .attr("#password-change-form input[name=csrf]", "value")
+        .unwrap();
+
+    // Wrong current password is rejected.
+    let wrong_current = browser
+        .post_form(
+            "/realms/acme/account/signing-in/password",
+            &[
+                ("csrf".into(), csrf.clone()),
+                ("currentPassword".into(), "wrong-current-pass".into()),
+                ("newPassword".into(), "new correct horse battery".into()),
+                ("confirmPassword".into(), "new correct horse battery".into()),
+            ],
+        )
+        .await;
+    assert_eq!(wrong_current.status, 400, "{}", wrong_current.body);
+    assert!(
+        wrong_current.has("#account-error"),
+        "{}",
+        wrong_current.body
+    );
+
+    // Weak password violating realm passwordPolicy (length(16)) is rejected.
+    let weak = browser
+        .post_form(
+            "/realms/acme/account/signing-in/password",
+            &[
+                ("csrf".into(), csrf.clone()),
+                ("currentPassword".into(), PASSWORD.into()),
+                ("newPassword".into(), "short12345".into()),
+                ("confirmPassword".into(), "short12345".into()),
+            ],
+        )
+        .await;
+    assert_eq!(weak.status, 400, "{}", weak.body);
+    assert!(weak.has("#account-error"), "{}", weak.body);
+
+    // Valid password update succeeds, rotates current session, and revokes other_browser.
+    let new_password = "brand new horse battery staple";
+    let changed = browser
+        .post_form(
+            "/realms/acme/account/signing-in/password",
+            &[
+                ("csrf".into(), csrf),
+                ("currentPassword".into(), PASSWORD.into()),
+                ("newPassword".into(), new_password.into()),
+                ("confirmPassword".into(), new_password.into()),
+            ],
+        )
+        .await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert!(changed.has("#account-notice"), "{}", changed.body);
+
+    // Other browser's session was revoked (redirected to login).
+    let other_check = other_browser.get("/realms/acme/account/signing-in").await;
+    assert_eq!(other_check.status, 303);
+
+    // Enroll TOTP via API, then verify Account Console requires a valid TOTP code to disable it.
+    let api = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let api_login = api
+        .post(world.app.url("/auth/login"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&json!({ "email": "grace@example.com", "password": new_password }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_login.status(), 200);
+    let enrolled: Value = api
+        .post(world.app.url("/auth/mfa/enroll"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&json!({ "password": new_password }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = enrolled["secret"].as_str().unwrap().to_string();
+    let code = generate_current_totp_code(&secret, chrono::Utc::now()).unwrap();
+    let confirm = api
+        .post(world.app.url("/auth/mfa/confirm"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&json!({ "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm.status(), 200);
+
+    let mfa_page = browser.get("/realms/acme/account/signing-in").await;
+    assert_eq!(mfa_page.status, 200);
+    assert!(mfa_page.has("#totp-disable-form"), "{}", mfa_page.body);
+    let csrf2 = mfa_page
+        .attr("#totp-disable-form input[name=csrf]", "value")
+        .unwrap();
+
+    // Invalid TOTP code refuses disabling TOTP.
+    let bad_totp = browser
+        .post_form(
+            "/realms/acme/account/signing-in/totp/disable",
+            &[
+                ("csrf".into(), csrf2.clone()),
+                ("currentPassword".into(), new_password.into()),
+                ("code".into(), "000000".into()),
+            ],
+        )
+        .await;
+    assert_eq!(bad_totp.status, 400, "{}", bad_totp.body);
+    assert!(bad_totp.has("#account-error"), "{}", bad_totp.body);
+
+    // Valid current password + TOTP code disables TOTP.
+    let next_code =
+        generate_current_totp_code(&secret, chrono::Utc::now() + chrono::Duration::seconds(30))
+            .unwrap();
+    let disabled = browser
+        .post_form(
+            "/realms/acme/account/signing-in/totp/disable",
+            &[
+                ("csrf".into(), csrf2),
+                ("currentPassword".into(), new_password.into()),
+                ("code".into(), next_code),
+            ],
+        )
+        .await;
+    assert_eq!(disabled.status, 200, "{}", disabled.body);
+    assert!(disabled.has("#account-notice"), "{}", disabled.body);
+    assert!(!disabled.has("#totp-disable-form"));
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_device_activity_revokes_own_sessions_and_blocks_cross_user_idor() {
+    let Some(world) = world("kc_p0_account_device_activity").await else {
+        return;
+    };
+    let alice_id: Uuid = create_member(&world, "alice", "alice@example.com", "Alice", "One", true)
+        .await
+        .parse()
+        .unwrap();
+    let bob_id: Uuid = create_member(&world, "bob", "bob@example.com", "Bob", "Two", true)
+        .await
+        .parse()
+        .unwrap();
+
+    let alice_1 = Browser::new(&world.app);
+    let alice_2 = Browser::new(&world.app);
+    let bob_browser = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &alice_1, "alice@example.com", PASSWORD).await;
+    sign_in_realm_browser(&world, &alice_2, "alice@example.com", PASSWORD).await;
+    sign_in_realm_browser(&world, &bob_browser, "bob@example.com", PASSWORD).await;
+
+    let bob_sessions = world
+        .db
+        .storage()
+        .sessions
+        .list_active_sessions_for_user(bob_id)
+        .await
+        .unwrap();
+    assert_eq!(bob_sessions.len(), 1);
+    let bob_sid_ref = session_ref(bob_sessions[0].session_id).to_string();
+
+    let alice_sessions = world
+        .db
+        .storage()
+        .sessions
+        .list_active_sessions_for_user(alice_id)
+        .await
+        .unwrap();
+    assert_eq!(alice_sessions.len(), 2);
+
+    let page = alice_1.get("/realms/acme/account/device-activity").await;
+    assert_eq!(page.status, 200);
+    assert!(page.has("#account-device-activity"), "{}", page.body);
+    let csrf = page
+        .attr("#sign-out-all-form input[name=csrf]", "value")
+        .unwrap();
+
+    // Cross-user IDOR: Alice attempting to revoke Bob's sessionRef MUST fail with 404.
+    let idor = alice_1
+        .post_form(
+            "/realms/acme/account/device-activity/sign-out",
+            &[
+                ("csrf".into(), csrf.clone()),
+                ("sessionRef".into(), bob_sid_ref),
+            ],
+        )
+        .await;
+    assert_eq!(idor.status, 404, "cross-user session revocation must fail");
+    assert!(idor.has("#account-error"), "{}", idor.body);
+    // Bob's session is still active!
+    let bob_page = bob_browser
+        .get("/realms/acme/account/device-activity")
+        .await;
+    assert_eq!(bob_page.status, 200);
+
+    // Alice signs out all other sessions -> alice_2 is revoked while alice_1 stays active.
+    let sign_out_others = alice_1
+        .post_form(
+            "/realms/acme/account/device-activity/sign-out-all",
+            &[("csrf".into(), csrf)],
+        )
+        .await;
+    assert_eq!(sign_out_others.status, 200, "{}", sign_out_others.body);
+    assert!(sign_out_others.has("#account-notice"));
+    assert_eq!(
+        alice_2
+            .get("/realms/acme/account/device-activity")
+            .await
+            .status,
+        303
+    );
+    assert_eq!(
+        alice_1
+            .get("/realms/acme/account/device-activity")
+            .await
+            .status,
+        200
+    );
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_linked_accounts_unlinks_and_blocks_removing_sole_method() {
+    let Some(world) = world("kc_p0_account_linked").await else {
+        return;
+    };
+    let org_id: Uuid = world.owner.org.parse().unwrap();
+    let storage = world.db.storage();
+
+    // Register an enabled OIDC IdP in the realm via the Keycloak Admin API.
+    let created_idp = world
+        .admin(
+            Method::POST,
+            "/identity-provider/instances",
+            json!({
+                "alias": "corp-idp",
+                "displayName": "Corporate IdP",
+                "providerId": "oidc",
+                "enabled": true,
+                "config": {
+                    "clientId": "broker-client",
+                    "clientSecret": "broker-secret",
+                    "issuer": "https://idp.example.test",
+                    "authorizationUrl": "https://idp.example.test/auth",
+                    "tokenUrl": "https://idp.example.test/token",
+                    "jwksUrl": "https://idp.example.test/jwks",
+                },
+            }),
+        )
+        .await;
+    assert_eq!(created_idp.status, 201, "{}", created_idp.text);
+
+    // 1. User WITH a password + linked IdP CAN unlink the IdP.
+    let ada_id: Uuid = create_member(&world, "ada", "ada@example.com", "Ada", "Lovelace", true)
+        .await
+        .parse()
+        .unwrap();
+    let link_ada = world
+        .admin(
+            Method::POST,
+            &format!("/users/{ada_id}/federated-identity/corp-idp"),
+            json!({
+                "identityProvider": "corp-idp",
+                "userId": "ext-ada",
+                "userName": "ada@corp.example",
+            }),
+        )
+        .await;
+    assert_eq!(link_ada.status, 204, "{}", link_ada.text);
+
+    let browser = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &browser, "ada@example.com", PASSWORD).await;
+
+    let linked_page = browser.get("/realms/acme/account/linked-accounts").await;
+    assert_eq!(linked_page.status, 200);
+    assert!(linked_page.body.contains("Corporate IdP"));
+    assert!(linked_page.body.contains("ada@corp.example"));
+    let csrf = linked_page
+        .attr("#linked-accounts-list input[name=csrf]", "value")
+        .unwrap();
+
+    let unlinked = browser
+        .post_form(
+            "/realms/acme/account/linked-accounts/unlink",
+            &[
+                ("csrf".into(), csrf),
+                ("providerAlias".into(), "corp-idp".into()),
+            ],
+        )
+        .await;
+    assert_eq!(unlinked.status, 200, "{}", unlinked.body);
+    assert!(unlinked.has("#account-notice"), "{}", unlinked.body);
+    assert!(
+        storage
+            .broker_identities
+            .list_for_account(org_id, ada_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "link should be removed"
+    );
+
+    // 2. Federated-only user WITHOUT a password/passkey CANNOT unlink their sole IdP.
+    let fed_id: Uuid = create_member(
+        &world,
+        "fedonly",
+        "fedonly@example.com",
+        "Fed",
+        "User",
+        false,
+    )
+    .await
+    .parse()
+    .unwrap();
+    let link_fed = world
+        .admin(
+            Method::POST,
+            &format!("/users/{fed_id}/federated-identity/corp-idp"),
+            json!({
+                "identityProvider": "corp-idp",
+                "userId": "ext-fed",
+                "userName": "fedonly@corp.example",
+            }),
+        )
+        .await;
+    assert_eq!(link_fed.status, 204, "{}", link_fed.text);
+
+    // Create an active realm session for the federated-only user.
+    let token = SessionToken::generate();
+    let session_id = token.session_id();
+    let session = storage
+        .sessions
+        .create_session(NewSession {
+            session_id,
+            user_id: fed_id,
+            org_id,
+            limits: SessionLimits::lasting(chrono::Duration::hours(1)),
+            ip_address: None,
+            user_agent: None,
+            proof: Proof {
+                began_at: chrono::Utc::now() + chrono::Duration::seconds(1),
+                password: None,
+                own_event: None,
+            },
+        })
+        .await
+        .unwrap()
+        .expect("federated session created");
+    let fed_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let cookie = format!("hekatekey_session={}", *token.encode());
+    let _ = session.session_id;
+    let fed_page_resp = fed_http
+        .get(world.app.url("/realms/acme/account/linked-accounts"))
+        .header("accept", "text/html")
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fed_page_resp.status(), 200);
+    let fed_html = fed_page_resp.text().await.unwrap();
+    assert!(fed_html.contains("fedonly@corp.example"));
+    let fed_doc = scraper::Html::parse_document(&fed_html);
+    let csrf_sel = scraper::Selector::parse("#linked-accounts-list input[name=csrf]").unwrap();
+    let fed_csrf = fed_doc
+        .select(&csrf_sel)
+        .next()
+        .unwrap()
+        .value()
+        .attr("value")
+        .unwrap()
+        .to_string();
+
+    let blocked = fed_http
+        .post(world.app.url("/realms/acme/account/linked-accounts/unlink"))
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", &cookie)
+        .form(&[("csrf", fed_csrf.as_str()), ("providerAlias", "corp-idp")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.status(),
+        400,
+        "unlinking sole authentication method must be refused"
+    );
+    assert_eq!(
+        storage
+            .broker_identities
+            .list_for_account(org_id, fed_id)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "sole link must remain intact"
+    );
+
+    world.done().await;
+}
