@@ -7,19 +7,20 @@ use hekatekey_identity::keycloak_storage::{
     ClientRefreshPolicy, KeycloakSession, SessionPage, SessionQuery,
 };
 use hekatekey_identity::refresh::{
-    is_refresh_token_active, FamilyRevocationReason, RefreshPolicy, RefreshRule,
-    RefreshTokenRecord, RefreshTokenStore,
+    is_refresh_token_active, FamilyRevocationReason, RefreshRule, RefreshTokenRecord,
+    RefreshTokenStore,
 };
 use hekatekey_identity::session::{SessionLimits, SessionRule};
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use uuid::Uuid;
 
+use super::super::oauth_client::policy_key;
 use super::super::refresh::{client_families_pk, family_key, SHARDS};
 use super::super::session::{list_active, session_key, session_pk};
-use super::super::{org_pk, user_key, DynamoRefreshTokenStore};
+use super::super::{opt_from_json, org_pk, user_key, DynamoRefreshTokenStore};
 use super::DynamoKeycloakStore;
 use crate::item::Item;
-use crate::key::hashed;
+use crate::key::{hashed, Key};
 
 fn page<T>(items: Vec<T>, page: SessionPage) -> Vec<T> {
     let from = page.first as usize;
@@ -45,6 +46,12 @@ impl DynamoKeycloakStore {
     async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<String, Error> {
         if let Some(account) = self.service_account(org_id, user_id).await? {
             return Ok(account.username);
+        }
+        let scim_key = Key::new(org_pk(org_id), format!("SCIMUSER#{user_id}"));
+        if let Some(scim) = self.table.get(scim_key).await? {
+            if let Some(user_name) = scim.opt_str("user_name")? {
+                return Ok(user_name.to_string());
+            }
         }
         let user = self.table.get(user_key(user_id)).await?;
         Ok(user
@@ -303,34 +310,50 @@ impl DynamoKeycloakStore {
         &self,
         query: &SessionQuery<'_>,
     ) -> Result<Vec<(String, ClientLifetimes)>, Error> {
-        let pointers = super::super::query_org(&self.table, query.org_id, "CLIENT#").await?;
-        let policies: Vec<_> = pointers
-            .iter()
-            .map(|item| {
-                Ok(ClientRefreshPolicy {
-                    client_id: item.str("client_id")?.to_string(),
-                    policy: RefreshPolicy::default(),
-                })
-            })
-            .collect::<Result<_, Error>>()?;
-        let sessions = self
-            .offline_sessions(
-                query,
-                &policies,
-                SessionPage {
-                    first: 0,
-                    max: None,
-                },
-            )
-            .await?;
-        let clients: BTreeSet<String> = sessions
-            .into_iter()
-            .flat_map(|session| session.clients)
-            .collect();
-        Ok(clients
-            .into_iter()
-            .map(|client_id| (client_id, ClientLifetimes::default()))
-            .collect())
+        let candidate_ids: Vec<String> = match query.client_id {
+            Some(client_id) => vec![client_id.to_string()],
+            None => super::super::query_org(&self.table, query.org_id, "CLIENT#")
+                .await?
+                .iter()
+                .map(|item| Ok(item.str("client_id")?.to_string()))
+                .collect::<Result<_, Error>>()?,
+        };
+        let refresh = DynamoRefreshTokenStore::new(self.table.clone());
+        let mut active_clients = BTreeSet::new();
+        for client_id in candidate_ids {
+            for pointer in self.client_pointers(&client_id).await? {
+                let family_id = pointer.uuid("family_id")?;
+                let Some(status) = refresh.family_status(family_id).await? else {
+                    continue;
+                };
+                let family = status.family;
+                if family.offline
+                    && family.org_id == query.org_id
+                    && family.client_id == client_id
+                    && family.revoked_at.is_none()
+                    && family.absolute_expires_at > query.now
+                    && query.user_id.is_none_or(|id| id == family.user_id)
+                    && query
+                        .reference
+                        .is_none_or(|id| id == session_ref(family.session_id))
+                {
+                    active_clients.insert(client_id.clone());
+                    break;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(active_clients.len());
+        for client_id in active_clients {
+            let lifetimes = self
+                .table
+                .get(policy_key(&client_id))
+                .await?
+                .and_then(|item| opt_from_json(&item, "lifetimes").transpose())
+                .transpose()?
+                .unwrap_or_default();
+            out.push((client_id, lifetimes));
+        }
+        Ok(out)
     }
 
     pub async fn revoke_client_offline_families(

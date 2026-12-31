@@ -9,8 +9,8 @@ use uuid::Uuid;
 use super::super::credential::credential_key;
 use super::super::group::group_key;
 use super::super::mfa::mfa_key;
-use super::super::oauth_client::client_key;
-use super::super::{from_json, in_live_org, live, org_key, query_org, user_key};
+use super::super::oauth_client::{client_key, policy_key};
+use super::super::{from_json, in_live_org, live, opt_from_json, org_key, query_org, user_key};
 use super::DynamoKeycloakStore;
 use crate::item::Item;
 use crate::tx::{Expr, Tx};
@@ -80,7 +80,14 @@ impl DynamoKeycloakStore {
             return Ok((Vec::new(), Vec::new()));
         };
         let metadata: ClientMetadata = from_json(&client, "metadata")?;
-        Ok((metadata.redirect_uris, Vec::new()))
+        let web_origins: Vec<String> = self
+            .table
+            .get(policy_key(client_id))
+            .await?
+            .and_then(|item| opt_from_json(&item, "web_origins").transpose())
+            .transpose()?
+            .unwrap_or_default();
+        Ok((metadata.redirect_uris, web_origins))
     }
 
     pub async fn credential_dates(&self, user_id: Uuid) -> Result<CredentialDates, Error> {
@@ -135,6 +142,9 @@ impl DynamoKeycloakStore {
         let items = query_org(&self.table, org_id, "GROUP#").await?;
         let mut attributes = HashMap::new();
         for item in items {
+            let Some(item) = live(Some(item))? else {
+                continue;
+            };
             if let Some(value) = item.opt_json("attributes")? {
                 attributes.insert(item.uuid("group_id")?, value);
             }
