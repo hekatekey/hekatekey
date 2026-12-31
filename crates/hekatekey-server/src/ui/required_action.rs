@@ -387,12 +387,18 @@ pub async fn action_page(
         RequiredAction::ConfigureTotp => totp_page(&state, &headers, &client_ctx, at).await,
         RequiredAction::WebAuthnRegister => webauthn_page(&state, &headers, &client_ctx, at).await,
         RequiredAction::UpdateProfile => {
-            match account::member(&state, at.org_id, at.user_id).await {
-                Ok(record) => {
-                    let profile = account::profile_fields(&record);
+            match (
+                account::member(&state, at.org_id, at.user_id).await,
+                state.org_settings(at.org_id).await,
+            ) {
+                (Ok(record), Ok(settings)) => {
+                    let mut profile = account::profile_fields(&record);
+                    profile["editUsernameAllowed"] = json!(
+                        settings.edit_username_allowed && !settings.registration_email_as_username
+                    );
                     render(&state, &headers, at, json!({ "profile": profile })).await
                 }
-                Err(e) => e.into_response(),
+                (Err(e), _) | (_, Err(e)) => e.into_response(),
             }
         }
         _ => render(&state, &headers, at, json!({})).await,
@@ -665,6 +671,9 @@ pub async fn action_submit(
                 for name in ["email", "firstName", "lastName"] {
                     body.insert(name.into(), Value::String(field(name)));
                 }
+                if present("username") {
+                    body.insert("username".into(), Value::String(field("username")));
+                }
                 let federated = match at.session_id {
                     Some(sid) => match is_federated_session(&state, sid).await {
                         Ok(federated) => federated,
@@ -689,7 +698,13 @@ pub async fn action_submit(
                     Ok(Err(errors)) if errors.iter().any(|e| e.field == "email") => {
                         Ok(Done::Again("action.error.email"))
                     }
+                    Ok(Err(errors)) if errors.iter().any(|e| e.field == "username") => {
+                        Ok(Done::Again("action.error.username"))
+                    }
                     Err(e) if e.code == Some(crate::SIGN_IN_AGAIN) => Ok(Done::Ended),
+                    Err(e) if e.status == StatusCode::CONFLICT => {
+                        Ok(Done::Again("action.error.username_taken"))
+                    }
                     Ok(Err(_)) | Err(_) => Ok(Done::Again("action.error.profile")),
                 }
             }
