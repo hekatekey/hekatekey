@@ -18,11 +18,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 use crate::mailer::{compose, redact_email, Look, Mailer, Part};
 use crate::oidc::is_e164;
@@ -175,7 +178,9 @@ pub enum OtpVerifyOutcome {
 /// Serializable, single-use, brute-force-bounded OTP challenge.
 ///
 /// The plaintext code is never stored — only a per-challenge 128-bit random
-/// salt and a domain-separated SHA-256 digest bound to channel and recipient.
+/// salt and a domain-separated **keyed HMAC-SHA256** tag bound to channel,
+/// recipient, and the server's secret key. Reading persisted challenge records
+/// without the server's HMAC key cannot brute-force the 6-digit code offline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OtpChallenge {
     pub channel: OtpChannel,
@@ -192,40 +197,54 @@ pub struct OtpChallenge {
 }
 
 impl OtpChallenge {
-    /// Issue a fresh OTP challenge and return `(challenge, plaintext_code)`.
+    /// Issue a fresh OTP challenge keyed with `hmac_key` and return
+    /// `(challenge, plaintext_code)`.
     pub fn issue(
+        hmac_key: &[u8],
         channel: OtpChannel,
         purpose: OtpPurpose,
         recipient: impl Into<String>,
         user_id: Option<Uuid>,
         ttl_seconds: u64,
         now: DateTime<Utc>,
-    ) -> (Self, String) {
+    ) -> Result<(Self, String), Error> {
+        if hmac_key.is_empty() {
+            return Err(Error::Internal(
+                "OTP HMAC key must not be empty".to_string(),
+            ));
+        }
         let recipient = recipient.into();
         let code = generate_otp_code();
         let mut salt = [0u8; OTP_SALT_BYTES];
         OsRng.fill_bytes(&mut salt);
         let salt_hex = encode_hex(&salt);
-        let digest = compute_otp_digest(&salt_hex, channel, &recipient, &code);
+        let mac = compute_otp_mac(
+            hmac_key, &salt_hex, channel, purpose, user_id, &recipient, &code,
+        )?;
         let ttl = i64::try_from(ttl_seconds.max(1)).unwrap_or(DEFAULT_OTP_TTL_SECS as i64);
         let challenge = Self {
             channel,
             purpose,
             recipient,
             salt_hex,
-            code_hash_hex: encode_hex(&digest),
+            code_hash_hex: encode_hex(&mac),
             expires_at: now + Duration::seconds(ttl),
             attempts: 0,
             max_attempts: MAX_OTP_ATTEMPTS,
             consumed: false,
             user_id,
         };
-        (challenge, code)
+        Ok((challenge, code))
     }
 
-    /// Verify `submitted` in constant time, enforcing single-use consumption,
-    /// expiration, and `max_attempts` burn.
-    pub fn verify_and_consume(&mut self, submitted: &str, now: DateTime<Utc>) -> OtpVerifyOutcome {
+    /// Verify `submitted` in constant time using `hmac_key`, enforcing
+    /// single-use consumption, expiration, and `max_attempts` burn.
+    pub fn verify_and_consume(
+        &mut self,
+        hmac_key: &[u8],
+        submitted: &str,
+        now: DateTime<Utc>,
+    ) -> OtpVerifyOutcome {
         if self.consumed {
             return OtpVerifyOutcome::AlreadyConsumed;
         }
@@ -237,12 +256,25 @@ impl OtpChallenge {
         }
 
         let normalized: String = submitted.chars().filter(|c| !c.is_whitespace()).collect();
-        let candidate =
-            compute_otp_digest(&self.salt_hex, self.channel, &self.recipient, &normalized);
-        let expected = decode_hex_32(&self.code_hash_hex);
-        let matched = expected
-            .as_ref()
-            .is_some_and(|exp| bool::from(candidate.ct_eq(exp)));
+        let matched = if hmac_key.is_empty() {
+            false
+        } else {
+            match (
+                compute_otp_mac(
+                    hmac_key,
+                    &self.salt_hex,
+                    self.channel,
+                    self.purpose,
+                    self.user_id,
+                    &self.recipient,
+                    &normalized,
+                ),
+                decode_hex_32(&self.code_hash_hex),
+            ) {
+                (Ok(candidate), Some(expected)) => bool::from(candidate.ct_eq(&expected)),
+                _ => false,
+            }
+        };
 
         self.attempts = self.attempts.saturating_add(1);
         if matched {
@@ -256,23 +288,33 @@ impl OtpChallenge {
     }
 }
 
-fn compute_otp_digest(
+fn compute_otp_mac(
+    hmac_key: &[u8],
     salt_hex: &str,
     channel: OtpChannel,
+    purpose: OtpPurpose,
+    user_id: Option<Uuid>,
     recipient: &str,
     code: &str,
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(OTP_HASH_DOMAIN.as_bytes());
-    hasher.update(b":");
-    hasher.update(salt_hex.as_bytes());
-    hasher.update(b":");
-    hasher.update(channel.as_str().as_bytes());
-    hasher.update(b":");
-    hasher.update(recipient.as_bytes());
-    hasher.update(b":");
-    hasher.update(code.as_bytes());
-    hasher.finalize().into()
+) -> Result<[u8; 32], Error> {
+    let mut mac = HmacSha256::new_from_slice(hmac_key)
+        .map_err(|_| Error::Internal("initializing OTP HMAC".to_string()))?;
+    mac.update(OTP_HASH_DOMAIN.as_bytes());
+    mac.update(b"\0");
+    mac.update(salt_hex.as_bytes());
+    mac.update(b"\0");
+    mac.update(channel.as_str().as_bytes());
+    mac.update(b"\0");
+    mac.update(purpose.as_str().as_bytes());
+    mac.update(b"\0");
+    if let Some(uid) = user_id {
+        mac.update(uid.as_bytes());
+    }
+    mac.update(b"\0");
+    mac.update(recipient.as_bytes());
+    mac.update(b"\0");
+    mac.update(code.as_bytes());
+    Ok(mac.finalize().into_bytes().into())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -331,6 +373,23 @@ pub fn normalize_e164(raw: &str) -> Result<String, Error> {
         ));
     }
     Ok(cleaned)
+}
+
+/// Canonical verified phone lookup/uniqueness key when `verified == Some(true)`.
+///
+/// Rejects `;ext=` suffixes and non-E.164 numbers so storage backends and API
+/// handlers always agree on one canonical verified phone key.
+pub fn canonical_verified_phone(
+    phone: Option<&str>,
+    verified: Option<bool>,
+) -> Result<Option<String>, Error> {
+    match (verified, phone) {
+        (Some(true), Some(raw)) => normalize_e164(raw).map(Some),
+        (Some(true), None) => Err(Error::bad_request(
+            "phone_number_verified requires a phone_number",
+        )),
+        _ => Ok(None),
+    }
 }
 
 /// Redact a phone number for safe operational logging (`+5511999991234` -> `+55***1234`).
@@ -586,65 +645,107 @@ mod tests {
     }
 
     #[test]
-    fn challenge_never_stores_plaintext_and_enforces_expiry_attempts_and_single_use() {
+    fn challenge_never_stores_plaintext_and_enforces_hmac_key_expiry_attempts_and_single_use() {
+        let key = b"server-derived-otp-hmac-key-32b!";
+        let wrong_key = b"different-server-otp-hmac-key-00";
         let now = Utc::now();
-        let (mut challenge, code) = OtpChallenge::issue(
+
+        assert!(OtpChallenge::issue(
+            b"",
             OtpChannel::Sms,
             OtpPurpose::Login,
             "+5511999991234",
             None,
             DEFAULT_OTP_TTL_SECS,
             now,
-        );
+        )
+        .is_err());
+
+        let (mut challenge, code) = OtpChallenge::issue(
+            key,
+            OtpChannel::Sms,
+            OtpPurpose::Login,
+            "+5511999991234",
+            None,
+            DEFAULT_OTP_TTL_SECS,
+            now,
+        )
+        .unwrap();
         let serialized = serde_json::to_string(&challenge).unwrap();
         assert!(!serialized.contains(&code));
         assert_eq!(challenge.salt_hex.len(), 32);
         assert_eq!(challenge.code_hash_hex.len(), 64);
 
-        // Wrong code increments attempts without consuming.
-        let wrong = if code == "000000" { "111111" } else { "000000" };
+        // Wrong server HMAC key fails even with the correct code.
         assert_eq!(
-            challenge.verify_and_consume(wrong, now + Duration::seconds(5)),
+            challenge.verify_and_consume(wrong_key, &code, now + Duration::seconds(2)),
             OtpVerifyOutcome::Invalid
         );
         assert_eq!(challenge.attempts, 1);
         assert!(!challenge.consumed);
 
+        // Cross-purpose and cross-user tampering both fail verification.
+        let mut wrong_purpose = challenge.clone();
+        wrong_purpose.purpose = OtpPurpose::SecondFactor;
+        assert_eq!(
+            wrong_purpose.verify_and_consume(key, &code, now + Duration::seconds(3)),
+            OtpVerifyOutcome::Invalid
+        );
+        let mut wrong_user = challenge.clone();
+        wrong_user.user_id = Some(Uuid::now_v7());
+        assert_eq!(
+            wrong_user.verify_and_consume(key, &code, now + Duration::seconds(3)),
+            OtpVerifyOutcome::Invalid
+        );
+
+        // Wrong code increments attempts without consuming.
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        assert_eq!(
+            challenge.verify_and_consume(key, wrong, now + Duration::seconds(5)),
+            OtpVerifyOutcome::Invalid
+        );
+        assert_eq!(challenge.attempts, 2);
+        assert!(!challenge.consumed);
+
         // Whitespace in submitted code is tolerated; valid code consumes once.
         let spaced = format!("{} {}", &code[..3], &code[3..]);
         assert_eq!(
-            challenge.verify_and_consume(&spaced, now + Duration::seconds(10)),
+            challenge.verify_and_consume(key, &spaced, now + Duration::seconds(10)),
             OtpVerifyOutcome::Verified
         );
         assert!(challenge.consumed);
         assert_eq!(
-            challenge.verify_and_consume(&code, now + Duration::seconds(11)),
+            challenge.verify_and_consume(key, &code, now + Duration::seconds(11)),
             OtpVerifyOutcome::AlreadyConsumed
         );
 
         // Expiry check.
         let (mut expiring, exp_code) = OtpChallenge::issue(
+            key,
             OtpChannel::Email,
             OtpPurpose::SecondFactor,
             "ada@example.test",
             None,
             60,
             now,
-        );
+        )
+        .unwrap();
         assert_eq!(
-            expiring.verify_and_consume(&exp_code, now + Duration::seconds(60)),
+            expiring.verify_and_consume(key, &exp_code, now + Duration::seconds(60)),
             OtpVerifyOutcome::Expired
         );
 
         // Attempt exhaustion burns challenge on the 5th wrong attempt.
         let (mut burn, burn_code) = OtpChallenge::issue(
+            key,
             OtpChannel::WhatsApp,
             OtpPurpose::VerifyPhone,
             "+15551234567",
             None,
             DEFAULT_OTP_TTL_SECS,
             now,
-        );
+        )
+        .unwrap();
         let bad = if burn_code == "999999" {
             "888888"
         } else {
@@ -652,17 +753,17 @@ mod tests {
         };
         for _ in 0..(MAX_OTP_ATTEMPTS - 1) {
             assert_eq!(
-                burn.verify_and_consume(bad, now + Duration::seconds(1)),
+                burn.verify_and_consume(key, bad, now + Duration::seconds(1)),
                 OtpVerifyOutcome::Invalid
             );
         }
         assert_eq!(
-            burn.verify_and_consume(bad, now + Duration::seconds(2)),
+            burn.verify_and_consume(key, bad, now + Duration::seconds(2)),
             OtpVerifyOutcome::Exhausted
         );
         // Even the real code is refused once exhausted.
         assert_eq!(
-            burn.verify_and_consume(&burn_code, now + Duration::seconds(3)),
+            burn.verify_and_consume(key, &burn_code, now + Duration::seconds(3)),
             OtpVerifyOutcome::Exhausted
         );
     }

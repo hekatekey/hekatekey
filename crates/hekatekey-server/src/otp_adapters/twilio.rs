@@ -14,7 +14,7 @@ use hekatekey_identity::otp_channel::{
     format_otp_message, normalize_e164, redact_phone, OtpChannel, OtpDelivery, OtpSender,
 };
 use reqwest::Method;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::outbound::Outbound;
 
@@ -41,8 +41,6 @@ pub struct TwilioConfig {
     pub timeout: Duration,
 }
 
-impl ZeroizeOnDrop for TwilioConfig {}
-
 impl fmt::Debug for TwilioConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TwilioConfig")
@@ -65,11 +63,10 @@ pub struct TwilioOtpAdapter {
     whatsapp_from: Option<String>,
     whatsapp_content_sid: Option<String>,
     messages_url: url::Url,
+    allow_loopback_http: bool,
     timeout: Duration,
     outbound: Arc<Outbound>,
 }
-
-impl ZeroizeOnDrop for TwilioOtpAdapter {}
 
 impl fmt::Debug for TwilioOtpAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -182,16 +179,21 @@ impl TwilioOtpAdapter {
                 "Twilio api_base_url must not contain credentials, query, or fragment".to_string(),
             );
         }
-        match parsed_base.scheme() {
-            "https" => {}
-            "http" if is_loopback_host(&parsed_base) => {}
+        let allow_loopback_http = match parsed_base.scheme() {
+            "https" => {
+                outbound
+                    .check_registration_url(base_raw)
+                    .map_err(|e| format!("Twilio api_base_url rejected: {e}"))?;
+                false
+            }
+            "http" if is_loopback_host(&parsed_base) => true,
             _ => {
                 return Err(
                     "Twilio api_base_url must use https:// (http:// is allowed only for loopback)"
                         .to_string(),
                 );
             }
-        }
+        };
         let messages_str = format!(
             "{}/2010-04-01/Accounts/{}/Messages.json",
             parsed_base.as_str().trim_end_matches('/'),
@@ -213,6 +215,7 @@ impl TwilioOtpAdapter {
             whatsapp_from,
             whatsapp_content_sid,
             messages_url,
+            allow_loopback_http,
             timeout,
             outbound,
         })
@@ -260,22 +263,43 @@ impl OtpSender for TwilioOtpAdapter {
             }
         }
 
-        let response = self
-            .outbound
-            .operator_request(Method::POST, self.messages_url.clone())
-            .basic_auth(&self.account_sid, Some(self.auth_token.as_str()))
-            .timeout(self.timeout)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| {
-                tracing::warn!(
-                    channel = %delivery.channel,
-                    to = %redact_phone(&recipient),
-                    "Twilio OTP transport error"
-                );
-                Error::Internal("Twilio OTP delivery request failed".to_string())
-            })?;
+        let response = if self.allow_loopback_http {
+            self.outbound
+                .operator_request(Method::POST, self.messages_url.clone())
+                .basic_auth(&self.account_sid, Some(self.auth_token.as_str()))
+                .timeout(self.timeout)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|_| {
+                    tracing::warn!(
+                        channel = %delivery.channel,
+                        to = %redact_phone(&recipient),
+                        "Twilio OTP transport error"
+                    );
+                    Error::Internal("Twilio OTP delivery request failed".to_string())
+                })?
+        } else {
+            let sid = &self.account_sid;
+            let token = self.auth_token.as_str();
+            let timeout = self.timeout;
+            self.outbound
+                .send(Method::POST, self.messages_url.as_str(), |req| {
+                    req.basic_auth(sid, Some(token))
+                        .timeout(timeout)
+                        .form(&form)
+                })
+                .await
+                .map_err(|e| {
+                    tracing::warn!(
+                        channel = %delivery.channel,
+                        to = %redact_phone(&recipient),
+                        reason = %e,
+                        "Twilio OTP outbound check or transport error"
+                    );
+                    Error::Internal("Twilio OTP delivery request failed".to_string())
+                })?
+        };
 
         let status = response.status();
         if !status.is_success() {
@@ -369,19 +393,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_loopback_http_and_redacts_debug() {
+    fn rejects_non_loopback_http_private_https_and_redacts_debug() {
         let outbound = Arc::new(Outbound::default());
-        let cfg = TwilioConfig {
-            account_sid: "AC1234".into(),
-            auth_token: Zeroizing::new("super-secret-token".into()),
-            sms_from: Some("+15551234567".into()),
-            whatsapp_from: None,
-            whatsapp_content_sid: None,
-            api_base_url: "http://api.twilio.com".into(),
-            timeout: DEFAULT_TWILIO_TIMEOUT,
-        };
-        assert!(!format!("{cfg:?}").contains("super-secret-token"));
-        assert!(TwilioOtpAdapter::new(cfg, outbound).is_err());
+        for bad_url in [
+            "http://api.twilio.com",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://localhost",
+            "https://user:pass@api.twilio.com",
+        ] {
+            let cfg = TwilioConfig {
+                account_sid: "AC1234".into(),
+                auth_token: Zeroizing::new("super-secret-token".into()),
+                sms_from: Some("+15551234567".into()),
+                whatsapp_from: None,
+                whatsapp_content_sid: None,
+                api_base_url: bad_url.into(),
+                timeout: DEFAULT_TWILIO_TIMEOUT,
+            };
+            assert!(!format!("{cfg:?}").contains("super-secret-token"));
+            assert!(
+                TwilioOtpAdapter::new(cfg, outbound.clone()).is_err(),
+                "expected refusal for {bad_url}"
+            );
+        }
     }
 
     #[tokio::test]

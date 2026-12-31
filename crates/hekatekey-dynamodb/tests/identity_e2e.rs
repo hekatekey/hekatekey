@@ -802,3 +802,18 @@ async fn an_owner_who_became_the_last_during_the_removal_stays() {
     assert!(kept.standing().is_usable_owner());
     drop_table(table).await;
 }
+
+#[tokio::test]
+async fn verified_phone_is_unique_and_released_on_delete() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let s = hekatekey_dynamodb::storage(table.clone());
+    hekatekey_storage_contract::required_actions::a_verified_phone_is_unique_and_released_on_delete_in(
+        s.orgs.as_ref(),
+        s.scim.as_ref(),
+        s.oidc.as_ref(),
+    )
+    .await;
+    drop_table(table).await;
+}

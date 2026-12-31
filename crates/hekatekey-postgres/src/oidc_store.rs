@@ -12,6 +12,7 @@
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::otp_channel::{canonical_verified_phone, normalize_e164};
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 pub use hekatekey_identity::storage::{InteractionRow, SessionAuthentication, StoredClientPolicy};
 use sqlx::types::Json;
@@ -181,6 +182,10 @@ impl PgOidcStore {
         user_id: Uuid,
         profile: &UserProfile,
     ) -> Result<(), Error> {
+        let canonical_phone = canonical_verified_phone(
+            profile.phone_number.as_deref(),
+            profile.phone_number_verified,
+        )?;
         let stored = StoredProfile {
             given_name: profile.given_name.clone(),
             family_name: profile.family_name.clone(),
@@ -194,7 +199,7 @@ impl PgOidcStore {
             birthdate: profile.birthdate.clone(),
             zoneinfo: profile.zoneinfo.clone(),
             locale: profile.locale.clone(),
-            phone_number: profile.phone_number.clone(),
+            phone_number: canonical_phone.or_else(|| profile.phone_number.clone()),
             phone_number_verified: profile.phone_number_verified,
             address: profile.address.clone(),
         };
@@ -207,7 +212,12 @@ impl PgOidcStore {
         .bind(&profile.name)
         .execute(&self.pool)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| match e {
+            sqlx::Error::Database(db) if db.is_unique_violation() => Error::Conflict(
+                "this phone number is already verified on another account".to_string(),
+            ),
+            other => db_err(other),
+        })?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("User", user_id.to_string()));
         }
@@ -246,13 +256,16 @@ impl PgOidcStore {
     /// number (`phone_number == phone_number && phone_number_verified == true`).
     #[tracing::instrument(skip(self, phone_number))]
     pub async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        let Ok(canon) = normalize_e164(phone_number) else {
+            return Ok(None);
+        };
         let row = sqlx::query(
             "SELECT user_id FROM hekatekey_users \
              WHERE profile->>'phone_number' = $1 \
                AND profile->>'phone_number_verified' = 'true' \
              LIMIT 1",
         )
-        .bind(phone_number)
+        .bind(canon)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;

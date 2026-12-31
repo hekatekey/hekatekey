@@ -211,6 +211,98 @@ pub async fn an_email_is_verified_only_while_it_is_the_accounts(stores: &Stores)
     assert!(!nobody.await.unwrap());
 }
 
+/// Verified E.164 phone numbers are canonical, unique across accounts, and
+/// released when the owning account is deleted so another account can claim
+/// the number immediately.
+pub async fn a_verified_phone_is_unique_and_released_on_delete(stores: &Stores) {
+    a_verified_phone_is_unique_and_released_on_delete_in(
+        stores.orgs.as_ref(),
+        stores.scim.as_ref(),
+        stores.oidc.as_ref(),
+    )
+    .await;
+}
+
+/// Backend-agnostic verified phone uniqueness and deletion-release contract
+/// (usable by backends that implement `OrganizationStore`, `ScimStore`, and
+/// `OidcStore` even without `RequiredActionStore`).
+pub async fn a_verified_phone_is_unique_and_released_on_delete_in(
+    orgs: &dyn hekatekey_identity::org_store::OrganizationStore,
+    scim: &dyn hekatekey_identity::scim::store::ScimStore,
+    oidc: &dyn hekatekey_identity::storage::OidcStore,
+) {
+    let org = orgs.create_organization("PhoneOrg").await.unwrap().org_id;
+
+    let create_scim_user = |username: &str, email: &str| {
+        let write = UserWrite {
+            user_name: username.to_string(),
+            user_name_key: user_name_key(username).unwrap(),
+            document: serde_json::Map::new(),
+            domain: String::new(),
+            external_id: None,
+            role: None,
+            active: Some(true),
+            password_hash: None,
+            keep_passwords: 0,
+            account_email: AccountEmail::Set(Some(email.to_string())),
+            account_display_name: None,
+            allow_existing_account: true,
+            acting_as: Role::Owner,
+            required_actions: Vec::new(),
+        };
+        async move { scim.create_user(org, &write).await.unwrap().user_id }
+    };
+
+    let ada = create_scim_user("ada-phone", "ada-phone@example.test").await;
+    let bob = create_scim_user("bob-phone", "bob-phone@example.test").await;
+
+    let phone = "+5511999991234";
+
+    // Unverified phone is not returned by `user_by_verified_phone`.
+    let mut ada_profile = oidc.user_profile(ada).await.unwrap().unwrap();
+    ada_profile.phone_number = Some(phone.to_string());
+    ada_profile.phone_number_verified = Some(false);
+    oidc.set_user_profile(ada, &ada_profile).await.unwrap();
+    assert_eq!(oidc.user_by_verified_phone(phone).await.unwrap(), None);
+
+    // Verified phone with `;ext=` is refused.
+    let mut bad_ext = ada_profile.clone();
+    bad_ext.phone_number = Some(format!("{phone};ext=12"));
+    bad_ext.phone_number_verified = Some(true);
+    assert!(oidc.set_user_profile(ada, &bad_ext).await.is_err());
+
+    // Verified phone on Ada resolves to Ada (even with formatted lookup input).
+    ada_profile.phone_number = Some("+55 (11) 99999-1234".to_string());
+    ada_profile.phone_number_verified = Some(true);
+    oidc.set_user_profile(ada, &ada_profile).await.unwrap();
+    assert_eq!(oidc.user_by_verified_phone(phone).await.unwrap(), Some(ada));
+    assert_eq!(
+        oidc.user_by_verified_phone("+55 11 99999-1234")
+            .await
+            .unwrap(),
+        Some(ada)
+    );
+
+    // Bob cannot claim the same verified phone -> Conflict.
+    let mut bob_profile = oidc.user_profile(bob).await.unwrap().unwrap();
+    bob_profile.phone_number = Some(phone.to_string());
+    bob_profile.phone_number_verified = Some(true);
+    let conflict = oidc.set_user_profile(bob, &bob_profile).await;
+    assert!(
+        matches!(conflict, Err(hekatekey_core::Error::Conflict(_))),
+        "expected Conflict when claiming another user's verified phone, got {conflict:?}"
+    );
+
+    // Deleting Ada's SCIM-owned account releases the verified phone immediately.
+    let deleted = scim.delete_user(org, ada).await.unwrap();
+    assert!(deleted.account_deleted);
+    assert_eq!(oidc.user_by_verified_phone(phone).await.unwrap(), None);
+
+    // Bob can now claim the released verified phone immediately.
+    oidc.set_user_profile(bob, &bob_profile).await.unwrap();
+    assert_eq!(oidc.user_by_verified_phone(phone).await.unwrap(), Some(bob));
+}
+
 pub async fn an_address_is_proved_in_one_organization(stores: &Stores) {
     let store = &stores.required_actions;
     let acme = organization(stores, "Acme").await;

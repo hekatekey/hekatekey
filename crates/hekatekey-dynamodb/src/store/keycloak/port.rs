@@ -400,6 +400,13 @@ impl KeycloakStore for DynamoKeycloakStore {
                     };
                     unique.release(&self.table, &mut tx, &user_id.to_string());
                 }
+                if let Some(phone) = user.opt_str("verified_phone_number")? {
+                    super::super::oidc::phone_sentinel(&[phone]).release(
+                        &self.table,
+                        &mut tx,
+                        &user_id.to_string(),
+                    );
+                }
                 let work = work::enqueue(&self.table, &mut tx, Job::DeleteUser(user_id));
                 match self.table.commit(tx).await {
                     Ok(()) => {

@@ -61,6 +61,9 @@ struct Index {
     /// Whether the indexed field stores BSON arrays (Firestore Enterprise
     /// requires explicit `multikey: true` at index creation time).
     multikey: bool,
+    /// Whether this single-field index enforces uniqueness across documents
+    /// whose field holds a string value (`partialFilterExpression: { f: { $type: "string" } }`).
+    unique_string: bool,
 }
 
 const fn index(collection: &'static str, keys: &'static [(&'static str, i32)]) -> Index {
@@ -68,6 +71,19 @@ const fn index(collection: &'static str, keys: &'static [(&'static str, i32)]) -
         collection,
         keys,
         multikey: false,
+        unique_string: false,
+    }
+}
+
+const fn unique_string_index(
+    collection: &'static str,
+    keys: &'static [(&'static str, i32)],
+) -> Index {
+    Index {
+        collection,
+        keys,
+        multikey: false,
+        unique_string: true,
     }
 }
 
@@ -76,6 +92,7 @@ const fn multikey_index(collection: &'static str, keys: &'static [(&'static str,
         collection,
         keys,
         multikey: true,
+        unique_string: false,
     }
 }
 
@@ -578,6 +595,11 @@ const STEPS: &[Step] = &[
             ),
         ],
     },
+    // Unique verified E.164 phone number lookup on users (partial on string values).
+    Step {
+        collections: &[],
+        indexes: &[unique_string_index(USERS, &[("verified_phone_number", 1)])],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -767,8 +789,18 @@ fn default_index_name(index: &Index) -> String {
 fn index_model(index: &Index) -> IndexModel {
     let keys = index_keys_doc(index);
     let expires = matches!(index.keys, [(TTL, _)]);
+    let partial = if index.unique_string {
+        index
+            .keys
+            .first()
+            .map(|(field, _)| doc! { *field: { "$type": "string" } })
+    } else {
+        None
+    };
     let options = IndexOptions::builder()
         .expire_after(expires.then_some(Duration::ZERO))
+        .unique(index.unique_string.then_some(true))
+        .partial_filter_expression(partial)
         .build();
     IndexModel::builder().keys(keys).options(options).build()
 }

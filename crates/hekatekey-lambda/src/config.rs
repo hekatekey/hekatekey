@@ -56,8 +56,6 @@ pub struct LambdaSmtpConfig {
     pub tls: Option<String>,
 }
 
-impl ZeroizeOnDrop for LambdaSmtpConfig {}
-
 impl fmt::Debug for LambdaSmtpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LambdaSmtpConfig")
@@ -81,8 +79,6 @@ pub struct LambdaTwilioOtpConfig {
     pub api_base_url: Option<String>,
 }
 
-impl ZeroizeOnDrop for LambdaTwilioOtpConfig {}
-
 impl fmt::Debug for LambdaTwilioOtpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LambdaTwilioOtpConfig")
@@ -102,8 +98,6 @@ pub struct LambdaWebhookOtpConfig {
     pub signing_secret: Zeroizing<String>,
     pub channels: Vec<OtpChannel>,
 }
-
-impl ZeroizeOnDrop for LambdaWebhookOtpConfig {}
 
 impl fmt::Debug for LambdaWebhookOtpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -404,6 +398,21 @@ impl LambdaConfig {
             None => None,
         };
 
+        if let (Some(tw), Some(wh)) = (&otp_twilio, &otp_webhook) {
+            if tw.sms_from.is_some() && wh.channels.contains(&OtpChannel::Sms) {
+                return Err(
+                    "OTP channel `sms` cannot be configured in both HEKATEKEY_OTP_TWILIO_* and HEKATEKEY_OTP_WEBHOOK_*"
+                        .to_string(),
+                );
+            }
+            if tw.whatsapp_from.is_some() && wh.channels.contains(&OtpChannel::WhatsApp) {
+                return Err(
+                    "OTP channel `whatsapp` cannot be configured in both HEKATEKEY_OTP_TWILIO_* and HEKATEKEY_OTP_WEBHOOK_*"
+                        .to_string(),
+                );
+            }
+        }
+
         let cfg = LambdaConfig {
             database_url,
             issuer,
@@ -610,10 +619,9 @@ mod tests {
             ("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID", "AC123456"),
             ("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN", "twilio-secret-999"),
             ("HEKATEKEY_OTP_TWILIO_SMS_FROM", "+15551234567"),
-            ("HEKATEKEY_OTP_TWILIO_WHATSAPP_FROM", "+15551234567"),
             ("HEKATEKEY_OTP_WEBHOOK_URL", "https://otp.example.com/hook"),
             ("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET", "webhook-secret-999"),
-            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "sms,whatsapp"),
+            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "whatsapp"),
         ]))
         .unwrap();
 
@@ -622,11 +630,24 @@ mod tests {
         assert!(cfg.otp_twilio.is_some());
         assert_eq!(
             cfg.otp_webhook.as_ref().unwrap().channels,
-            vec![OtpChannel::Sms, OtpChannel::WhatsApp]
+            vec![OtpChannel::WhatsApp]
         );
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("smtp-secret-999"), "{dbg}");
         assert!(!dbg.contains("twilio-secret-999"), "{dbg}");
         assert!(!dbg.contains("webhook-secret-999"), "{dbg}");
+
+        // Overlapping channels between Twilio and Webhook are rejected fail-fast.
+        assert!(LambdaConfig::from_lookup(lookup(&[
+            ("HEKATEKEY_DATABASE_URL", "dynamodb://us-east-1/hekatekey"),
+            ("HEKATEKEY_ROOT_KEY_PASSPHRASE", "passphrase-for-test"),
+            ("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID", "AC123456"),
+            ("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN", "twilio-secret-999"),
+            ("HEKATEKEY_OTP_TWILIO_SMS_FROM", "+15551234567"),
+            ("HEKATEKEY_OTP_WEBHOOK_URL", "https://otp.example.com/hook"),
+            ("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET", "webhook-secret-999"),
+            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "sms"),
+        ]))
+        .is_err());
     }
 }

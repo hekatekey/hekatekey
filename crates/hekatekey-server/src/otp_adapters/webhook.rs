@@ -12,12 +12,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use hekatekey_core::Error;
-use hekatekey_identity::otp_channel::{redact_recipient, OtpChannel, OtpDelivery, OtpSender};
+use hekatekey_identity::otp_channel::{
+    normalize_e164, redact_recipient, OtpChannel, OtpDelivery, OtpSender,
+};
 use hmac::{Hmac, Mac};
 use reqwest::Method;
 use serde::Serialize;
 use sha2::Sha256;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::outbound::Outbound;
 
@@ -44,8 +46,6 @@ pub struct WebhookOtpConfig {
     pub allow_private: bool,
 }
 
-impl ZeroizeOnDrop for WebhookOtpConfig {}
-
 impl fmt::Debug for WebhookOtpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebhookOtpConfig")
@@ -69,8 +69,6 @@ pub struct WebhookOtpAdapter {
     allow_private: bool,
     outbound: Arc<Outbound>,
 }
-
-impl ZeroizeOnDrop for WebhookOtpAdapter {}
 
 impl fmt::Debug for WebhookOtpAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -179,9 +177,13 @@ impl OtpSender for WebhookOtpAdapter {
                 delivery.channel
             )));
         }
+        let recipient = match delivery.channel {
+            OtpChannel::Sms | OtpChannel::WhatsApp => normalize_e164(&delivery.recipient)?,
+            OtpChannel::Email => delivery.recipient.trim().to_string(),
+        };
         let payload = WebhookPayload {
             channel: delivery.channel,
-            recipient: &delivery.recipient,
+            recipient: &recipient,
             code: &delivery.code,
             ttl_seconds: delivery.ttl_seconds,
             purpose: delivery.purpose.as_str(),
@@ -362,7 +364,7 @@ mod tests {
         adapter
             .send(&OtpDelivery {
                 channel: OtpChannel::WhatsApp,
-                recipient: "+5511999991234".into(),
+                recipient: "+55 (11) 99999-1234".into(),
                 code: "314159".into(),
                 ttl_seconds: 300,
                 purpose: OtpPurpose::Login,
@@ -371,6 +373,20 @@ mod tests {
             })
             .await
             .unwrap();
+
+        // Non-E.164 SMS/WhatsApp recipient is rejected before any HTTP call.
+        assert!(adapter
+            .send(&OtpDelivery {
+                channel: OtpChannel::Sms,
+                recipient: "5511999991234".into(),
+                code: "314159".into(),
+                ttl_seconds: 300,
+                purpose: OtpPurpose::Login,
+                locale: None,
+                realm_name: "acme".into(),
+            })
+            .await
+            .is_err());
 
         {
             let captured = st.captured.lock().unwrap();

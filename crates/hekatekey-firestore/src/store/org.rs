@@ -555,11 +555,17 @@ async fn delete_imported_member(tx: &mut Tx, org_id: Uuid, user: &Document) -> R
         return Ok(());
     }
     let account = tx.find(USERS, own.clone()).await?;
-    let email = account.map(|account| account.opt_text("email"));
-    if let Some(email) = email.transpose()?.flatten() {
-        let email = normalized(&email);
-        let owner = user_id.to_string();
-        email_value(&[&email]).release(tx, &owner).await?;
+    let owner = user_id.to_string();
+    if let Some(account) = account {
+        if let Some(email) = account.opt_text("email")? {
+            let email = normalized(&email);
+            email_value(&[&email]).release(tx, &owner).await?;
+        }
+        if let Some(phone) = account.opt_text("verified_phone_number")? {
+            super::oidc::verified_phone_value(&[&phone])
+                .release(tx, &owner)
+                .await?;
+        }
     }
     for collection in [CREDENTIALS, MFA, USERS] {
         tx.delete(collection, own.clone()).await?;

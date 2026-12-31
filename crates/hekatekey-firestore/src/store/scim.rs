@@ -1495,6 +1495,11 @@ impl ScimStore for FirestoreScimStore {
                             .release(tx, &user_id.to_string())
                             .await?;
                     }
+                    if let Some(phone) = user_doc.opt_text("verified_phone_number")? {
+                        super::oidc::verified_phone_value(&[&phone])
+                            .release(tx, &user_id.to_string())
+                            .await?;
+                    }
                     tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
                     Some(Job::Account(user_id).leave(tx).await?)
                 } else {

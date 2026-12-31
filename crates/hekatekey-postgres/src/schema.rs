@@ -1180,6 +1180,14 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Who the default role of a realm was taken from",
         sql: crate::keycloak_default_role_store::MIGRATIONS,
     },
+    Migration {
+        version: "0040_verified_phone_unique",
+        description: "At most one account per verified E.164 phone number",
+        sql: "CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_users_verified_phone_idx \
+              ON hekatekey_users ((profile->>'phone_number')) \
+              WHERE profile->>'phone_number_verified' = 'true' \
+                AND profile->>'phone_number' IS NOT NULL",
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

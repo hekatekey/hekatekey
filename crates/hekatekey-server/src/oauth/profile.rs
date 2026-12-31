@@ -10,6 +10,7 @@ use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::oidc::{is_e164, Address, UserProfile};
+use hekatekey_identity::otp_channel::normalize_e164;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -173,8 +174,17 @@ pub fn validate(input: &ProfileDocument, operator: bool) -> Result<UserProfile, 
             problems.push("locale: a BCP 47 language tag".into());
         }
     }
+    let mut canonical_phone = input.phone_number.clone();
     if let Some(phone) = &input.phone_number {
-        if !is_e164(phone) {
+        if input.phone_number_verified == Some(true) {
+            match normalize_e164(phone) {
+                Ok(canon) => canonical_phone = Some(canon),
+                Err(_) => problems.push(
+                    "phoneNumber: verified phone must be canonical E.164 without extension, like +5511999990000"
+                        .into(),
+                ),
+            }
+        } else if !is_e164(phone) {
             problems.push("phoneNumber: E.164, like +5511999990000".into());
         }
     }
@@ -203,7 +213,7 @@ pub fn validate(input: &ProfileDocument, operator: bool) -> Result<UserProfile, 
         birthdate: input.birthdate.clone(),
         zoneinfo: input.zoneinfo.clone(),
         locale: input.locale.clone(),
-        phone_number: input.phone_number.clone(),
+        phone_number: canonical_phone,
         phone_number_verified: input.phone_number_verified,
         address: input.address.clone(),
         updated_at: None,

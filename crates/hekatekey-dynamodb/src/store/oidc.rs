@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::otp_channel::{canonical_verified_phone, normalize_e164};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
 };
@@ -44,7 +45,7 @@ fn slug_sentinel<'a>(lower: &'a [&'a str]) -> Unique<'a> {
     }
 }
 
-fn phone_sentinel<'a>(phone: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn phone_sentinel<'a>(phone: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "VERIFIED_PHONE",
         value: phone,
@@ -214,6 +215,10 @@ impl OidcStore for DynamoOidcStore {
     }
 
     async fn set_user_profile(&self, user_id: Uuid, profile: &UserProfile) -> Result<(), Error> {
+        let new_verified_phone = canonical_verified_phone(
+            profile.phone_number.as_deref(),
+            profile.phone_number_verified,
+        )?;
         let stored = StoredProfile {
             given_name: profile.given_name.clone(),
             family_name: profile.family_name.clone(),
@@ -227,14 +232,13 @@ impl OidcStore for DynamoOidcStore {
             birthdate: profile.birthdate.clone(),
             zoneinfo: profile.zoneinfo.clone(),
             locale: profile.locale.clone(),
-            phone_number: profile.phone_number.clone(),
+            phone_number: new_verified_phone
+                .clone()
+                .or_else(|| profile.phone_number.clone()),
             phone_number_verified: profile.phone_number_verified,
             address: profile.address.clone(),
         };
         let profile_json = to_json(&stored)?;
-        let new_verified_phone = (profile.phone_number_verified == Some(true))
-            .then_some(profile.phone_number.as_deref())
-            .flatten();
         let owner = user_id.to_string();
 
         for attempt in 0..MAX_RACES {
@@ -272,17 +276,17 @@ impl OidcStore for DynamoOidcStore {
             if let Some(name) = &profile.name {
                 update = update.value(":name", name.as_str());
             }
-            if let Some(phone) = new_verified_phone {
+            if let Some(phone) = new_verified_phone.as_deref() {
                 update = update.value(":vphone", phone);
             }
 
             let mut tx = Tx::new();
             let mut claim = None;
-            if old_verified_phone.as_deref() != new_verified_phone {
+            if old_verified_phone.as_deref() != new_verified_phone.as_deref() {
                 if let Some(old) = old_verified_phone.as_deref() {
                     phone_sentinel(&[old]).release(&self.table, &mut tx, &owner);
                 }
-                if let Some(new) = new_verified_phone {
+                if let Some(new) = new_verified_phone.as_deref() {
                     claim = Some(phone_sentinel(&[new]).claim(&self.table, &mut tx, &owner));
                 }
             }
@@ -304,7 +308,10 @@ impl OidcStore for DynamoOidcStore {
     }
 
     async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
-        let Some(owner) = phone_sentinel(&[phone_number]).owner(&self.table).await? else {
+        let Ok(canon) = normalize_e164(phone_number) else {
+            return Ok(None);
+        };
+        let Some(owner) = phone_sentinel(&[canon.as_str()]).owner(&self.table).await? else {
             return Ok(None);
         };
         let user_id = Uuid::parse_str(&owner)

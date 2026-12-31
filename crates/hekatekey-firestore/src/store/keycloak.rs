@@ -3136,6 +3136,11 @@ impl KeycloakStore for FirestoreKeycloakStore {
                         .release(tx, &user_id.to_string())
                         .await?;
                 }
+                if let Some(phone) = user.opt_text("verified_phone_number")? {
+                    super::oidc::verified_phone_value(&[&phone])
+                        .release(tx, &user_id.to_string())
+                        .await?;
+                }
                 tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
                 Ok(Some(Job::Account(user_id).leave(tx).await?))
             })?;

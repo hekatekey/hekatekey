@@ -373,6 +373,33 @@ impl OtpSection {
         if let Some(wh) = &self.webhook {
             wh.validate()?;
         }
+        if let (Some(tw), Some(wh)) = (&self.twilio, &self.webhook) {
+            let wh_channels = wh.parsed_channels()?;
+            if tw
+                .sms_from
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                && wh_channels.contains(&OtpChannel::Sms)
+            {
+                return Err(
+                    "`[otp]`: `sms` channel cannot be configured in both `[otp.twilio]` and `[otp.webhook]`"
+                        .to_string(),
+                );
+            }
+            if tw
+                .whatsapp_from
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                && wh_channels.contains(&OtpChannel::WhatsApp)
+            {
+                return Err(
+                    "`[otp]`: `whatsapp` channel cannot be configured in both `[otp.twilio]` and `[otp.webhook]`"
+                        .to_string(),
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -925,13 +952,11 @@ email_enabled = true
 account_sid = "AC1234567890"
 auth_token = "super-secret-twilio-tok"
 sms_from = "+15551234567"
-whatsapp_from = "+15551234567"
-whatsapp_content_sid = "HX1234567890"
 
 [otp.webhook]
 url = "https://otp.example.com/deliver"
 signing_secret = "super-secret-webhook-key"
-channels = ["sms", "whatsapp"]
+channels = ["whatsapp"]
 "#,
         )
         .unwrap();
@@ -940,15 +965,28 @@ channels = ["sms", "whatsapp"]
         let tw = otp.twilio.as_ref().unwrap();
         assert_eq!(tw.account_sid, "AC1234567890");
         let wh = otp.webhook.as_ref().unwrap();
-        assert_eq!(
-            wh.parsed_channels().unwrap(),
-            vec![OtpChannel::Sms, OtpChannel::WhatsApp]
-        );
+        assert_eq!(wh.parsed_channels().unwrap(), vec![OtpChannel::WhatsApp]);
 
         let dbg = format!("{otp:?}");
         assert!(!dbg.contains("super-secret-twilio-tok"), "{dbg}");
         assert!(!dbg.contains("super-secret-webhook-key"), "{dbg}");
         assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+        // Overlapping channels between Twilio and Webhook are rejected fail-fast.
+        assert!(parse_config_file(
+            r#"
+[otp.twilio]
+account_sid = "AC1234567890"
+auth_token_env = "TWILIO_TOKEN"
+sms_from = "+15551234567"
+
+[otp.webhook]
+url = "https://otp.example.com/deliver"
+signing_secret_env = "WH_SECRET"
+channels = ["sms"]
+"#,
+        )
+        .is_err());
 
         // Validation errors.
         assert!(parse_config_file(
