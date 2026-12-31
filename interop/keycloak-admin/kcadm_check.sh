@@ -9,7 +9,7 @@
 # Environment overrides:
 #   KCADM_BIN      Path to a local kcadm.sh binary (skips Docker when set).
 #   KEYCLOAK_IMAGE Docker image providing /opt/keycloak/bin/kcadm.sh
-#                  (default: quay.io/keycloak/keycloak:latest).
+#                  (default: quay.io/keycloak/keycloak:26.8.4).
 
 set -euo pipefail
 
@@ -24,7 +24,7 @@ ADMIN_PASS="$3"
 REALM="$4"
 REPORT_PATH="${5:-}"
 
-KEYCLOAK_IMAGE="${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:latest}"
+KEYCLOAK_IMAGE="${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.8.4}"
 WORK_DIR="$(mktemp -d)"
 RESULTS_FILE="${WORK_DIR}/results.ndjson"
 : >"${RESULTS_FILE}"
@@ -171,6 +171,7 @@ if step_cmd "create clients (${SA_CLIENT_ID}, serviceAccountsEnabled=true)" \
     -s enabled=true \
     -s publicClient=false \
     -s serviceAccountsEnabled=true \
+    -s directAccessGrantsEnabled=true \
     -s standardFlowEnabled=false \
     -s "secret=${SA_CLIENT_SECRET}" \
     -i; then
@@ -229,9 +230,42 @@ if step_cmd "get users/${USER_ID} after update" \
   step_assert "user firstName/lastName persisted" "${ok_user}" "unexpected user fields"
 fi
 
+ALICE_NEW_PASS="$(python3 -c 'import secrets; print("Alice-" + secrets.token_hex(8) + "!")')"
 step_cmd "set-password (--username alice)" \
   run_kcadm "${CFG_ADMIN}" set-password -r "${REALM}" \
-    --username alice --new-password "Alice-Kcadm-Pass-2026!" || true
+    --username alice --new-password "${ALICE_NEW_PASS}" || true
+
+# Verify the password set by kcadm actually authenticates alice (and wrong password fails).
+pw_verify="$(python3 - "${BASE_URL}" "${REALM}" "${SA_CLIENT_ID}" "${SA_CLIENT_SECRET}" "${ALICE_NEW_PASS}" <<'PY'
+import json, sys, urllib.error, urllib.parse, urllib.request
+base, realm, cid, csec, good_pw = sys.argv[1:6]
+url = f"{base}/realms/{realm}/protocol/openid-connect/token"
+
+def try_login(pw):
+    body = urllib.parse.urlencode({
+        "grant_type": "password",
+        "client_id": cid,
+        "client_secret": csec,
+        "username": "alice",
+        "password": pw,
+    }).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+bad_st, _ = try_login("wrong-password-12345")
+good_st, good_body = try_login(good_pw)
+ok_bad = bad_st in (400, 401)
+ok_good = good_st == 200 and isinstance(good_body, dict) and bool(good_body.get("access_token"))
+print(f"{1 if ok_bad else 0} {1 if ok_good else 0} bad={bad_st} good={good_st}")
+PY
+)"
+read -r pw_bad_ok pw_good_ok pw_diag <<<"${pw_verify}"
+step_assert "wrong password rejected after set-password" "${pw_bad_ok}" "unexpected status (${pw_diag})"
+step_assert "new password authenticates alice via token endpoint" "${pw_good_ok}" "unexpected status (${pw_diag})"
 
 # 9. Role assignment lifecycle: add-roles -> get-roles -> remove-roles -> get-roles.
 step_cmd "add-roles (--uusername alice --rolename kcadm-editor)" \
@@ -254,15 +288,31 @@ if step_cmd "get-roles (--uusername alice after remove)" \
   step_assert "alice no longer holds kcadm-editor after remove-roles" "${no_ed}" "kcadm-editor still assigned"
 fi
 
-# 10. Grant realm-management/realm-admin to service-account-kcadm-svc and test
-#     kcadm config credentials --client ... --secret ... (client_credentials on a non-master realm!).
+# 10. Negative check: service-account BEFORE realm-admin grant must be denied (403).
+step_cmd "config credentials (client_credentials on non-master realm ${REALM} before grant)" \
+  run_kcadm "${CFG_SA}" config credentials \
+    --server "${SERVER_URL}" \
+    --realm "${REALM}" \
+    --client "${SA_CLIENT_ID}" \
+    --secret "${SA_CLIENT_SECRET}" || true
+
+sa_pre_out=""
+if sa_pre_out="$(run_kcadm "${CFG_SA}" get users -r "${REALM}" 2>&1)"; then
+  step_assert "service-account denied (403) before realm-admin grant" "0" "expected 403 before role grant, got 200"
+else
+  has_403="$(printf '%s' "${sa_pre_out}" | grep -Eqi '403|forbidden' && echo 1 || echo 0)"
+  step_assert "service-account denied (403) before realm-admin grant" "${has_403}" "failed without 403/Forbidden: ${sa_pre_out}"
+fi
+
+# Grant realm-management/realm-admin to service-account-kcadm-svc, refresh credentials,
+# and verify kcadm now succeeds on the non-master realm.
 step_cmd "add-roles (grant realm-management realm-admin to service-account-${SA_CLIENT_ID})" \
   run_kcadm "${CFG_ADMIN}" add-roles -r "${REALM}" \
     --uusername "service-account-${SA_CLIENT_ID}" \
     --cclientid realm-management \
     --rolename realm-admin || true
 
-step_cmd "config credentials (client_credentials on non-master realm ${REALM})" \
+step_cmd "config credentials (client_credentials on non-master realm ${REALM} after grant)" \
   run_kcadm "${CFG_SA}" config credentials \
     --server "${SERVER_URL}" \
     --realm "${REALM}" \

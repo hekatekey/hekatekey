@@ -1,4 +1,4 @@
-// Official Keycloak UMA 2.0 & Authorization Services client interop suite:
+// Keycloak UMA 2.0 & Authorization Services Node/JS interop suite:
 //
 //  1. L64 — keycloak-js/authz & real `keycloak-connect` Express `enforcer()`:
 //     - /.well-known/uma2-configuration discovery
@@ -8,28 +8,26 @@
 //     - `keycloak-js/authz` entitlement (`uma-ticket` + audience), ticket
 //       exchange (`uma-ticket` + ticket + one-time replay rejection),
 //       `response_mode=decision` ({"result":true} / 403 access_denied),
-//       `response_mode=permissions`, and RPT `authorization.permissions[]`
-//       validation (under both RS256 and ML-DSA-65 realms)
-//  2. L65 — Java `AuthzClient` wire-protocol contract:
-//     - `AuthzClient.create()` discovery
-//     - `obtainAccessToken()` PAT with `uma_protection` client role
-//     - `protection().resource()` CRUD + query filters (`_id`, `name`, `uri`,
+//       `response_mode=permissions`, cryptographic RS256 RPT signature
+//       verification against `/.well-known/jwks.json`, and ML-DSA-65 RPT
+//       issuance on a default post-quantum realm
+//  2. UMA 2.0 Protection API & Token Endpoint wire-protocol checks:
+//     - PAT with `uma_protection` client role
+//     - Protection API resource CRUD + query filters (`_id`, `name`, `uri`,
 //       `matchingUri`, `exactName`, `deep=true`) + remote management toggle
-//     - `protection().permission().create()` signed UMA permission ticket
-//     - `authorization(userToken).authorize()` (ticket + entitlement +
-//       decision + permissions + invalid_resource / invalid_scope errors)
-//  3. L66 — Policy Enforcer (`PolicyEnforcerConfig`):
-//     - Eager and `lazy-load-paths` resource discovery via Protection API
-//     - `http-method-as-scope` (`GET`, `POST`, `DELETE`) path/method enforcement
-//     - UMA ticket challenge (`401` + `WWW-Authenticate: UMA realm=..., as_uri=..., ticket=...`)
-//     - Client challenge handling -> ticket -> RPT -> retry (`200` allowed, `403` denied)
-//     - `enforcement-mode`: `ENFORCING`, `PERMISSIVE`, and `DISABLED`
+//     - Permission ticket issuance -> RPT exchange (with JWKS RS256 check)
+//     - Error contracts (`invalid_resource`, `invalid_scope`, 403 when
+//       `allowRemoteResourceManagement=false`)
+//
+// For the official Java `org.keycloak:keycloak-authz-client` (L65) and
+// `org.keycloak:keycloak-policy-enforcer` (L66) Maven Central libraries,
+// see `interop/keycloak-authz/java-authz-client/`.
 //
 // Usage:
 //   node authz_clients_check.mjs <base-url> <admin-user> <admin-pass> <realm> [out.json]
 
+import { createPublicKey, randomBytes, verify as cryptoVerify } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import http from "node:http";
 import express from "express";
 import session from "express-session";
 import KeycloakConnect from "keycloak-connect";
@@ -68,7 +66,31 @@ function decodeJwt(jwt) {
   const parts = String(jwt).split(".");
   must(parts.length === 3, `expected compact JWS, got ${parts.length} parts`);
   const parse = (p) => JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
-  return { header: parse(parts[0]), payload: parse(parts[1]) };
+  return { header: parse(parts[0]), payload: parse(parts[1]), parts };
+}
+
+const jwksCache = new Map();
+
+async function verifyRs256Jwt(jwt, jwksUri) {
+  const { header, payload, parts } = decodeJwt(jwt);
+  must(header.alg === "RS256", `expected RS256 JWS header, got alg=${header.alg}`);
+  let jwks = jwksCache.get(jwksUri);
+  if (!jwks) {
+    const r = await httpReq(jwksUri);
+    must(r.status === 200 && Array.isArray(r.json?.keys), `JWKS fetch failed: ${r.status}`);
+    jwks = r.json.keys;
+    jwksCache.set(jwksUri, jwks);
+  }
+  const jwk = jwks.find((k) => k.kid === header.kid && k.kty === "RSA");
+  must(jwk, `no matching RSA JWK for kid=${header.kid}`);
+  const pubKey = createPublicKey({ key: jwk, format: "jwk" });
+  const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, "ascii");
+  const sig = Buffer.from(parts[2], "base64url");
+  const valid = cryptoVerify("RSA-SHA256", signingInput, pubKey, sig);
+  must(valid, `RS256 signature verification failed for kid=${header.kid}`);
+  const now = Math.floor(Date.now() / 1000);
+  must(typeof payload.exp === "number" && payload.exp > now, `JWT expired: exp=${payload.exp}`);
+  return { header, payload };
 }
 
 async function httpReq(url, { method = "GET", headers = {}, json, form } = {}) {
@@ -116,7 +138,7 @@ async function adminToken() {
 
 const UMA_GRANT = "urn:ietf:params:oauth:grant-type:uma-ticket";
 const PHOTOS_ID = "photos";
-const PHOTOS_SECRET = "photos-authz-secret-01";
+const PHOTOS_SECRET = randomBytes(16).toString("hex");
 const USER_NAME = "ada";
 const USER_PASS = "Ada-Authz-Pass-2026!";
 const PQC_REALM = `${realm}-pqc`;
@@ -383,12 +405,11 @@ await step("real keycloak-connect Express enforcer() allows granted resource:sco
     }
   );
   app.use(kc.middleware());
-  app.get("/albums/1", kc.enforcer("Album:view", { response_mode: "token" }), (req, res) => {
-    const perms = req.kauth?.grant?.access_token?.content?.authorization?.permissions ?? [];
-    res.json({ ok: true, permissions: perms });
+  app.get("/albums/1", kc.enforcer("Album:view", { response_mode: "token" }), (_req, res) => {
+    res.json({ ok: true, mode: "token" });
   });
-  app.get("/albums/1/decision", kc.enforcer("Album:view", { response_mode: "permissions" }), (_req, res) => {
-    res.json({ ok: true });
+  app.get("/albums/1/decision", kc.enforcer("Album:view", { response_mode: "permissions" }), (req, res) => {
+    res.json({ ok: true, permissions: req.permissions ?? [] });
   });
   app.delete("/albums/1", kc.enforcer("Album:delete"), (_req, res) => {
     res.json({ ok: true });
@@ -410,6 +431,13 @@ await step("real keycloak-connect Express enforcer() allows granted resource:sco
       headers: { Authorization: `Bearer ${adaToken}` },
     });
     must(allowedPerms.status === 200 && allowedPerms.json?.ok === true, `enforcer permissions mode allow failed: ${allowedPerms.status} ${allowedPerms.text}`);
+    must(
+      Array.isArray(allowedPerms.json?.permissions) &&
+        allowedPerms.json.permissions.some(
+          (p) => (p.rsid === albumId || p.rsname === "Album") && Array.isArray(p.scopes) && p.scopes.includes("view")
+        ),
+      `enforcer permissions mode missing Album/view permission: ${JSON.stringify(allowedPerms.json?.permissions)}`
+    );
 
     // Denied route via real keycloak-connect enforcer()!
     const denied = await httpReq(`http://127.0.0.1:${port}/albums/1`, {
@@ -434,7 +462,7 @@ await step("keycloak-js/authz entitlement request (uma-ticket + audience -> RPT 
     },
   });
   must(r.status === 200 && r.json?.access_token, `entitlement: ${r.status} ${r.text}`);
-  const { payload } = decodeJwt(r.json.access_token);
+  const { payload } = await verifyRs256Jwt(r.json.access_token, umaConfig.jwks_uri);
   const perms = payload?.authorization?.permissions;
   must(
     Array.isArray(perms) &&
@@ -458,7 +486,8 @@ await step("keycloak-js/authz ticket authorize (uma-ticket + ticket) & one-time 
     form: { grant_type: UMA_GRANT, audience: PHOTOS_ID, subject_token: adaToken, ticket },
   });
   must(rpt.status === 200 && rpt.json?.access_token, `ticket exchange: ${rpt.status} ${rpt.text}`);
-  const perms = decodeJwt(rpt.json.access_token).payload?.authorization?.permissions;
+  const { payload: rptPayload } = await verifyRs256Jwt(rpt.json.access_token, umaConfig.jwks_uri);
+  const perms = rptPayload?.authorization?.permissions;
   must(perms?.some((x) => x.rsid === albumId && x.scopes?.includes("view")), "RPT missing ticket permission");
 
   // Replaying the same ticket must be rejected (400 invalid_grant).
@@ -597,13 +626,14 @@ await step("ML-DSA-65 post-quantum RPT issuance on default PQC realm", async () 
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SUITE 2 (L65): Java `AuthzClient` wire-protocol contract
+// SUITE 2: UMA 2.0 Protection API & Token Endpoint wire-protocol checks
+// (Official Java AuthzClient & PolicyEnforcer libraries are tested in
+//  interop/keycloak-authz/java-authz-client/.)
 // ═══════════════════════════════════════════════════════════════════════════
-currentSuite = "L65-java-authz-client";
+currentSuite = "uma-protection-api-wire";
 
-// Minimal faithful implementation of org.keycloak.authorization.client.AuthzClient
-// matching its exact HTTP calls (`obtainAccessToken`, `protection().resource()`,
-// `protection().permission()`, `authorization(token).authorize()`).
+// Lightweight Node client exercising the UMA 2.0 Protection API and
+// uma-ticket token endpoint directly alongside keycloak-connect.
 class AuthzClient {
   constructor(config, discovery) {
     this.config = config;
@@ -736,7 +766,8 @@ await step("AuthzClient.protection().permission().create() -> authorization().au
 
   const authz = await authzClient.authorization(adaToken).authorize({ ticket: perm.json.ticket });
   must(authz.status === 200 && authz.json?.access_token, `authorize(ticket): ${authz.status} ${authz.text}`);
-  const rptPerms = decodeJwt(authz.json.access_token).payload?.authorization?.permissions ?? [];
+  const { payload: verifiedPayload } = await verifyRs256Jwt(authz.json.access_token, umaConfig.jwks_uri);
+  const rptPerms = verifiedPayload?.authorization?.permissions ?? [];
   must(rptPerms.some((p) => p.rsid === albumId && p.scopes?.includes("view")), "RPT missing Album#view");
 });
 
@@ -772,192 +803,6 @@ await step("AuthzClient error contracts (invalid_resource, invalid_scope, remote
       headers: adminHeaders(),
       json: { allowRemoteResourceManagement: true },
     });
-  }
-});
-
-// ═══════════════════════════════════════════════════════════════════════════
-// SUITE 3 (L66): Policy Enforcer (paths, methods, enforcement-mode,
-//                lazy-load-paths, http-method-as-scope, UMA challenge)
-// ═══════════════════════════════════════════════════════════════════════════
-currentSuite = "L66-policy-enforcer";
-
-// Policy Enforcer HTTP middleware modeled directly on Keycloak's
-// PolicyEnforcerConfig (enforcement-mode, lazy-load-paths, http-method-as-scope,
-// user-managed-access, paths[]).
-function createPolicyEnforcer({ authzClient: ac, pat: patTok, config }) {
-  const pathCache = new Map();
-  let eagerLoaded = false;
-
-  async function resolveResource(reqPath) {
-    if (config.lazyLoadPaths) {
-      if (pathCache.has(reqPath)) return pathCache.get(reqPath);
-      const r = await ac.protection(patTok).resource().find({ matchingUri: reqPath, deep: "true" });
-      const found = r.status === 200 && Array.isArray(r.json) && r.json.length > 0 ? r.json[0] : null;
-      pathCache.set(reqPath, found);
-      return found;
-    }
-    if (!eagerLoaded) {
-      const r = await ac.protection(patTok).resource().find({ deep: "true" });
-      if (r.status === 200 && Array.isArray(r.json)) {
-        for (const item of r.json) {
-          for (const uri of item.uris ?? []) pathCache.set(uri, item);
-        }
-      }
-      eagerLoaded = true;
-    }
-    for (const [pattern, item] of pathCache.entries()) {
-      if (pattern === reqPath) return item;
-      if (pattern.endsWith("/*") && reqPath.startsWith(pattern.slice(0, -1))) return item;
-    }
-    return null;
-  }
-
-  return async (req, res, next) => {
-    if (config.enforcementMode === "DISABLED") return next();
-    const resource = await resolveResource(req.path);
-    if (!resource) {
-      if (config.enforcementMode === "PERMISSIVE") return next();
-      return res.status(403).json({ error: "access_denied", reason: "unmatched path in ENFORCING mode" });
-    }
-    const scope = config.httpMethodAsScope ? req.method.toUpperCase() : "view";
-    const authHeader = req.headers.authorization || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
-
-    // Check if the presented token is already an RPT authorizing (resource._id, scope).
-    if (token) {
-      const perms = decodeJwt(token).payload?.authorization?.permissions ?? [];
-      const granted = perms.some(
-        (p) => (p.rsid === resource._id || p.rsname === resource.name) && (!p.scopes || p.scopes.includes(scope))
-      );
-      if (granted) return next();
-    }
-
-    // UMA mode: mint permission ticket via Protection API and issue 401 WWW-Authenticate: UMA challenge.
-    if (config.userManagedAccess) {
-      const ticketResp = await ac.protection(patTok).permission().create({
-        resource_id: resource._id,
-        resource_scopes: [scope],
-      });
-      if (ticketResp.status !== 201 || !ticketResp.json?.ticket) {
-        return res.status(500).json({ error: "ticket_failed", detail: ticketResp.text });
-      }
-      res.setHeader(
-        "WWW-Authenticate",
-        `UMA realm="${ac.config.realm}", as_uri="${ac.discovery.issuer}", ticket="${ticketResp.json.ticket}"`
-      );
-      return res.status(401).json({ error: "uma_challenge" });
-    }
-
-    return res.status(403).json({ error: "access_denied" });
-  };
-}
-
-function parseUmaChallenge(headerVal) {
-  must(headerVal && headerVal.startsWith("UMA "), `expected UMA challenge, got ${headerVal}`);
-  const out = {};
-  for (const m of headerVal.matchAll(/(\w+)="([^"]+)"/g)) {
-    out[m[1]] = m[2];
-  }
-  return out;
-}
-
-await step("lazy-load-paths + http-method-as-scope + UMA 401 challenge -> ticket -> RPT -> retry (GET 200, DELETE 403)", async () => {
-  const app = express();
-  app.use(
-    createPolicyEnforcer({
-      authzClient,
-      pat: clientPat,
-      config: {
-        enforcementMode: "ENFORCING",
-        lazyLoadPaths: true,
-        httpMethodAsScope: true,
-        userManagedAccess: true,
-      },
-    })
-  );
-  app.get("/documents/:id", (req, res) => res.json({ doc: req.params.id, method: "GET" }));
-  app.delete("/documents/:id", (req, res) => res.json({ doc: req.params.id, method: "DELETE" }));
-  app.get("/unprotected-secret", (_req, res) => res.json({ secret: true }));
-
-  const server = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
-  try {
-    const port = server.address().port;
-
-    // 1. GET /documents/42 without RPT -> 401 WWW-Authenticate: UMA ... ticket=...
-    const chalGet = await httpReq(`http://127.0.0.1:${port}/documents/42`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${adaToken}` },
-    });
-    must(chalGet.status === 401, `expected 401 UMA challenge, got ${chalGet.status} ${chalGet.text}`);
-    const uma = parseUmaChallenge(chalGet.headers.get("www-authenticate"));
-    must(uma.realm === realm && uma.as_uri === `${baseUrl}/realms/${realm}` && uma.ticket, `bad UMA challenge: ${JSON.stringify(uma)}`);
-
-    // 2. Client exchanges ticket at as_uri's token endpoint -> gets RPT -> retries GET -> 200!
-    const rptResp = await authzClient.authorization(adaToken).authorize({ ticket: uma.ticket });
-    must(rptResp.status === 200 && rptResp.json?.access_token, `RPT exchange failed: ${rptResp.status} ${rptResp.text}`);
-    const retryGet = await httpReq(`http://127.0.0.1:${port}/documents/42`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${rptResp.json.access_token}` },
-    });
-    must(retryGet.status === 200 && retryGet.json?.doc === "42", `retry with RPT failed: ${retryGet.status} ${retryGet.text}`);
-
-    // 3. DELETE /documents/42 -> 401 UMA challenge (scope=DELETE via http-method-as-scope) -> exchange denied (403 access_denied)!
-    const chalDel = await httpReq(`http://127.0.0.1:${port}/documents/42`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${adaToken}` },
-    });
-    must(chalDel.status === 401, `expected 401 challenge on DELETE, got ${chalDel.status}`);
-    const umaDel = parseUmaChallenge(chalDel.headers.get("www-authenticate"));
-    const delRpt = await authzClient.authorization(adaToken).authorize({ ticket: umaDel.ticket });
-    must(delRpt.status === 403 && delRpt.json?.error === "access_denied", `DELETE ticket exchange expected 403 access_denied, got ${delRpt.status} ${delRpt.text}`);
-
-    // 4. ENFORCING mode denies unmatched path (/unprotected-secret -> 403).
-    const unmatched = await httpReq(`http://127.0.0.1:${port}/unprotected-secret`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${adaToken}` },
-    });
-    must(unmatched.status === 403, `ENFORCING mode must deny unmatched path, got ${unmatched.status}`);
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
-});
-
-await step("enforcement-mode PERMISSIVE (eager load: allows unmatched path, still enforces matched path) & DISABLED", async () => {
-  for (const mode of ["PERMISSIVE", "DISABLED"]) {
-    const app = express();
-    app.use(
-      createPolicyEnforcer({
-        authzClient,
-        pat: clientPat,
-        config: {
-          enforcementMode: mode,
-          lazyLoadPaths: false,
-          httpMethodAsScope: true,
-          userManagedAccess: true,
-        },
-      })
-    );
-    app.get("/unprotected-public", (_req, res) => res.json({ mode, public: true }));
-    app.get("/documents/:id", (req, res) => res.json({ mode, doc: req.params.id }));
-
-    const server = await new Promise((resolve) => {
-      const s = app.listen(0, "127.0.0.1", () => resolve(s));
-    });
-    try {
-      const port = server.address().port;
-      const pub = await httpReq(`http://127.0.0.1:${port}/unprotected-public`);
-      must(pub.status === 200 && pub.json?.public === true, `${mode} unmatched expected 200, got ${pub.status}`);
-      const matched = await httpReq(`http://127.0.0.1:${port}/documents/7`);
-      if (mode === "PERMISSIVE") {
-        must(matched.status === 401 && matched.headers.get("www-authenticate")?.startsWith("UMA "), `PERMISSIVE matched path must enforce (401 UMA), got ${matched.status}`);
-      } else {
-        must(matched.status === 200, `DISABLED mode must bypass enforcement, got ${matched.status}`);
-      }
-    } finally {
-      await new Promise((resolve) => server.close(resolve));
-    }
   }
 });
 

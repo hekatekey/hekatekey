@@ -110,6 +110,7 @@ def main() -> int:
 
     work = Path(tempfile.mkdtemp(prefix="hekatekey-authz-interop-"))
     proc: subprocess.Popen | None = None
+    log_f = None
     try:
         port = free_port()
         # Use 127.0.0.1 for local HTTP; if also running Dockerized kcadm, bind 0.0.0.0.
@@ -210,6 +211,8 @@ passwordGrant = true
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        if log_f is not None:
+            log_f.close()
         drop_database(args.database_url, db_url, db_name)
         shutil.rmtree(work, ignore_errors=True)
 
