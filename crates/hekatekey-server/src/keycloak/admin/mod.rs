@@ -146,6 +146,45 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/authentication/flows/{{alias}}/executions"),
             get(authentication_flows::executions).put(authentication_flows::update_executions),
         )
+        .at(
+            &format!("{r}/authentication/flows/{{alias}}/copy"),
+            post(authentication_flows::copy_flow),
+        )
+        .at(
+            &format!("{r}/authentication/flows/{{alias}}/executions/flow"),
+            post(authentication_flows::add_execution_flow),
+        )
+        .at(
+            &format!("{r}/authentication/flows/{{alias}}/executions/execution"),
+            post(authentication_flows::add_execution),
+        )
+        .at(
+            &format!("{r}/authentication/executions"),
+            post(authentication_flows::create_execution),
+        )
+        .at(
+            &format!("{r}/authentication/executions/{{id}}"),
+            get(authentication_flows::get_execution).delete(authentication_flows::delete_execution),
+        )
+        .at(
+            &format!("{r}/authentication/executions/{{id}}/raise-priority"),
+            post(authentication_flows::raise_priority),
+        )
+        .at(
+            &format!("{r}/authentication/executions/{{id}}/lower-priority"),
+            post(authentication_flows::lower_priority),
+        )
+        .at(
+            &format!("{r}/authentication/executions/{{id}}/config"),
+            get(authentication_flows::get_execution_config)
+                .post(authentication_flows::create_execution_config),
+        )
+        .at(
+            &format!("{r}/authentication/config/{{id}}"),
+            get(authentication_flows::get_config)
+                .put(authentication_flows::update_config)
+                .delete(authentication_flows::delete_config),
+        )
         .only(&format!("{r}/partialImport"), post(partial::import))
         .only(&format!("{r}/partial-export"), post(partial::export))
         // cache clearing, localization, initial access tokens
