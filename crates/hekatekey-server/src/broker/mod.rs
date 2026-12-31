@@ -11,6 +11,7 @@
 pub(crate) mod account;
 pub mod admin;
 mod client;
+pub mod first_login;
 pub mod flow;
 mod freshness;
 pub(crate) mod token;

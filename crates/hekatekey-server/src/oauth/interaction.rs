@@ -80,6 +80,49 @@ pub struct PendingSecondFactor {
     pub evidence: Option<Evidence>,
 }
 
+/// Which first-broker-login step is awaiting user input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingBrokerKind {
+    /// Review and confirm profile fields before creating a new federated user.
+    ReviewProfile,
+    /// Confirm linking the federated subject to an existing local account by
+    /// authenticating with the existing account's credentials.
+    ConfirmLink,
+}
+
+/// A verified upstream broker login waiting for first-broker-login user action
+/// (`idp-review-profile` or `idp-confirm-link`) inside a browser-bound
+/// interaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBrokerLogin {
+    pub kind: PendingBrokerKind,
+    pub org_id: Uuid,
+    pub provider_id: Uuid,
+    pub provider_version: DateTime<Utc>,
+    pub provider_alias: String,
+    pub provider_name: String,
+    pub issuer: String,
+    pub protocol: crate::broker::account::Protocol,
+    pub subject: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub auth_time: DateTime<Utc>,
+    /// Existing local member awaiting ownership verification (`ConfirmLink`).
+    #[serde(default)]
+    pub existing_user_id: Option<Uuid>,
+}
+
 /// What the interaction has established so far. Stored as JSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InteractionState {
@@ -92,6 +135,8 @@ pub struct InteractionState {
     pub authenticated: Option<Authenticated>,
     #[serde(default)]
     pub pending_second_factor: Option<PendingSecondFactor>,
+    #[serde(default)]
+    pub pending_broker: Option<PendingBrokerLogin>,
     /// The organization the user picked on the picker.
     #[serde(default)]
     pub organization_id: Option<Uuid>,
@@ -156,6 +201,7 @@ impl InteractionState {
             locale: None,
             authenticated: None,
             pending_second_factor: None,
+            pending_broker: None,
             signs_in_again: false,
             must_change_password: false,
             organization_id: None,

@@ -19,6 +19,9 @@
   <label class="ws-check"><input type="checkbox" id="remember-me" name="rememberMe" value="on"{% if remembered %} checked{% endif %}> {{ t["login.remember_me"] }}</label>
   {% endif %}
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
+  {% if org_discovery %}
+  <button class="ws-button ws-button-secondary" id="org-discover-submit" name="discover" value="1" type="submit" formnovalidate>{{ t["login.continue_sso"] }}</button>
+  {% endif %}
 </form>
 {% if reset_password_url %}<p class="ws-note"><a id="forgot-password" href="{{ reset_password_url }}">{{ t["login.forgot_password"] }}</a></p>{% endif %}
 {% if registration_url %}<p class="ws-note"><a id="register-link" href="{{ registration_url }}">{{ t["login.register"] }}</a></p>{% endif %}

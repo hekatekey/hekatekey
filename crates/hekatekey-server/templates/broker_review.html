@@ -1,0 +1,30 @@
+{% extends "base_builtin.html" %}
+{% block title %}{{ t["broker.review.title"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title" id="broker-review-heading">{{ t["broker.review.heading"] }}</h1>
+<p class="ws-subtitle">{{ t["broker.review.subtitle"] }} <strong>{{ broker.provider_name }}</strong></p>
+{% if form.error %}<div class="ws-alert" role="alert" id="broker-review-error">{{ form.error }}</div>{% endif %}
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if not broker.email_as_username %}
+  <div class="ws-field">
+    <label class="ws-label" for="username">{{ t["broker.review.username"] }}</label>
+    <input class="ws-input" id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="320" required value="{{ broker.username or '' }}"{% if not broker.username %} autofocus{% endif %}>
+  </div>
+  {% endif %}
+  <div class="ws-field">
+    <label class="ws-label" for="email">{{ t["broker.review.email"] }}</label>
+    <input class="ws-input" id="email" name="email" type="email" autocomplete="email" maxlength="320" required value="{{ broker.email or '' }}">
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="firstName">{{ t["broker.review.first_name"] }}</label>
+    <input class="ws-input" id="firstName" name="firstName" type="text" autocomplete="given-name" maxlength="255" required value="{{ broker.first_name or '' }}">
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="lastName">{{ t["broker.review.last_name"] }}</label>
+    <input class="ws-input" id="lastName" name="lastName" type="text" autocomplete="family-name" maxlength="255" required value="{{ broker.last_name or '' }}">
+  </div>
+  <button class="ws-button" id="broker-review-submit" type="submit">{{ t["broker.review.submit"] }}</button>
+</form>
+{% endblock %}

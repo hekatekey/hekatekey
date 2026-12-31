@@ -506,7 +506,8 @@ async fn complete(
     // 4. The authorization request this sign-in was for must still be this
     // browser's, and the sign-in as recent as it asked. A sign-in that is
     // refused here leaves nothing behind.
-    let interaction = waiting(state, broker_state.interaction_id, headers, org_id, posted).await?;
+    let mut interaction =
+        waiting(state, broker_state.interaction_id, headers, org_id, posted).await?;
     if broker_state.interaction_id.is_some() && interaction.is_none() {
         return Err(refused(
             "the sign-in request has expired: start again from the application".into(),
@@ -528,6 +529,34 @@ async fn complete(
             return Err(error);
         }
     };
+
+    // 4b. First broker login steps (`idp-confirm-link` / `idp-review-profile`)
+    // when this sign-in belongs to an interactive OAuth authorization flow.
+    if let Some(ref mut interactive) = interaction {
+        if let Some(step_path) = super::first_login::maybe_pause(
+            state,
+            client_ctx,
+            org_id,
+            &provider,
+            &verified,
+            auth_time,
+            interactive,
+        )
+        .await?
+        {
+            let target = if posted {
+                resume_url(state, interactive.id).await
+            } else {
+                let base = crate::ui::render::base_path(state).await;
+                format!("{base}{step_path}?interaction={}", interactive.id)
+            };
+            let clear = federated::clear_binding_cookie(binding, raw_state, secure);
+            return Ok(interaction::with_cookies(
+                crate::oauth::see_other(&target),
+                vec![clear],
+            ));
+        }
+    }
 
     // 5. Resolve, link, or JIT-provision the local account, and check its
     // standing. Nothing about it is looked at before `began_at`.

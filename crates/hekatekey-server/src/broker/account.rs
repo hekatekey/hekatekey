@@ -107,7 +107,7 @@ impl Voucher<'_> {
 
     /// The link of `identity`. One by what it was known by before becomes
     /// this one, or goes if there is this one.
-    async fn link_of(
+    pub(super) async fn link_of(
         &self,
         state: &HekatekeyState,
         ctx: &ClientContext,
@@ -135,7 +135,7 @@ impl Voucher<'_> {
 
     /// `None` when the provider changed since the sign-in read it: the
     /// subject may be somebody else's by now.
-    async fn link(
+    pub(super) async fn link(
         &self,
         state: &HekatekeyState,
         user_id: Uuid,
@@ -148,7 +148,7 @@ impl Voucher<'_> {
             .map_err(|e| internal_error("linking a federated identity", e))
     }
 
-    async fn record(
+    pub(super) async fn record(
         &self,
         state: &HekatekeyState,
         ctx: &ClientContext,
@@ -185,7 +185,7 @@ pub(super) fn provider_changed() -> Refusal {
 }
 
 /// The account that has `email`, whatever organization it is in.
-async fn account_with_email(
+pub(super) async fn account_with_email(
     state: &HekatekeyState,
     org_id: Uuid,
     email: &str,
@@ -216,7 +216,7 @@ async fn is_active_member(state: &HekatekeyState, org_id: Uuid, user_id: Uuid) -
 }
 
 /// Whether `name` is the user name of a client's service account.
-async fn is_service_account_name(
+pub(super) async fn is_service_account_name(
     state: &HekatekeyState,
     org_id: Uuid,
     name: &str,
@@ -422,7 +422,7 @@ pub(crate) async fn resolve(
     allowed.map(|()| resolved)
 }
 
-async fn may_sign_in(
+pub(super) async fn may_sign_in(
     state: &HekatekeyState,
     ctx: &ClientContext,
     org_id: Uuid,

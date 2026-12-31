@@ -60,7 +60,7 @@ mod installation;
 mod keys;
 mod localization;
 mod mappers;
-mod organizations;
+pub(crate) mod organizations;
 mod partial;
 mod permissions;
 mod profile;

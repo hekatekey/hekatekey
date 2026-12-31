@@ -81,6 +81,14 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../../templates/update_email.html"),
     ),
     (
+        "broker_review.html",
+        include_str!("../../templates/broker_review.html"),
+    ),
+    (
+        "broker_confirm_link.html",
+        include_str!("../../templates/broker_confirm_link.html"),
+    ),
+    (
         "form_post.html",
         include_str!("../../templates/form_post.html"),
     ),
@@ -126,6 +134,10 @@ pub enum Page {
     Reset,
     /// Confirming a new account email without changing it on the link's GET.
     UpdateEmail,
+    /// First broker login: review and complete user profile before provisioning.
+    BrokerReview,
+    /// First broker login: confirm linking to an existing local account.
+    BrokerConfirmLink,
 }
 
 impl Page {
@@ -161,6 +173,8 @@ impl Page {
             Page::RequiredAction => "required_action.html",
             Page::Reset => "reset_password.html",
             Page::UpdateEmail => "update_email.html",
+            Page::BrokerReview => "broker_review.html",
+            Page::BrokerConfirmLink => "broker_confirm_link.html",
         }
     }
 
@@ -183,6 +197,8 @@ impl Page {
             Page::RequiredAction => "required_action",
             Page::Reset => "reset_password",
             Page::UpdateEmail => "update_email",
+            Page::BrokerReview => "broker_review",
+            Page::BrokerConfirmLink => "broker_confirm_link",
         }
     }
 }
@@ -207,7 +223,13 @@ impl PageTemplates {
     fn customizes(&self, page: Page) -> bool {
         let extends_layout = !matches!(
             page,
-            Page::FormPost | Page::FrontchannelLogout | Page::RequiredAction | Page::Reset
+            Page::FormPost
+                | Page::FrontchannelLogout
+                | Page::RequiredAction
+                | Page::Reset
+                | Page::UpdateEmail
+                | Page::BrokerReview
+                | Page::BrokerConfirmLink
         );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
@@ -448,6 +470,25 @@ pub fn fixture_context(page: Page) -> Value {
         Page::UpdateEmail => json!({
             "update_email": {"token": "t"},
         }),
+        Page::BrokerReview => json!({
+            "form": {"error": null},
+            "broker": {
+                "provider_name": "Corp IdP",
+                "email_as_username": false,
+                "username": "ada",
+                "email": "ada@fixture.example",
+                "first_name": "Ada",
+                "last_name": "Lovelace",
+            },
+        }),
+        Page::BrokerConfirmLink => json!({
+            "form": {"error": null},
+            "broker": {
+                "provider_name": "Corp IdP",
+                "email": "ada@fixture.example",
+                "requires_mfa": false,
+            },
+        }),
     };
     if let (Some(base), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
@@ -485,6 +526,13 @@ pub fn contract(page: Page) -> &'static [&'static str] {
         Page::RequiredAction => &[".ws-title"],
         Page::Reset => &[".ws-title"],
         Page::UpdateEmail => &["#update-email-confirmation", "button#update-email-submit"],
+        Page::BrokerReview => &[
+            "input[name=email]",
+            "input[name=firstName]",
+            "input[name=lastName]",
+            "button#broker-review-submit",
+        ],
+        Page::BrokerConfirmLink => &["input[name=password]", "button#broker-confirm-link-submit"],
     }
 }
 

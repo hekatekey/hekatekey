@@ -226,8 +226,12 @@ async fn describe(
                 "scopes": descriptions,
             })
         }
-        // An application-initiated action runs in the browser, after resume.
-        Ok(Step::Resume) | Ok(Step::RequiredAction { .. }) | Ok(Step::Done(_)) => {
+        // An application-initiated action or first-broker-login step runs in the browser, after resume.
+        Ok(Step::Resume)
+        | Ok(Step::RequiredAction { .. })
+        | Ok(Step::BrokerReview)
+        | Ok(Step::BrokerConfirmLink)
+        | Ok(Step::Done(_)) => {
             json!({ "step": "complete", "redirectTo": resume })
         }
         // The error is delivered to the client when the browser resumes.
