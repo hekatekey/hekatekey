@@ -31,7 +31,7 @@ async fn start_mock_server() -> (String, Arc<Captured>) {
             get(|| async {
                 Json(json!({
                     "issuer": "http://127.0.0.1",
-                    "id_token_signing_alg_values_supported": ["ML-DSA-65", "ML-DSA-87", "ES256"],
+                    "id_token_signing_alg_values_supported": ["ML-DSA-65", "ML-DSA-87", "\u{20ac}", "a\u{00e9}", "a\u{00e9}bbbb", "ES256"],
                     "dpop_signing_alg_values_supported": ["ML-DSA-65", "ES256"],
                     "pushed_authorization_request_endpoint": "http://127.0.0.1/oauth/par",
                     "backchannel_authentication_endpoint": "http://127.0.0.1/oauth/bc-authorize"
@@ -150,19 +150,23 @@ async fn start_mock_server() -> (String, Arc<Captured>) {
         .route(
             "/admin/realms/{realm}/testSMTPConnection",
             post(|Json(body): Json<Value>| async move {
-                if body.get("host").and_then(Value::as_str) == Some("fail.smtp.test") {
-                    // Simulate a buggy upstream echoing the secret back to prove
-                    // the MCP client scrubs it before returning to the caller.
-                    let pwd = body
-                        .get("password")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    return (
+                match body.get("host").and_then(Value::as_str) {
+                    Some("fail.smtp.test") => {
+                        let pwd = body
+                            .get("password")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": format!("auth failed with password {pwd}") })),
+                        )
+                    }
+                    Some("fail-stored.smtp.test") => (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": format!("auth failed with password {pwd}") })),
-                    );
+                        Json(json!({ "error": "upstream reflected stored-secret-731" })),
+                    ),
+                    _ => (StatusCode::NO_CONTENT, Json(Value::Null)),
                 }
-                (StatusCode::NO_CONTENT, Json(Value::Null))
             }),
         )
         .route(
@@ -390,6 +394,42 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
     .await;
     assert_eq!(bad_reg["error"]["code"], -32602);
     assert!(!bad_reg.to_string().contains("LEAKED_PRIV"));
+
+    // Nested private key inside an unknown object or array must also be rejected before network I/O.
+    for (nested_jwks, sentinel) in [
+        (
+            json!({
+                "keys": [{
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "x": "abc",
+                    "nested": { "priv": "NESTED_OBJ_SECRET" }
+                }]
+            }),
+            "NESTED_OBJ_SECRET",
+        ),
+        (
+            json!({
+                "keys": [{
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "x": "abc",
+                    "items": [[{ "seed": "NESTED_ARR_SECRET" }]]
+                }]
+            }),
+            "NESTED_ARR_SECRET",
+        ),
+    ] {
+        let resp = call_tool(
+            &server,
+            "hekatekey_register_agent",
+            json!({ "name": "nested-bad", "jwks": nested_jwks }),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert!(!resp.to_string().contains(sentinel), "{resp}");
+    }
+
     assert_eq!(
         captured.requests.lock().unwrap().len(),
         before_count,
@@ -500,9 +540,31 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
     assert_eq!(smtp_err["result"]["isError"], true);
     assert!(
         !smtp_err.to_string().contains(smtp_secret),
-        "SMTP password must be scrubbed from error: {smtp_err}"
+        "SMTP password must never appear in error: {smtp_err}"
     );
-    assert!(smtp_err.to_string().contains("[REDACTED]"));
+    assert!(smtp_err.to_string().contains("HTTP 500"), "{smtp_err}");
+
+    // Even when `password` is omitted (testing a realm's stored SMTP password),
+    // raw upstream error bodies must never be reflected back.
+    let smtp_stored_err = call_tool(
+        &server,
+        "hekatekey_test_smtp_connection",
+        json!({
+            "realm": "acme",
+            "host": "fail-stored.smtp.test",
+            "from": "noreply@example.test"
+        }),
+    )
+    .await;
+    assert_eq!(smtp_stored_err["result"]["isError"], true);
+    assert!(
+        !smtp_stored_err.to_string().contains("stored-secret-731"),
+        "stored SMTP password must never be reflected: {smtp_stored_err}"
+    );
+    assert!(
+        smtp_stored_err.to_string().contains("HTTP 500"),
+        "{smtp_stored_err}"
+    );
 
     // 6. Partial import
     let pi = parsed_result(

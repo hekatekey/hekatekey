@@ -21,6 +21,9 @@ pub const MAX_AGENT_JWKS_KEYS: usize = 10;
 /// Maximum RFC 8693 `act` chain nesting depth inspected.
 const MAX_ACT_CHAIN_DEPTH: usize = 16;
 
+/// Maximum JSON nesting depth traversed when scanning for private JWK members.
+const MAX_JWK_SCAN_DEPTH: usize = 32;
+
 /// Forbidden private / symmetric key members in public JWKs (RFC 7517, RFC 7518,
 /// RFC 8037, draft-ietf-jose-pqc-kem / ML-DSA AKP).
 pub const PRIVATE_JWK_MEMBERS: &[&str] =
@@ -38,25 +41,89 @@ fn is_pqc_mldsa_alg(alg: &str) -> bool {
         || alg.eq_ignore_ascii_case("ML-DSA-87")
 }
 
+/// Recursively scan a JSON value for any key in [`PRIVATE_JWK_MEMBERS`],
+/// returning the first forbidden key name encountered (or a depth-exceeded marker).
+fn find_private_jwk_member(value: &Value, depth: usize) -> Result<Option<&'static str>, McpError> {
+    if depth > MAX_JWK_SCAN_DEPTH {
+        return Err(McpError::InvalidArgument {
+            field: "jwk".into(),
+            reason: "JWK nesting depth exceeds safe limit".into(),
+        });
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(&forbidden) = PRIVATE_JWK_MEMBERS.iter().find(|&&m| m == k.as_str()) {
+                    return Ok(Some(forbidden));
+                }
+                if let Some(nested) = find_private_jwk_member(v, depth + 1)? {
+                    return Ok(Some(nested));
+                }
+            }
+            Ok(None)
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(nested) = find_private_jwk_member(item, depth + 1)? {
+                    return Ok(Some(nested));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Recursively strip any key in [`PRIVATE_JWK_MEMBERS`] from a JSON value (used
+/// to sanitize `header.jwk` in `hekatekey_inspect_token`). Returns `true` if any
+/// private key material was removed.
+fn strip_private_jwk_members(value: &mut Value, depth: usize) -> bool {
+    if depth > MAX_JWK_SCAN_DEPTH {
+        return false;
+    }
+    let mut stripped = false;
+    match value {
+        Value::Object(map) => {
+            let before = map.len();
+            map.retain(|k, _| !PRIVATE_JWK_MEMBERS.contains(&k.as_str()));
+            if map.len() != before {
+                stripped = true;
+            }
+            for v in map.values_mut() {
+                if strip_private_jwk_members(v, depth + 1) {
+                    stripped = true;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                if strip_private_jwk_members(item, depth + 1) {
+                    stripped = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    stripped
+}
+
 /// Compute an RFC 7638 SHA-256 JWK thumbprint (`kid`) for a public JWK.
 ///
 /// Supports `EC`, `RSA`, `OKP`, and post-quantum `AKP` (`ML-DSA-65`/`ML-DSA-87`).
 /// Strictly rejects any JWK containing private or symmetric key members
-/// (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`, `seed`) without
-/// echoing any private member values in errors.
+/// (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`, `seed`) at any nesting
+/// depth without echoing any private member values in errors.
 pub fn compute_jwk_thumbprint(jwk: &Value) -> Result<Value, McpError> {
     let obj = jwk.as_object().ok_or_else(|| McpError::InvalidArgument {
         field: "jwk".into(),
         reason: "must be a JSON object".into(),
     })?;
 
-    for key in obj.keys() {
-        if PRIVATE_JWK_MEMBERS.contains(&key.as_str()) {
-            return Err(McpError::InvalidArgument {
-                field: "jwk".into(),
-                reason: format!("private JWK member `{key}` is forbidden in public JWKs"),
-            });
-        }
+    if let Some(forbidden) = find_private_jwk_member(jwk, 0)? {
+        return Err(McpError::InvalidArgument {
+            field: "jwk".into(),
+            reason: format!("private JWK member `{forbidden}` is forbidden in public JWKs"),
+        });
     }
 
     let kty = obj.get("kty").and_then(Value::as_str).unwrap_or("");
@@ -141,8 +208,15 @@ pub fn compute_jwk_thumbprint(jwk: &Value) -> Result<Value, McpError> {
 }
 
 /// Strictly validate a public JWKS object before sending it to the server for
-/// agent registration (1..=10 valid public keys, zero private key members).
+/// agent registration (1..=10 valid public keys, zero private key members at
+/// any nesting depth).
 pub fn validate_public_jwks(jwks: &Value) -> Result<(), McpError> {
+    if let Some(forbidden) = find_private_jwk_member(jwks, 0)? {
+        return Err(McpError::InvalidArgument {
+            field: "jwks".into(),
+            reason: format!("private JWK member `{forbidden}` is forbidden in public JWKS"),
+        });
+    }
     let keys = jwks
         .as_object()
         .and_then(|obj| obj.get("keys"))
@@ -188,12 +262,12 @@ fn decode_jwt_object(segment: &str, label: &str) -> Result<Map<String, Value>, M
     }
 }
 
-fn extract_act_chain(act: Option<&Value>) -> Vec<Value> {
+fn extract_act_chain(act: Option<&Value>) -> (Vec<Value>, bool) {
     let mut chain = Vec::new();
     let mut current = act;
     while let Some(Value::Object(obj)) = current {
         if chain.len() >= MAX_ACT_CHAIN_DEPTH {
-            break;
+            return (chain, true);
         }
         chain.push(json!({
             "sub": obj.get("sub").cloned().unwrap_or(Value::Null),
@@ -202,7 +276,7 @@ fn extract_act_chain(act: Option<&Value>) -> Vec<Value> {
         }));
         current = obj.get("act");
     }
-    chain
+    (chain, false)
 }
 
 fn format_epoch_seconds(secs: i64) -> Option<String> {
@@ -213,11 +287,17 @@ fn format_epoch_seconds(secs: i64) -> Option<String> {
 fn strip_auth_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     for prefix in ["Bearer", "DPoP"] {
-        if trimmed.len() > prefix.len()
-            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
-            && trimmed.as_bytes()[prefix.len()].is_ascii_whitespace()
+        let len = prefix.len();
+        if trimmed
+            .as_bytes()
+            .get(..len)
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+            && trimmed
+                .as_bytes()
+                .get(len)
+                .is_some_and(u8::is_ascii_whitespace)
         {
-            return trimmed[prefix.len()..].trim_start();
+            return trimmed.get(len..).unwrap_or("").trim_start();
         }
     }
     trimmed
@@ -243,7 +323,7 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
         });
     };
 
-    let header = decode_jwt_object(header_seg, "header")?;
+    let mut header = decode_jwt_object(header_seg, "header")?;
     let claims = decode_jwt_object(payload_seg, "payload")?;
     let sig_bytes = if sig_seg.is_empty() {
         0usize
@@ -251,7 +331,18 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
         decode_b64url(sig_seg, "signature")?.len()
     };
 
-    let act_chain = extract_act_chain(claims.get("act"));
+    let mut warnings: Vec<String> = Vec::new();
+
+    if let Some(jwk_val) = header.get_mut("jwk") {
+        if strip_private_jwk_members(jwk_val, 0) {
+            warnings.push(
+                "Token header `jwk` contained private key material which was redacted from output."
+                    .into(),
+            );
+        }
+    }
+
+    let (act_chain, act_truncated) = extract_act_chain(claims.get("act"));
     let scopes: Vec<String> = claims
         .get("scope")
         .and_then(Value::as_str)
@@ -274,10 +365,9 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
         json!({ "type": "none (bearer)" })
     };
 
-    let mut warnings: Vec<String> = Vec::new();
     if alg.is_empty() || alg.eq_ignore_ascii_case("none") {
         warnings.push("Token uses missing or \"none\" signing algorithm.".into());
-    } else if alg.len() >= 2 && alg[..2].eq_ignore_ascii_case("HS") {
+    } else if alg.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("HS")) {
         warnings.push(format!(
             "Token uses symmetric HMAC algorithm ({alg}) instead of asymmetric signing."
         ));
@@ -289,17 +379,31 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
         warnings
             .push("Token has no DPoP (cnf.jkt) or mTLS (cnf.x5t#S256) sender constraint.".into());
     }
-    if let (Some(true), Some(exp_val)) = (expired, exp) {
-        warnings.push(format!("Token expired {}s ago.", now_seconds - exp_val));
+    match (expired, exp) {
+        (Some(true), Some(exp_val)) => {
+            warnings.push(format!(
+                "Token expired {}s ago.",
+                now_seconds.saturating_sub(exp_val)
+            ));
+        }
+        (None, None) => {
+            warnings.push("Token has no expiration (exp) claim.".into());
+        }
+        _ => {}
     }
     if let Some(nbf_val) = nbf {
         if now_seconds < nbf_val {
             let label = format_epoch_seconds(nbf_val).unwrap_or_else(|| format!("epoch {nbf_val}"));
             warnings.push(format!(
                 "Token is not valid before {label} ({}s in the future).",
-                nbf_val - now_seconds
+                nbf_val.saturating_sub(now_seconds)
             ));
         }
+    }
+    if act_truncated {
+        warnings.push(format!(
+            "Delegation act chain exceeded {MAX_ACT_CHAIN_DEPTH} hops and was truncated."
+        ));
     }
     if !act_chain.is_empty() && is_non_empty_str(&claims, "sub").is_none() {
         warnings.push("Delegated act claim present without human/subject sub claim.".into());
@@ -385,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn thumbprint_rejects_every_private_member_without_echoing_value() {
+    fn thumbprint_rejects_every_private_member_including_nested_without_echoing_value() {
         for forbidden in PRIVATE_JWK_MEMBERS {
             let secret_val = format!("SUPER_SECRET_{forbidden}_VALUE");
             let mut obj = Map::new();
@@ -406,6 +510,33 @@ mod tests {
                 "error must never echo private key value: {msg}"
             );
         }
+
+        // Nested private member inside an unknown field in validate_public_jwks
+        let nested_jwks = json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "abc",
+                "meta": { "backup": [{ "seed": "TOP_SECRET_NESTED_SEED" }] }
+            }]
+        });
+        let err = validate_public_jwks(&nested_jwks).unwrap_err();
+        assert!(err.to_string().contains("seed"), "{err}");
+        assert!(!err.to_string().contains("TOP_SECRET_NESTED_SEED"), "{err}");
+
+        // Excessive nesting depth (> MAX_JWK_SCAN_DEPTH = 32) must be rejected cleanly.
+        let mut deep = json!("leaf");
+        for _ in 0..40 {
+            deep = json!([deep]);
+        }
+        let deep_jwk = json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "abc",
+            "deep": deep
+        });
+        let err = compute_jwk_thumbprint(&deep_jwk).unwrap_err();
+        assert!(err.to_string().contains("nesting depth"), "{err}");
     }
 
     #[test]
@@ -445,6 +576,89 @@ mod tests {
         assert_eq!(inspected["expired"], false);
         assert_eq!(inspected["signature_bytes"], 3309);
         assert!(inspected["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inspect_token_handles_multibyte_utf8_and_extreme_timestamps_without_panic() {
+        // Multi-byte UTF-8 in `alg` (previously unsafe to byte-slice at index 2)
+        let utf8_alg = make_jwt(
+            json!({ "alg": "a\u{00e9}", "typ": "JWT" }),
+            json!({ "sub": "u1", "exp": i64::MIN, "nbf": i64::MAX }),
+            b"sig",
+        );
+        let inspected = inspect_token(&utf8_alg, 1_900_000_000).unwrap();
+        assert_eq!(inspected["header"]["alg"], "a\u{00e9}");
+        assert_eq!(inspected["expired"], true);
+
+        // Multi-byte UTF-8 near auth prefix length (6 bytes = "Beare" + 2-byte 'é')
+        let err = inspect_token("Beare\u{00e9}.x.y", 1_900_000_000).unwrap_err();
+        assert!(
+            err.to_string().contains("base64url") || err.to_string().contains("JSON"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn inspect_token_redacts_header_jwk_private_members_and_warns_on_truncation_and_missing_exp() {
+        // Build an 18-hop nested `act` chain (> MAX_ACT_CHAIN_DEPTH = 16)
+        let mut act = json!({ "sub": "agent-17" });
+        for i in (0..17).rev() {
+            act = json!({ "sub": format!("agent-{i}"), "act": act });
+        }
+
+        let jwt = make_jwt(
+            json!({
+                "alg": "ES256",
+                "typ": "dpop+jwt",
+                "jwk": {
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": "pub-x",
+                    "y": "pub-y",
+                    "d": "LEAKED_DPOP_PRIVATE_D",
+                    "extra": { "seed": "LEAKED_NESTED_SEED" }
+                }
+            }),
+            json!({
+                "sub": "user-1",
+                "cnf": { "jkt": "ok" },
+                "act": act
+            }),
+            b"sig",
+        );
+
+        let inspected = inspect_token(&jwt, 1_900_000_000).unwrap();
+        let serialized = inspected.to_string();
+        assert!(
+            !serialized.contains("LEAKED_DPOP_PRIVATE_D"),
+            "{serialized}"
+        );
+        assert!(!serialized.contains("LEAKED_NESTED_SEED"), "{serialized}");
+        assert!(inspected["header"]["jwk"].get("d").is_none());
+        assert_eq!(inspected["header"]["jwk"]["x"], "pub-x");
+        assert_eq!(
+            inspected["delegation_act_chain"].as_array().unwrap().len(),
+            16
+        );
+
+        let warnings: Vec<&str> = inspected["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            warnings.iter().any(|w| w.contains("private key material")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no expiration (exp)")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("truncated")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -12,8 +12,12 @@ use crate::tools::ToolRegistry;
 /// Latest MCP protocol version supported by this server.
 pub const PROTOCOL_VERSION_LATEST: &str = "2025-11-25";
 /// All MCP protocol versions accepted for client compatibility.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+///
+/// `2025-03-26` is intentionally omitted because it mandated JSON-RPC batch
+/// arrays, whereas `2025-11-25`, `2025-06-18`, and `2024-11-05` use single
+/// message frames. Clients requesting `2025-03-26` negotiate cleanly to
+/// [`PROTOCOL_VERSION_LATEST`].
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2024-11-05"];
 /// Previous MCP protocol version kept as a named constant for backwards compatibility.
 pub const PROTOCOL_VERSION_COMPAT: &str = "2024-11-05";
 
@@ -558,6 +562,17 @@ mod tests {
             assert!(init["result"]["capabilities"]["resources"].is_object());
             assert!(init["result"]["capabilities"]["prompts"].is_object());
         }
+
+        let init_batch_spec = server
+            .handle_line_value(
+                r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            init_batch_spec["result"]["protocolVersion"],
+            PROTOCOL_VERSION_LATEST
+        );
 
         let init_unknown = server
             .handle_line_value(

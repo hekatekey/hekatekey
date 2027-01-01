@@ -701,11 +701,11 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_check_discovery",
-            description: "Fetch and audit OIDC Discovery (`/.well-known/openid-configuration`), OAuth 2.0 Authorization Server Metadata (`/.well-known/oauth-authorization-server`), or RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`) on the configured HekateKey server, summarizing `ML-DSA-65`/`ML-DSA-87` PQC support, DPoP, PAR, and CIBA endpoints.",
+            description: "Fetch and audit OIDC Discovery (`/.well-known/openid-configuration`), OAuth 2.0 Authorization Server Metadata (`/.well-known/oauth-authorization-server`), or RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`) on the configured server URL, summarizing `ML-DSA-65`/`ML-DSA-87` PQC support, DPoP, PAR, and CIBA endpoints. Note: `protected-resource` (RFC 9728) targets an OAuth Resource Server (such as a service using `hekatekey-resource`), not the HekateKey Authorization Server itself.",
             input_schema: schema(
                 json!({
-                    "realm": { "type": "string", "description": "Optional realm name. When omitted, audits the root server metadata endpoint." },
-                    "kind": { "type": "string", "enum": ["oidc", "oauth", "protected-resource"], "description": "Well-known metadata document kind (default: `oidc`)." }
+                    "realm": { "type": "string", "description": "Optional realm name. When omitted, audits the root metadata endpoint." },
+                    "kind": { "type": "string", "enum": ["oidc", "oauth", "protected-resource"], "description": "Well-known metadata document kind (default: `oidc`). Use `protected-resource` only when `HEKATEKEY_URL` points to an RFC 9728 OAuth Resource Server." }
                 }),
                 &[],
             ),
@@ -713,13 +713,13 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_list_agents",
-            description: "List sponsor-bound AI agent principals registered in the current organization (`GET /organizations/current/agents`).",
+            description: "List sponsor-bound AI agent principals registered in the current organization (`GET /organizations/current/agents`). Requires a signed-in user/admin OAuth access token (`CurrentUser`; `wsk_` API keys return `403`).",
             input_schema: schema(json!({}), &[]),
             annotations: ToolAnnotations::read_only(),
         },
         ToolDefinition {
             name: "hekatekey_register_agent",
-            description: "Register a new sponsor-bound AI agent principal with public keys only (`private_key_jwt` + DPoP by default), hard allowed scopes, and RFC 8707 allowed resources (`POST /organizations/current/agents`). Rejects any JWK containing private key members before sending.",
+            description: "Register a new sponsor-bound AI agent principal with public keys only (`private_key_jwt` + DPoP by default), hard allowed scopes, and RFC 8707 allowed resources (`POST /organizations/current/agents`). Rejects any JWK containing private key members before sending. Requires a signed-in user/admin OAuth access token (`CurrentUser`; `wsk_` API keys return `403`).",
             input_schema: schema(
                 json!({
                     "name": { "type": "string", "description": "Human-readable agent name." },
@@ -738,7 +738,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_disable_agent",
-            description: "Trigger the irreversible one-way HekateKey kill switch for an AI agent (`POST /organizations/current/agents/{agentId}/disable`). Immediately revokes delegated chains and emits CAEP/RISC SSF events.",
+            description: "Trigger the irreversible one-way HekateKey kill switch for an AI agent (`POST /organizations/current/agents/{agentId}/disable`). Immediately revokes delegated chains and emits CAEP/RISC SSF events. Requires a signed-in user/admin OAuth access token (`CurrentUser`; `wsk_` API keys return `403`).",
             input_schema: schema(
                 json!({
                     "agentId": { "type": "string", "description": "UUID of the AI agent to permanently disable." },
@@ -799,7 +799,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hekatekey_test_smtp_connection",
-            description: "Test an SMTP server configuration by sending a probe email to the signed-in administrator (`POST /admin/realms/{realm}/testSMTPConnection`). Passwords are never echoed back.",
+            description: "Test an SMTP server configuration by sending a probe email to the signed-in administrator (`POST /admin/realms/{realm}/testSMTPConnection`). Passwords are never echoed back. Requires a signed-in user/admin OAuth access token with an email address (`CurrentUser`; `wsk_` API keys return `403`/`500`).",
             input_schema: schema(
                 json!({
                     "realm": { "type": "string", "description": "Realm name." },

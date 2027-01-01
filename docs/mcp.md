@@ -1,6 +1,6 @@
 # Hekatekey MCP Server (`hekatekey mcp`)
 
-Hekatekey ships an official **Model Context Protocol (MCP)** server built directly into the `hekatekey` binary (`hekatekey mcp`) and library crate (`hekatekey-mcp`). It speaks line-delimited **JSON-RPC 2.0 over `stdio`** (MCP `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`) and exposes **63 administrative, AI agent lifecycle, offline PQC/JWT inspection, federation, authentication flow, UMA 2.0, and audit tools**, plus MCP resources and prompts.
+Hekatekey ships an official **Model Context Protocol (MCP)** server built directly into the `hekatekey` binary (`hekatekey mcp`) and library crate (`hekatekey-mcp`). It speaks line-delimited **JSON-RPC 2.0 over `stdio`** (MCP `2025-11-25`, `2025-06-18`, and `2024-11-05`) and exposes **63 administrative, AI agent lifecycle, offline PQC/JWT inspection, federation, authentication flow, UMA 2.0, and audit tools**, plus MCP resources and prompts.
 
 All diagnostic logs are written exclusively to `stderr`, keeping `stdout` strictly reserved for JSON-RPC 2.0 frames.
 
@@ -113,7 +113,9 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 
 > **Security & Credential Notes:**
 > - `hekatekey_list_clients` and `hekatekey_get_client` redact embedded client secrets by default, `hekatekey_get_client_secret` is blocked in `--read-only` mode, and `hekatekey_partial_export` masks secrets on the server side.
-> - Deployment-level endpoints (`/admin/settings` used by `hekatekey_get_global_settings` / `hekatekey_update_pqc_settings`, and `/admin/seal` probed by `hekatekey_health`) require a **platform operator token** (a user in `hekatekey_platform_admins`), not a realm `client_credentials` token or organization-scoped `wsk_` API key. Always bind the MCP server to a least-privilege identity.
+> - Deployment-level endpoints (`/admin/settings` used by `hekatekey_get_global_settings` / `hekatekey_update_pqc_settings`, and `/admin/seal` probed by `hekatekey_health`) require a **platform operator token** (a user in `hekatekey_platform_admins`), not a realm `client_credentials` token or organization-scoped `wsk_` API key.
+> - AI agent lifecycle tools (`hekatekey_list_agents`, `hekatekey_register_agent`, `hekatekey_disable_agent`) and `hekatekey_test_smtp_connection` require a **signed-in user/admin OAuth access token** (`CurrentUser`; organization `wsk_` API keys are rejected with `403`, and `testSMTPConnection` requires an admin user with an email address).
+> - Always bind the MCP server to a least-privilege identity.
 
 ---
 
@@ -127,7 +129,7 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | `hekatekey_server_info` | `read-only` | Retrieve Keycloak-compatible server info (`GET /admin/serverinfo`). |
 | `hekatekey_whoami` | `read-only` | Return the authenticated administrator's console identity, `realm_access`, and `createRealm` permission (`GET /admin/{realm}/console/whoami`). |
 | `hekatekey_oidc_discovery` | `read-only` | Fetch `/.well-known/openid-configuration` for a realm or root issuer. |
-| `hekatekey_check_discovery` | `read-only` | Audit OIDC Discovery, OAuth 2.0 Authorization Server Metadata, or RFC 9728 Protected Resource Metadata on the configured server, summarizing PQC (`ML-DSA-65`/`ML-DSA-87`), DPoP, PAR, and CIBA support. |
+| `hekatekey_check_discovery` | `read-only` | Audit OIDC Discovery, OAuth 2.0 Authorization Server Metadata, or RFC 9728 Protected Resource Metadata on the configured server, summarizing PQC (`ML-DSA-65`/`ML-DSA-87`), DPoP, PAR, and CIBA support (`protected-resource` targets an OAuth Resource Server such as a `hekatekey-resource` service, not the Authorization Server itself). |
 | `hekatekey_realm_keys` | `read-only` | List active and passive signing keys (`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256`, `PS256`) for a realm. |
 | `hekatekey_get_global_settings` | `read-only` | Read deployment-wide settings (`GET /admin/settings`, platform operator token required). |
 | `hekatekey_update_pqc_settings` | `destructive` | Update `tokens.pqcOnly`, `tokens.signingAlgorithm`, and `tokens.responseSigningAlgorithm` via read-modify-write on `/admin/settings` (platform operator token required). |
@@ -138,9 +140,9 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | --- | --- | --- |
 | `hekatekey_inspect_token` | `read-only` | Offline decode and security audit of a JWT access token or DPoP proof (`sub`, nested RFC 8693 `act` chain, DPoP/mTLS `cnf`, `ML-DSA-65`/`ML-DSA-87` status, scopes, expiration, and least-privilege warnings). |
 | `hekatekey_compute_jwk_thumbprint` | `read-only` | Offline RFC 7638 SHA-256 JWK thumbprint (`kid`) for public `EC`, `RSA`, `OKP`, and post-quantum `AKP` JWKs; rejects all private key members. |
-| `hekatekey_list_agents` | `read-only` | List sponsor-bound AI agent principals in the current organization (`GET /organizations/current/agents`). |
-| `hekatekey_register_agent` | `mutating` | Register a sponsor-bound AI agent with public keys only (`private_key_jwt` + DPoP), allowed scopes, and allowed RFC 8707 resources (`POST /organizations/current/agents`). |
-| `hekatekey_disable_agent` | `destructive` | Trigger the irreversible one-way AI agent kill switch (`POST /organizations/current/agents/{agentId}/disable`) with CAEP/RISC SSF emission. |
+| `hekatekey_list_agents` | `read-only` | List sponsor-bound AI agent principals in the current organization (`GET /organizations/current/agents`; requires signed-in user/admin OAuth token, not `wsk_` API key). |
+| `hekatekey_register_agent` | `mutating` | Register a sponsor-bound AI agent with public keys only (`private_key_jwt` + DPoP), allowed scopes, and allowed RFC 8707 resources (`POST /organizations/current/agents`; requires signed-in user/admin OAuth token). |
+| `hekatekey_disable_agent` | `destructive` | Trigger the irreversible one-way AI agent kill switch (`POST /organizations/current/agents/{agentId}/disable`) with CAEP/RISC SSF emission (requires signed-in user/admin OAuth token). |
 
 ### 3. Realms
 
@@ -153,7 +155,7 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | `hekatekey_delete_realm` | `destructive` | Permanently delete a realm. |
 | `hekatekey_partial_export` | `read-only` | Export realm configuration (optionally with clients, groups, and roles). |
 | `hekatekey_partial_import` | `destructive` | Import roles, groups, clients, users, or identity providers into an existing realm (`FAIL`, `SKIP`, or `OVERWRITE`). |
-| `hekatekey_test_smtp_connection` | `mutating` | Test an SMTP configuration by sending a probe email to the signed-in admin (passwords are scrubbed and never echoed). |
+| `hekatekey_test_smtp_connection` | `mutating` | Test an SMTP configuration by sending a probe email to the signed-in admin (passwords are scrubbed and never echoed; requires signed-in user/admin OAuth token with email). |
 
 ### 4. Users, Sessions & Brute-Force Protection
 

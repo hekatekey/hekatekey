@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use crate::client::AdminClient;
 use crate::error::McpError;
-use crate::security::{redact_secrets, validate_path_segment};
+use crate::security::validate_path_segment;
 
 use super::offline;
 use super::{
@@ -758,7 +758,10 @@ async fn check_discovery(
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .filter(|alg| alg.len() >= 6 && alg[..6].eq_ignore_ascii_case("ML-DSA"))
+                .filter(|alg| {
+                    alg.get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("ML-DSA"))
+                })
                 .map(str::to_string)
                 .collect()
         })
@@ -846,7 +849,6 @@ async fn test_smtp_connection(
     let realm = req_segment(args, "realm")?;
     let host = req_str(args, "host")?;
     let from = req_str(args, "from")?;
-    let password = opt_str(args, "password")?;
 
     let mut payload = Map::new();
     payload.insert("host".into(), Value::String(host.into()));
@@ -878,21 +880,16 @@ async fn test_smtp_connection(
 
     match result {
         Ok(_) => Ok(json!({ "ok": true, "host": host, "from": from })),
-        Err(err) => {
-            if let Some(secret) = password {
-                let scrubbed = redact_secrets(&err.to_string(), &[secret]);
-                Err(match err {
-                    McpError::Api { status, .. } => McpError::Api {
-                        status,
-                        message: scrubbed,
-                    },
-                    McpError::Transport(_) => McpError::Transport(scrubbed),
-                    other => other,
-                })
-            } else {
-                Err(err)
+        Err(err) => Err(match err {
+            McpError::Api { status, .. } => McpError::Api {
+                status,
+                message: format!("SMTP connection test failed (HTTP {status})"),
+            },
+            McpError::Transport(_) => {
+                McpError::Transport("SMTP connection test transport error".into())
             }
-        }
+            other => other,
+        }),
     }
 }
 

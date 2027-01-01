@@ -407,11 +407,11 @@ async fn full_stdio_lifecycle_and_admin_tools_with_bearer() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26" }
+            "params": { "protocolVersion": "2025-11-25" }
         }),
     )
     .await;
-    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init["result"]["serverInfo"]["name"], "hekatekey-mcp");
 
     // 2. notifications/initialized (emits no response)
