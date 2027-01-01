@@ -33,7 +33,7 @@ Prefer environment variables for credentials rather than CLI flags so secrets do
 | `--client-id <ID>` | `HEKATEKEY_CLIENT_ID` | — | OAuth 2.0 `client_credentials` client ID. |
 | `--client-secret <SECRET>` | `HEKATEKEY_CLIENT_SECRET` | — | OAuth 2.0 `client_credentials` client secret. |
 | `--auth-realm <REALM>` | `HEKATEKEY_AUTH_REALM` | `master` | Realm hosting the OAuth 2.0 token endpoint for `client_credentials`. |
-| `--read-only` | `HEKATEKEY_MCP_READ_ONLY` | `false` | Hide and block all mutating and destructive tools. |
+| `--read-only` | `HEKATEKEY_MCP_READ_ONLY` | `false` | Hide and block all mutating, destructive, and secret-retrieval (`hekatekey_get_client_secret`) tools. |
 | `--allow-insecure-http` | `HEKATEKEY_MCP_ALLOW_INSECURE_HTTP` | `false` | Allow plain `http://` to non-loopback hosts (development only). |
 | `--timeout-secs <SECS>` | `HEKATEKEY_MCP_TIMEOUT_SECS` | `30` | HTTP request timeout in seconds (`1..=300`). |
 
@@ -41,7 +41,7 @@ Prefer environment variables for credentials rather than CLI flags so secrets do
 
 ## Connecting MCP Clients
 
-### Claude Desktop (`claude_desktop_config.json`)
+### Desktop MCP Client (`mcp_config.json`)
 
 ```json
 {
@@ -60,7 +60,7 @@ Prefer environment variables for credentials rather than CLI flags so secrets do
 }
 ```
 
-### Cursor (`.cursor/mcp.json`)
+### IDE MCP Client (`mcp.json`)
 
 ```json
 {

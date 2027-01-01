@@ -1,4 +1,4 @@
-// Complete 7-language catalog for HekateKey v0.7.0+ (en, pt-BR, es, fr, de, ja, zh-CN).
+// Complete 7-language catalog for HekateKey v0.8.0+ (en, pt-BR, es, fr, de, ja, zh-CN).
 // Positioned around AI Agent Authentication, Delegation, and Kill Switch —
 // backed by OAuth 2.1, FAPI 2.0 (OIDF conformance suite: 0 failures), and NIST post-quantum crypto.
 window.HEKATEKEY_LOCALES = [
@@ -143,7 +143,7 @@ window.HEKATEKEY_I18N = {
     'arch.h4t': '4. Offline MCP/API SDKs',
     'arch.h4d': 'Rust (hekatekey-resource) verifies ES256, ML-DSA-65/87, DPoP, act chains, and RFC 9728 offline; zero-dep TS SDK verifies ES256/RS256/PS256/EdDSA, DPoP, mTLS, and act via WebCrypto.',
 
-    'pqc.eyebrow': 'Standards & cryptographic moat · v0.7.0+',
+    'pqc.eyebrow': 'Standards & cryptographic moat · v0.8.0+',
     'pqc.title': 'OIDF conformance, Keycloak 26.8.4 parity & post-quantum crypto — zero OpenSSL.',
     'pqc.lead': 'Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one pure-rustls Rust binary (zero OpenSSL) over PostgreSQL, MongoDB, DynamoDB (native AWS Lambda Web Functions), or Firestore Native — with 41-locale hosted UI, Account Console, full UMA 2.0, verified official Keycloak clients (kcadm, Java Admin/Authz/PolicyEnforcer, Terraform, python-keycloak), Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), WebAuthn Passkeys, FAPI 2.0, SCIM 2.0, CIBA/RAR, and NIST FIPS 203/204 out of the box.',
     'pqc.barTitle': 'CI-enforced cryptographic & standards guarantees',
@@ -370,7 +370,7 @@ window.HEKATEKEY_I18N = {
     'arch.h4t': '4. SDKs offline para MCP e APIs',
     'arch.h4d': 'Rust (hekatekey-resource) valida ES256, ML-DSA-65/87, DPoP, cadeias act e RFC 9728 offline; SDK TS zero-dep valida ES256/RS256/PS256/EdDSA, DPoP, mTLS e act via WebCrypto.',
 
-    'pqc.eyebrow': 'Moat de padrões e criptografia · v0.7.0+',
+    'pqc.eyebrow': 'Moat de padrões e criptografia · v0.8.0+',
     'pqc.title': 'Conformidade OIDF, paridade Keycloak 26.8.4 e criptografia pós-quântica — zero OpenSSL.',
     'pqc.lead': 'Ao contrário de wrappers improvisados, o HekateKey é um servidor de identidade completo em um binário Rust pure-rustls (zero OpenSSL) sobre PostgreSQL, MongoDB, DynamoDB (AWS Lambda Web Functions nativo) ou Firestore Native — com UI hospedada em 41 idiomas, Account Console, UMA 2.0 completo, clientes oficiais Keycloak validados (kcadm, Java Admin/Authz/PolicyEnforcer, Terraform, python-keycloak), OTP Hexagonal (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), Passkeys, FAPI 2.0, SCIM 2.0, CIBA/RAR e NIST FIPS 203/204.',
     'pqc.barTitle': 'Garantias criptográficas e de padrões travadas no CI',
@@ -589,7 +589,7 @@ window.HEKATEKEY_I18N = {
     'arch.h3d': 'CIBA + RAR para acciones sensibles y revocación instantánea disable_agent + CAEP/SSF.',
     'arch.h4t': '4. SDKs offline MCP/API',
     'arch.h4d': 'Rust (hekatekey-resource) verifica ES256, ML-DSA-65/87, DPoP, act y RFC 9728 offline; TS SDK sin deps verifica ES256/RS256/PS256/EdDSA, DPoP, mTLS y act vía WebCrypto.',
-    'pqc.eyebrow': 'Estándares y criptografía · v0.7.0+',
+    'pqc.eyebrow': 'Estándares y criptografía · v0.8.0+',
     'pqc.title': 'Conformidad OIDF, paridad Keycloak 26.8.4 y criptografía poscuántica — cero OpenSSL.',
     'pqc.lead': 'Un binario Rust pure-rustls sobre PostgreSQL, MongoDB, DynamoDB (AWS Lambda Web Functions) o Firestore Native con 41 idiomas, Account Console, UMA 2.0, clientes oficiales Keycloak verificados, OTP Hexagonal (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), Passkeys, SAML 2.0, SCIM 2.0 y NIST FIPS 203/204.',
     'pqc.barTitle': 'Garantías verificadas en CI',
@@ -785,7 +785,7 @@ window.HEKATEKEY_I18N = {
     'arch.h3d': 'CIBA + RAR pour actions critiques et révocation immédiate disable_agent + CAEP/SSF.',
     'arch.h4t': '4. SDKs offline MCP/API',
     'arch.h4d': 'Rust (hekatekey-resource) vérifie ES256, ML-DSA-65/87, DPoP, act et RFC 9728 hors ligne ; TS SDK vérifie ES256/RS256/PS256/EdDSA, DPoP, mTLS et act via WebCrypto.',
-    'pqc.eyebrow': 'Standards & cryptographie · v0.7.0+',
+    'pqc.eyebrow': 'Standards & cryptographie · v0.8.0+',
     'pqc.title': 'Conformité OIDF, parité Keycloak 26.8.4 & post-quantique — zéro OpenSSL.',
     'pqc.lead': 'Un binaire Rust pure-rustls sur PostgreSQL, MongoDB, DynamoDB (AWS Lambda Web Functions) ou Firestore Native avec 41 langues, Account Console, UMA 2.0, clients officiels Keycloak vérifiés, OTP Hexagonal (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), Passkeys, SAML 2.0, SCIM 2.0 et NIST FIPS 203/204.',
     'pqc.barTitle': 'Garanties vérifiées par la CI',
@@ -981,7 +981,7 @@ window.HEKATEKEY_I18N = {
     'arch.h3d': 'CIBA + RAR für kritische Aktionen plus disable_agent + CAEP/SSF-Widerruf.',
     'arch.h4t': '4. Offline MCP/API-SDKs',
     'arch.h4d': 'Rust (hekatekey-resource) prüft ES256, ML-DSA-65/87, DPoP, act und RFC 9728 offline; Zero-Dep-TS-SDK prüft ES256/RS256/PS256/EdDSA, DPoP, mTLS und act per WebCrypto.',
-    'pqc.eyebrow': 'Standards & Kryptographie · v0.7.0+',
+    'pqc.eyebrow': 'Standards & Kryptographie · v0.8.0+',
     'pqc.title': 'OIDF-Konformität, Keycloak-26.8.4-Parität & Post-Quanten — null OpenSSL.',
     'pqc.lead': 'Eine pure-rustls Rust-Binary über PostgreSQL, MongoDB, DynamoDB (AWS Lambda Web Functions) oder Firestore Native mit 41 Sprachen, Account Console, UMA 2.0, geprüften Keycloak-Clients, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), Passkeys, SAML 2.0, SCIM 2.0 und NIST FIPS 203/204.',
     'pqc.barTitle': 'CI-erzwungene Garantien',
@@ -1177,7 +1177,7 @@ window.HEKATEKEY_I18N = {
     'arch.h3d': '高リスク操作のCIBA+RAR承認と、disable_agent＋CAEP/SSF失効配信。',
     'arch.h4t': '4. オフラインMCP/API SDK',
     'arch.h4d': 'Rust（hekatekey-resource）はES256・ML-DSA-65/87・DPoP・act・RFC 9728をオフライン検証。依存ゼロTS SDKはWebCryptoでES256/RS256/PS256/EdDSA・DPoP・mTLS・actを検証。',
-    'pqc.eyebrow': '標準準拠＆耐量子暗号 · v0.7.0+',
+    'pqc.eyebrow': '標準準拠＆耐量子暗号 · v0.8.0+',
     'pqc.title': 'OIDF準拠・Keycloak 26.8.4互換・耐量子暗号 — OpenSSLゼロ。',
     'pqc.lead': 'PostgreSQL・MongoDB・DynamoDB（AWS Lambda Web Functions）・Firestore Native対応の純粋rustls Rustバイナリに41言語UI・Account Console・UMA 2.0・公式Keycloakクライアント検証・ヘキサゴナルOTP（SMTP・Meta WhatsApp Cloud API・Telegram Gateway/Bot API）・Passkeys・SAML 2.0・SCIM 2.0・NIST FIPS 203/204を統合。',
     'pqc.barTitle': 'CIで強制される暗号・標準保証',
@@ -1373,7 +1373,7 @@ window.HEKATEKEY_I18N = {
     'arch.h3d': '高危动作触发 CIBA + RAR 审批，disable_agent + CAEP/SSF 级联吊销。',
     'arch.h4t': '4. 离线 MCP / API SDK',
     'arch.h4d': 'Rust（hekatekey-resource）离线验证 ES256、ML-DSA-65/87、DPoP、act 与 RFC 9728；零依赖 TS SDK 通过 WebCrypto 验证 ES256/RS256/PS256/EdDSA、DPoP、mTLS 与 act。',
-    'pqc.eyebrow': '标准与密码学护城河 · v0.7.0+',
+    'pqc.eyebrow': '标准与密码学护城河 · v0.8.0+',
     'pqc.title': 'OIDF 一致性、Keycloak 26.8.4 兼容与后量子密码 — 零 OpenSSL。',
     'pqc.lead': '单一纯 rustls Rust 二进制支持 PostgreSQL、MongoDB、DynamoDB（原生 AWS Lambda Web Functions）与 Firestore Native，集成 41 语言界面、Account Console、完整 UMA 2.0、已验证官方 Keycloak 客户端、六边形 OTP（SMTP、Meta WhatsApp Cloud API、Telegram Gateway/Bot API）、Passkeys、SAML 2.0、SCIM 2.0 与 NIST FIPS 203/204。',
     'pqc.barTitle': 'CI 强制守护的密码与标准边界',

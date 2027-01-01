@@ -41,7 +41,7 @@
   Authorization Services, complete `/authentication/flows/*` Admin API,
   realm-export import (`hekatekey import-keycloak`), and all Keycloak social
   presets plus **Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, and
-  Instagram**. Currently **33 Open P0** rows remaining across 1,119 tracked
+  Instagram**. Currently **26 Open P0** rows remaining across 1,119 tracked
   features — read the honest
   [parity matrix](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md)
   and
@@ -72,9 +72,11 @@
 
 ## Status
 
-HekateKey **`v0.7.0`** is tagged and published on
-[crates.io](https://crates.io/crates/hekatekey) (pre-1.0, with `v0.8.0` adding
-Hexagonal OTP and `hekatekey mcp`). Keycloak parity is tracked honestly,
+HekateKey **`v0.8.0`** is tagged and published on
+[crates.io](https://crates.io/crates/hekatekey) (pre-1.0, adding Hexagonal OTP,
+`hekatekey mcp`, complete `realm-management` least-privilege roles, Keycloak
+passkey/security-key/recovery-code import, and Desktop Admin Console v2).
+Keycloak parity is tracked honestly,
 feature by feature, in
 [docs/keycloak-parity.md](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md):
 read it before planning a migration. Report security issues privately (see
