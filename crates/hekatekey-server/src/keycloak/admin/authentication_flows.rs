@@ -2000,6 +2000,7 @@ struct RuntimeExecution {
     /// `true` only when this execution AND every ancestor subflow up to the
     /// bound root flow have `requirement == "REQUIRED"`.
     mandatory_chain: bool,
+    config_id: Option<String>,
 }
 
 fn collect_runtime_executions_rec(
@@ -2070,6 +2071,7 @@ fn collect_runtime_executions_rec(
             provider: provider.to_string(),
             requirement: req.to_string(),
             mandatory_chain: parent_mandatory && req == "REQUIRED",
+            config_id: config_id_of(&exec).map(str::to_string),
         });
     }
 }
@@ -2285,6 +2287,147 @@ pub(crate) async fn registration_password_required(
     }))
 }
 
+/// Effective configuration of a realm's bound `resetCredentialsFlow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResetCredentialsFlow {
+    /// Whether `reset-credentials-choose-user` is active (`REQUIRED` or `ALTERNATIVE`).
+    pub choose_user_enabled: bool,
+    /// Whether `reset-credential-email` is active (`REQUIRED` or `ALTERNATIVE`).
+    pub email_enabled: bool,
+    /// Whether `reset-password` is active (`REQUIRED` or `ALTERNATIVE`).
+    pub reset_password_enabled: bool,
+    /// Whether the active executions follow the required verification order:
+    /// `reset-credentials-choose-user` -> `reset-credential-email` -> `reset-password`.
+    pub ordered: bool,
+    /// `true` when any active `REQUIRED` execution (at top level or inside a
+    /// non-`DISABLED` subflow) uses a provider outside the three built-in
+    /// reset-credentials authenticators (e.g. `deny-access-authenticator`,
+    /// `auth-otp-form`, `reset-otp`, or an unknown provider), causing
+    /// evaluation to fail closed.
+    pub has_unsupported_required: bool,
+    /// Optional reset link lifespan (seconds, strictly within `60..=86_400`)
+    /// configured on the `reset-credential-email` execution's authenticator
+    /// config (`linkLifespan` or `tokenLifespan`).
+    pub email_link_ttl_seconds: Option<i64>,
+}
+
+impl Default for ResetCredentialsFlow {
+    fn default() -> Self {
+        Self {
+            choose_user_enabled: true,
+            email_enabled: true,
+            reset_password_enabled: true,
+            ordered: true,
+            has_unsupported_required: false,
+            email_link_ttl_seconds: None,
+        }
+    }
+}
+
+impl ResetCredentialsFlow {
+    /// Fail-closed state used when the bound `resetCredentialsFlow` cannot be
+    /// resolved.
+    pub(crate) const fn disabled() -> Self {
+        Self {
+            choose_user_enabled: false,
+            email_enabled: false,
+            reset_password_enabled: false,
+            ordered: false,
+            has_unsupported_required: false,
+            email_link_ttl_seconds: None,
+        }
+    }
+
+    /// Whether self-service email-verified password reset is permitted by the
+    /// bound flow. All three steps must be active in order and no unsupported
+    /// `REQUIRED` authenticator may be active in the flow.
+    pub(crate) const fn self_service_allowed(&self) -> bool {
+        self.choose_user_enabled
+            && self.email_enabled
+            && self.reset_password_enabled
+            && self.ordered
+            && !self.has_unsupported_required
+    }
+}
+
+fn evaluate_reset_credentials_flow(org_id: Uuid, document: &Value) -> ResetCredentialsFlow {
+    let binding = document
+        .get("resetCredentialsFlow")
+        .and_then(Value::as_str)
+        .unwrap_or("reset credentials");
+    let all = merged_flows(org_id, document);
+    let Some(executions) = collect_runtime_executions(&all, binding) else {
+        // Fail closed: an unresolvable bound resetCredentialsFlow must never
+        // silently permit password resets.
+        return ResetCredentialsFlow::disabled();
+    };
+    let is_active =
+        |exec: &RuntimeExecution| matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE");
+    let choose_idx = executions
+        .iter()
+        .position(|e| e.provider == "reset-credentials-choose-user" && is_active(e));
+    let email_idx = executions
+        .iter()
+        .position(|e| e.provider == "reset-credential-email" && is_active(e));
+    let reset_idx = executions
+        .iter()
+        .position(|e| e.provider == "reset-password" && is_active(e));
+
+    let ordered = match (choose_idx, email_idx, reset_idx) {
+        (Some(c), Some(e), Some(r)) => c < e && e < r,
+        _ => false,
+    };
+    let has_unsupported_required = executions.iter().any(|e| {
+        e.requirement == "REQUIRED"
+            && !matches!(
+                e.provider.as_str(),
+                "reset-credentials-choose-user" | "reset-credential-email" | "reset-password"
+            )
+    });
+
+    let configs = stored_configs(document);
+    let email_link_ttl_seconds = email_idx
+        .and_then(|idx| executions[idx].config_id.as_deref())
+        .and_then(|cid| {
+            configs
+                .iter()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+        })
+        .and_then(|cfg| cfg.get("config").and_then(Value::as_object))
+        .and_then(|map| {
+            map.get("linkLifespan")
+                .or_else(|| map.get("tokenLifespan"))
+                .and_then(Value::as_str)
+        })
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|secs| (60..=86_400).contains(secs));
+
+    ResetCredentialsFlow {
+        choose_user_enabled: choose_idx.is_some(),
+        email_enabled: email_idx.is_some(),
+        reset_password_enabled: reset_idx.is_some(),
+        ordered,
+        has_unsupported_required,
+        email_link_ttl_seconds,
+    }
+}
+
+/// Evaluate `org_id`'s bound `resetCredentialsFlow` (`reset-credentials-choose-user`,
+/// `reset-credential-email`, `reset-password`).
+pub(crate) async fn reset_credentials_flow(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<ResetCredentialsFlow, crate::ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(ResetCredentialsFlow::default());
+    };
+    let document = keycloak
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading authentication flows", e))?;
+    Ok(evaluate_reset_credentials_flow(org_id, &document))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2302,5 +2445,183 @@ mod tests {
         let flows = built_ins(Uuid::nil());
         assert!(collect_runtime_executions(&flows, "browser").is_some());
         assert!(collect_runtime_executions(&flows, "no-such-flow").is_none());
+    }
+
+    #[test]
+    fn reset_credentials_flow_honors_executions_order_config_and_fail_closed() {
+        let org_id = Uuid::nil();
+        let default_eval = evaluate_reset_credentials_flow(org_id, &json!({}));
+        assert_eq!(default_eval, ResetCredentialsFlow::default());
+        assert!(default_eval.self_service_allowed());
+
+        // Missing bound flow fails closed.
+        let missing = evaluate_reset_credentials_flow(
+            org_id,
+            &json!({ "resetCredentialsFlow": "does-not-exist" }),
+        );
+        assert_eq!(missing, ResetCredentialsFlow::disabled());
+        assert!(!missing.self_service_allowed());
+
+        // Disabling reset-credential-email disables self-service reset.
+        let no_email = evaluate_reset_credentials_flow(
+            org_id,
+            &json!({
+                "resetCredentialsFlow": "custom-reset",
+                "authenticationFlows": [{
+                    "id": "f1",
+                    "alias": "custom-reset",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "e1", "providerId": "reset-credentials-choose-user", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "e2", "providerId": "reset-credential-email", "requirement": "DISABLED", "priority": 20 },
+                        { "id": "e3", "providerId": "reset-password", "requirement": "REQUIRED", "priority": 30 }
+                    ]
+                }]
+            }),
+        );
+        assert!(no_email.choose_user_enabled);
+        assert!(!no_email.email_enabled);
+        assert!(no_email.reset_password_enabled);
+        assert!(!no_email.self_service_allowed());
+
+        // Misordered reset-password before reset-credential-email is refused.
+        let wrong_order = evaluate_reset_credentials_flow(
+            org_id,
+            &json!({
+                "resetCredentialsFlow": "bad-order",
+                "authenticationFlows": [{
+                    "id": "f2",
+                    "alias": "bad-order",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "e1", "providerId": "reset-credentials-choose-user", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "e3", "providerId": "reset-password", "requirement": "REQUIRED", "priority": 20 },
+                        { "id": "e2", "providerId": "reset-credential-email", "requirement": "REQUIRED", "priority": 30 }
+                    ]
+                }]
+            }),
+        );
+        assert!(!wrong_order.ordered);
+        assert!(!wrong_order.self_service_allowed());
+
+        // Valid config on reset-credential-email sets email_link_ttl_seconds; out-of-bounds ignored.
+        let with_cfg = evaluate_reset_credentials_flow(
+            org_id,
+            &json!({
+                "resetCredentialsFlow": "custom-ttl",
+                "authenticationFlows": [{
+                    "id": "f3",
+                    "alias": "custom-ttl",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "e1", "providerId": "reset-credentials-choose-user", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "e2", "providerId": "reset-credential-email", "requirement": "REQUIRED", "priority": 20, "authenticatorConfig": "cfg-1" },
+                        { "id": "e3", "providerId": "reset-password", "requirement": "REQUIRED", "priority": 30 }
+                    ]
+                }],
+                "authenticatorConfig": [{
+                    "id": "cfg-1",
+                    "alias": "short-reset",
+                    "config": { "linkLifespan": "180" }
+                }]
+            }),
+        );
+        assert!(with_cfg.self_service_allowed());
+        assert_eq!(with_cfg.email_link_ttl_seconds, Some(180));
+
+        let bad_ttl = evaluate_reset_credentials_flow(
+            org_id,
+            &json!({
+                "resetCredentialsFlow": "bad-ttl",
+                "authenticationFlows": [{
+                    "id": "f4",
+                    "alias": "bad-ttl",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "e1", "providerId": "reset-credentials-choose-user", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "e2", "providerId": "reset-credential-email", "requirement": "REQUIRED", "priority": 20, "authenticatorConfig": "cfg-2" },
+                        { "id": "e3", "providerId": "reset-password", "requirement": "REQUIRED", "priority": 30 }
+                    ]
+                }],
+                "authenticatorConfig": [{
+                    "id": "cfg-2",
+                    "alias": "too-short",
+                    "config": { "linkLifespan": "5" }
+                }]
+            }),
+        );
+        assert!(bad_ttl.self_service_allowed());
+        assert_eq!(bad_ttl.email_link_ttl_seconds, None);
+
+        // Unsupported REQUIRED execution (top-level or in non-disabled subflow) fails closed.
+        for extra_provider in ["deny-access-authenticator", "auth-otp-form", "reset-otp"] {
+            let blocked = evaluate_reset_credentials_flow(
+                org_id,
+                &json!({
+                    "resetCredentialsFlow": "with-extra-required",
+                    "authenticationFlows": [{
+                        "id": "f5",
+                        "alias": "with-extra-required",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "e1", "providerId": "reset-credentials-choose-user", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "e2", "providerId": "reset-credential-email", "requirement": "REQUIRED", "priority": 20 },
+                            { "id": "e3", "providerId": extra_provider, "requirement": "REQUIRED", "priority": 25 },
+                            { "id": "e4", "providerId": "reset-password", "requirement": "REQUIRED", "priority": 30 }
+                        ]
+                    }]
+                }),
+            );
+            assert!(blocked.has_unsupported_required, "{extra_provider}");
+            assert!(!blocked.self_service_allowed(), "{extra_provider}");
+        }
+
+        // Unsupported REQUIRED inside a DISABLED subflow is ignored, whereas inside an
+        // active subflow it fails closed.
+        for (sub_req, expect_allowed) in [
+            ("DISABLED", true),
+            ("ALTERNATIVE", false),
+            ("REQUIRED", false),
+        ] {
+            let subflow_eval = evaluate_reset_credentials_flow(
+                org_id,
+                &json!({
+                    "resetCredentialsFlow": "with-subflow",
+                    "authenticationFlows": [
+                        {
+                            "id": "f6",
+                            "alias": "with-subflow",
+                            "topLevel": true,
+                            "builtIn": false,
+                            "authenticationExecutions": [
+                                { "id": "e1", "providerId": "reset-credentials-choose-user", "requirement": "REQUIRED", "priority": 10 },
+                                { "id": "e2", "providerId": "reset-credential-email", "requirement": "REQUIRED", "priority": 20 },
+                                { "id": "esub", "authenticatorFlow": true, "flowId": "sub1", "requirement": sub_req, "priority": 25 },
+                                { "id": "e4", "providerId": "reset-password", "requirement": "REQUIRED", "priority": 30 }
+                            ]
+                        },
+                        {
+                            "id": "sub1",
+                            "alias": "extra-sub",
+                            "topLevel": false,
+                            "builtIn": false,
+                            "authenticationExecutions": [
+                                { "id": "es1", "providerId": "auth-otp-form", "requirement": "REQUIRED", "priority": 10 }
+                            ]
+                        }
+                    ]
+                }),
+            );
+            assert_eq!(
+                subflow_eval.self_service_allowed(),
+                expect_allowed,
+                "subflow requirement {sub_req}"
+            );
+        }
     }
 }

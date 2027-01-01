@@ -618,14 +618,18 @@ pub async fn login_page(
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let reset_password_url = match sign_in_org {
-        Some(org_id) => match state.org_settings(org_id).await {
-            Ok(settings) if settings.reset_password_allowed => Some(format!(
-                "{base}/login/reset-password?interaction={}",
-                interaction.id
-            )),
-            Ok(_) => None,
-            Err(e) => return e.into_response(),
-        },
+        Some(org_id) => {
+            match crate::auth::password_reset_routes::self_service_reset_allowed(&state, org_id)
+                .await
+            {
+                Ok(true) => Some(format!(
+                    "{base}/login/reset-password?interaction={}",
+                    interaction.id
+                )),
+                Ok(false) => None,
+                Err(e) => return e.into_response(),
+            }
+        }
         None => Some(format!(
             "{base}/login/reset-password?interaction={}",
             interaction.id

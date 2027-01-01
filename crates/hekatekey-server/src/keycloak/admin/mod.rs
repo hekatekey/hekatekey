@@ -960,6 +960,10 @@ impl Routes {
 pub(crate) struct KcError {
     status: StatusCode,
     message: String,
+    /// Optional human-readable description accompanying a Keycloak message key.
+    error_description: Option<String>,
+    /// Optional positional parameters matching Keycloak's `ErrorRepresentation.params`.
+    params: Option<Vec<String>>,
     /// A response already in another standard's shape (RFC 7591 client
     /// metadata errors), sent as it is.
     raw: Option<Box<Response>>,
@@ -972,6 +976,25 @@ impl KcError {
         KcError {
             status,
             message: message.into(),
+            error_description: None,
+            params: None,
+            raw: None,
+        }
+    }
+
+    /// An error carrying Keycloak's message key (`errorMessage` / `error`),
+    /// positional `params`, and a human-readable `error_description`.
+    pub fn with_policy_error(
+        status: StatusCode,
+        key: &'static str,
+        description: String,
+        params: Vec<String>,
+    ) -> Self {
+        KcError {
+            status,
+            message: key.to_string(),
+            error_description: Some(description),
+            params: Some(params),
             raw: None,
         }
     }
@@ -987,6 +1010,8 @@ impl KcError {
         KcError {
             status: response.status(),
             message: String::new(),
+            error_description: None,
+            params: None,
             raw: Some(Box::new(response)),
         }
     }
@@ -1030,11 +1055,14 @@ impl IntoResponse for KcError {
         if let Some(raw) = self.raw {
             return *raw;
         }
-        let mut response = (
-            self.status,
-            Json(json!({ "error": self.message, "errorMessage": self.message })),
-        )
-            .into_response();
+        let mut body = json!({ "error": self.message, "errorMessage": self.message });
+        if let Some(description) = self.error_description {
+            body["error_description"] = Value::String(description);
+        }
+        if let Some(params) = self.params {
+            body["params"] = json!(params);
+        }
+        let mut response = (self.status, Json(body)).into_response();
         if self.status == StatusCode::UNAUTHORIZED {
             response.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -1057,6 +1085,16 @@ impl From<Refusal> for KcError {
 
 impl From<crate::ApiError> for KcError {
     fn from(e: crate::ApiError) -> Self {
+        if let Some(key) = e.code() {
+            if key.starts_with("invalidPassword") {
+                return KcError::with_policy_error(
+                    e.status(),
+                    key,
+                    e.message().to_string(),
+                    e.policy_params().to_vec(),
+                );
+            }
+        }
         KcError::new(e.status(), e.message().to_string())
     }
 }
@@ -1080,11 +1118,13 @@ impl From<hekatekey_core::Error> for KcError {
 impl From<ScimError> for KcError {
     fn from(e: ScimError) -> Self {
         let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let message = match status {
-            StatusCode::INTERNAL_SERVER_ERROR => "unknown_error".to_string(),
-            _ => e.detail,
-        };
-        KcError::new(status, message)
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            return KcError::new(status, "unknown_error");
+        }
+        if let Some(meta) = e.keycloak {
+            return KcError::with_policy_error(status, meta.key, e.detail, meta.params);
+        }
+        KcError::new(status, e.detail)
     }
 }
 

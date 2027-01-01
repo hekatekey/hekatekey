@@ -702,13 +702,19 @@ pub const REALM: &str = "hekatekey";
 /// presented and did not verify ([`ApiError::invalid_token`]). A scope
 /// failure is a 403 with `error="insufficient_scope"` and the scope needed
 /// ([`ApiError::insufficient_scope`]).
+#[derive(Debug, Default)]
+struct ApiErrorExtra {
+    headers: Option<axum::http::HeaderMap>,
+    policy_params: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
     challenge: Option<String>,
     code: Option<&'static str>,
-    headers: Option<Box<axum::http::HeaderMap>>,
+    extra: Option<Box<ApiErrorExtra>>,
 }
 
 /// Escape a value for a quoted-string auth-param (RFC 9110 §5.6.4).
@@ -730,16 +736,32 @@ impl ApiError {
             message: message.into(),
             challenge: None,
             code: None,
-            headers: None,
+            extra: None,
+        }
+    }
+
+    /// 400 Bad Request carrying a Keycloak password policy message key and
+    /// positional parameters alongside the human-readable description.
+    pub(crate) fn password_policy(
+        message: impl Into<String>,
+        key: &'static str,
+        params: Vec<String>,
+    ) -> Self {
+        ApiError {
+            code: Some(key),
+            extra: Some(Box::new(ApiErrorExtra {
+                headers: None,
+                policy_params: params,
+            })),
+            ..ApiError::new(StatusCode::BAD_REQUEST, message)
         }
     }
 
     /// With `headers` in the response.
-    pub(crate) fn with_headers(self, headers: axum::http::HeaderMap) -> Self {
-        ApiError {
-            headers: Some(Box::new(headers)),
-            ..self
-        }
+    pub(crate) fn with_headers(mut self, headers: axum::http::HeaderMap) -> Self {
+        let extra = self.extra.get_or_insert_with(Default::default);
+        extra.headers = Some(headers);
+        self
     }
 
     /// 403 with [`SIGN_IN_AGAIN`].
@@ -813,8 +835,18 @@ impl ApiError {
         &self.message
     }
 
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+
+    pub fn policy_params(&self) -> &[String] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |extra| extra.policy_params.as_slice())
+    }
+
     pub(crate) fn take_headers(&mut self) -> Option<axum::http::HeaderMap> {
-        self.headers.take().map(|h| *h)
+        self.extra.as_deref_mut().and_then(|e| e.headers.take())
     }
 
     /// The `WWW-Authenticate` value this error answers with, if any.
@@ -838,8 +870,10 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response();
-        if let Some(headers) = self.headers {
-            response.headers_mut().extend(*headers);
+        if let Some(extra) = self.extra {
+            if let Some(headers) = extra.headers {
+                response.headers_mut().extend(headers);
+            }
         }
         if let Some(value) = challenge.and_then(|v| axum::http::HeaderValue::from_str(&v).ok()) {
             response

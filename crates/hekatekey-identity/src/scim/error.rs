@@ -55,12 +55,21 @@ impl ScimType {
     }
 }
 
+/// Optional Keycloak message key and parameters preserved for Keycloak Admin
+/// API adapters without altering RFC 7644 JSON or inflating [`ScimError`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeycloakErrorMeta {
+    pub key: &'static str,
+    pub params: Vec<String>,
+}
+
 /// A SCIM error response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScimError {
     pub status: u16,
     pub scim_type: Option<ScimType>,
     pub detail: String,
+    pub keycloak: Option<Box<KeycloakErrorMeta>>,
 }
 
 impl std::fmt::Display for ScimError {
@@ -80,7 +89,15 @@ impl ScimError {
             status,
             scim_type,
             detail: detail.into(),
+            keycloak: None,
         }
+    }
+
+    /// Attach a Keycloak error message key and positional parameters for Admin
+    /// API callers while keeping [`Self::to_json`] strictly RFC 7644 compliant.
+    pub fn with_keycloak_error(mut self, key: Option<&'static str>, params: Vec<String>) -> Self {
+        self.keycloak = key.map(|key| Box::new(KeycloakErrorMeta { key, params }));
+        self
     }
 
     /// 400 with a `scimType`.

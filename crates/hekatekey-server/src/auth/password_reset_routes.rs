@@ -49,9 +49,10 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mailer::{public_link, EmailMessage};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::password_reset::{
-    generate_password_reset_token, hash_password_reset_token, hosted_password_reset_path,
-    is_well_formed_password_reset_token, may_request_password_reset, password_reset_path,
-    password_reset_state, password_reset_token_matches, PasswordReset, PasswordResetState,
+    generate_admin_password_reset_token, generate_password_reset_token, hash_password_reset_token,
+    hosted_password_reset_path, is_admin_password_reset_token, is_well_formed_password_reset_token,
+    may_request_password_reset, password_reset_path, password_reset_state,
+    password_reset_token_matches, PasswordReset, PasswordResetState,
     DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW, DEFAULT_PASSWORD_RESET_TTL_MINUTES,
     PASSWORD_RESET_WINDOW_MINUTES,
 };
@@ -153,7 +154,7 @@ pub async fn forgot_password(
         return Ok(refused);
     }
     if let Some(org_id) = body.organization_id {
-        if !state.org_settings(org_id).await?.reset_password_allowed {
+        if !self_service_reset_allowed(&state, org_id).await? {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "password reset is not allowed for this organization".to_string(),
@@ -248,6 +249,22 @@ async fn send_own(
     issue_password_reset(auth, user, ttl, None, page, &message).await
 }
 
+/// Whether `org_id` permits self-service password reset: both
+/// `resetPasswordAllowed` and the bound `resetCredentialsFlow`
+/// (`reset-credentials-choose-user`, `reset-credential-email`, `reset-password`
+/// active in order) must allow it.
+pub(crate) async fn self_service_reset_allowed(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<bool, ApiError> {
+    if !auth.org_settings(org_id).await?.reset_password_allowed {
+        return Ok(false);
+    }
+    let flow =
+        crate::keycloak::admin::authentication_flows::reset_credentials_flow(auth, org_id).await?;
+    Ok(flow.self_service_allowed())
+}
+
 /// Whether `user_id` may get a link by asking: `org_id`, where they ask, and
 /// every organization of the account let them.
 async fn may_reset(
@@ -258,11 +275,20 @@ async fn may_reset(
     let theirs = auth.orgs.list_organizations_for_user(user_id).await;
     let theirs = theirs.map_err(|e| internal_error("listing a user's organizations", e))?;
     for org_id in theirs.into_iter().map(|org| org.org_id).chain(org_id) {
-        if !auth.org_settings(org_id).await?.reset_password_allowed {
+        if !self_service_reset_allowed(auth, org_id).await? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+async fn org_reset_link_ttl(auth: &HekatekeyState, org_id: Uuid) -> Result<Duration, ApiError> {
+    let flow =
+        crate::keycloak::admin::authentication_flows::reset_credentials_flow(auth, org_id).await?;
+    if let Some(secs) = flow.email_link_ttl_seconds {
+        return Ok(Duration::seconds(secs));
+    }
+    Ok(auth.org_settings(org_id).await?.user_link_ttl)
 }
 
 /// How long a reset link `user_id` asks for is good: `org_id`'s own, or the
@@ -273,12 +299,11 @@ async fn link_ttl(
     user_id: Uuid,
 ) -> Result<Duration, ApiError> {
     if let Some(org_id) = org_id {
-        return Ok(auth.org_settings(org_id).await?.user_link_ttl);
+        return org_reset_link_ttl(auth, org_id).await;
     }
     let mut shortest: Option<Duration> = None;
     for organization in super::routes::active_organizations(auth, user_id).await? {
-        let settings = auth.org_settings(organization.organization_id).await?;
-        let ttl = settings.user_link_ttl;
+        let ttl = org_reset_link_ttl(auth, organization.organization_id).await?;
         shortest = Some(shortest.map_or(ttl, |shortest| shortest.min(ttl)));
     }
     match shortest {
@@ -459,7 +484,11 @@ pub(crate) async fn issue_password_reset(
         .await
         .map_err(|e| internal_error("password reset: choosing the mail server", e))?;
 
-    let token = generate_password_reset_token();
+    let token = if sent_by.is_some() {
+        generate_admin_password_reset_token()
+    } else {
+        generate_password_reset_token()
+    };
     auth.password_resets
         .create_password_reset(
             user.user_id,
@@ -576,10 +605,41 @@ pub(crate) async fn open_reset(
         || super::admin_routes::user_disabled(auth, reset.user_id).await?
         || !is_theirs(auth, &reset).await?
         || !is_awaited(auth, &reset).await?
+        || !reset_password_step_enabled(auth, &reset, token).await?
     {
         return Ok(None);
     }
     Ok(Some((reset, evidence)))
+}
+
+/// Whether `reset-password` remains enabled (and no unsupported `REQUIRED`
+/// authenticator blocks the flow) in the bound `resetCredentialsFlow` of every
+/// organization `reset.user_id` belongs to. Administrator-initiated
+/// `execute-actions-email` `UPDATE_PASSWORD` tokens (cryptographically bound
+/// by the hashed admin prefix) and first-password links bypass the
+/// self-service `resetCredentialsFlow` gate.
+async fn reset_password_step_enabled(
+    auth: &HekatekeyState,
+    reset: &PasswordReset,
+    token: &str,
+) -> Result<bool, ApiError> {
+    if reset.first_password_of.is_some() || is_admin_password_reset_token(token) {
+        return Ok(true);
+    }
+    let theirs = auth
+        .orgs
+        .list_organizations_for_user(reset.user_id)
+        .await
+        .map_err(|e| internal_error("listing a user's organizations", e))?;
+    for org in theirs {
+        let flow =
+            crate::keycloak::admin::authentication_flows::reset_credentials_flow(auth, org.org_id)
+                .await?;
+        if !flow.reset_password_enabled || flow.has_unsupported_required {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Set the account's password to `new_password` with the `token` of a link,

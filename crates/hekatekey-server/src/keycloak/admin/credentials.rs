@@ -96,7 +96,7 @@ async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
     })
 }
 
-fn representations(user_id: Uuid, stored: &Stored) -> Vec<Value> {
+fn representations(user_id: Uuid, stored: &Stored, warning_threshold: Option<u32>) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some((hash, at)) = &stored.password {
         let (algorithm, iterations) = algorithm(hash);
@@ -143,10 +143,15 @@ fn representations(user_id: Uuid, stored: &Stored) -> Vec<Value> {
         }));
     }
     if stored.recovery_codes > 0 {
+        let mut data = json!({ "remaining": stored.recovery_codes });
+        if let Some(threshold) = warning_threshold {
+            data["warningThreshold"] = json!(threshold);
+            data["lowCodesWarning"] = json!(stored.recovery_codes <= threshold);
+        }
         out.push(json!({
             "id": credential_id(user_id, RECOVERY_CODES),
             "type": RECOVERY_CODES,
-            "credentialData": json!({ "remaining": stored.recovery_codes }).to_string(),
+            "credentialData": data.to_string(),
             "priority": 40
         }));
     }
@@ -164,7 +169,16 @@ pub(super) async fn list(
         return Ok(Json(json!([])));
     };
     let stored = stored(&state, user.user_id).await?;
-    Ok(Json(Value::Array(representations(user.user_id, &stored))))
+    let warning_threshold = state
+        .org_settings(realm.org_id)
+        .await?
+        .password_rules
+        .recovery_codes_warning_threshold();
+    Ok(Json(Value::Array(representations(
+        user.user_id,
+        &stored,
+        warning_threshold,
+    ))))
 }
 
 /// `DELETE /users/{id}/credentials/{credentialId}`: refused where a password

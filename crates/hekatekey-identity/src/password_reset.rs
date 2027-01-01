@@ -54,6 +54,12 @@ pub const PASSWORD_RESET_WINDOW_MINUTES: i64 = 60;
 /// Length of a token from [`generate_password_reset_token`]: 32 bytes as hex.
 pub const PASSWORD_RESET_TOKEN_LEN: usize = 64;
 
+/// Prefix distinguishing administrator-initiated `execute-actions-email`
+/// `UPDATE_PASSWORD` tokens from self-service reset tokens. Because storage
+/// hashes the full token string (including this prefix), a self-service token
+/// cannot be transformed into an admin-prefixed token.
+pub const ADMIN_PASSWORD_RESET_TOKEN_PREFIX: &str = "adm.";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordReset {
     pub reset_id: Uuid,
@@ -129,12 +135,33 @@ pub fn may_request_password_reset(recent_requests: u32, max_per_window: u32) -> 
     recent_requests < max_per_window
 }
 
-/// A fresh reset token: 32 bytes from the operating system's CSPRNG, as 64
-/// lowercase hex characters (URL-safe as is).
+/// A fresh self-service reset token: 32 bytes from the operating system's
+/// CSPRNG, as 64 lowercase hex characters (URL-safe as is).
 pub fn generate_password_reset_token() -> String {
     // Same construction as an invitation token; one implementation, so the
     // two can never drift apart in entropy or alphabet.
     crate::invitation::generate_invitation_token()
+}
+
+/// A fresh administrator-initiated `execute-actions-email` password reset
+/// token (`"adm."` + 64 lowercase hex characters, 256 bits of CSPRNG entropy).
+/// Storage hashes the complete string including the prefix so a self-service
+/// token can never be re-tagged as admin-initiated.
+pub fn generate_admin_password_reset_token() -> String {
+    format!(
+        "{ADMIN_PASSWORD_RESET_TOKEN_PREFIX}{}",
+        generate_password_reset_token()
+    )
+}
+
+/// Whether `token` has the well-formed shape of an administrator-initiated
+/// reset token produced by [`generate_admin_password_reset_token`].
+pub fn is_admin_password_reset_token(token: &str) -> bool {
+    token
+        .strip_prefix(ADMIN_PASSWORD_RESET_TOKEN_PREFIX)
+        .is_some_and(|rest| {
+            rest.len() == PASSWORD_RESET_TOKEN_LEN && rest.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 /// What storage keeps for `token`: its SHA-256, as hex.
@@ -142,10 +169,12 @@ pub fn hash_password_reset_token(token: &str) -> String {
     crate::invitation::hash_invitation_token(token)
 }
 
-/// Whether `token` has the shape [`generate_password_reset_token`]
-/// produces. A caller rejects anything else before touching storage.
+/// Whether `token` has the shape [`generate_password_reset_token`] or
+/// [`generate_admin_password_reset_token`] produces. A caller rejects anything
+/// else before touching storage.
 pub fn is_well_formed_password_reset_token(token: &str) -> bool {
-    token.len() == PASSWORD_RESET_TOKEN_LEN && token.bytes().all(|b| b.is_ascii_hexdigit())
+    (token.len() == PASSWORD_RESET_TOKEN_LEN && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        || is_admin_password_reset_token(token)
 }
 
 /// Whether `presented_token` hashes to `stored_hash`, compared in constant
@@ -366,6 +395,22 @@ mod tests {
         assert!(!password_reset_token_matches(&other, &stored));
         assert!(!password_reset_token_matches(&token, ""));
         assert!(!password_reset_token_matches(&token, &stored[..63]));
+    }
+
+    #[test]
+    fn admin_reset_tokens_are_distinct_and_prefix_cannot_be_forged() {
+        let self_service = generate_password_reset_token();
+        let admin = generate_admin_password_reset_token();
+        assert!(!is_admin_password_reset_token(&self_service));
+        assert!(is_admin_password_reset_token(&admin));
+        assert!(is_well_formed_password_reset_token(&admin));
+        assert!(!is_well_formed_password_reset_token("adm.short"));
+        assert!(!is_admin_password_reset_token("adm.short"));
+
+        let self_service_hash = hash_password_reset_token(&self_service);
+        let forged = format!("{ADMIN_PASSWORD_RESET_TOKEN_PREFIX}{self_service}");
+        assert!(is_admin_password_reset_token(&forged));
+        assert!(!password_reset_token_matches(&forged, &self_service_hash));
     }
 
     #[test]

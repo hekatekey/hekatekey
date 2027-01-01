@@ -350,9 +350,9 @@ pub(crate) async fn validate_password_for_policy(
         .global()
         .password_policy
         .clone();
-    policy
-        .validate(password, has_mfa)
-        .map_err(|v| bad_request(v.to_string()))?;
+    policy.validate(password, has_mfa).map_err(|v| {
+        ApiError::password_policy(v.to_string(), v.keycloak_message_key(), v.keycloak_params())
+    })?;
     if policy.hibp_check_enabled {
         check_hibp_pwned_password(&state.outbound, HIBP_RANGE_BASE_URL, password).await?;
     }
@@ -403,8 +403,11 @@ pub(crate) async fn check_hibp_pwned_password(
         }
     };
     if let Some(count) = hibp_response_contains_suffix(&body, &suffix) {
-        return Err(bad_request(
-            PasswordPolicyViolation::BreachedInHibp { count }.to_string(),
+        let violation = PasswordPolicyViolation::BreachedInHibp { count };
+        return Err(ApiError::password_policy(
+            violation.to_string(),
+            violation.keycloak_message_key(),
+            violation.keycloak_params(),
         ));
     }
     Ok(())

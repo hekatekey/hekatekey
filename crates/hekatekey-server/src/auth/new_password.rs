@@ -9,7 +9,7 @@ use hekatekey_identity::password_rules::{PasswordOwner, PasswordRules, RuleViola
 use hekatekey_identity::session::PasswordSeen;
 use uuid::Uuid;
 
-use super::routes::{bad_request, validate_password_for_policy};
+use super::routes::validate_password_for_policy;
 use super::{argon2_pool, sign_in_name, HekatekeyState};
 use crate::ldap::password::{is_kept_here, keeper, Keeper};
 use crate::{internal_error, ApiError};
@@ -229,7 +229,13 @@ pub(crate) async fn check_first(
 fn refused(
     checked: Result<(), hekatekey_identity::password_rules::RuleViolation>,
 ) -> Result<(), ApiError> {
-    checked.map_err(|violation| bad_request(violation.to_string()))
+    checked.map_err(|violation| {
+        ApiError::password_policy(
+            violation.to_string(),
+            violation.keycloak_message_key(),
+            violation.keycloak_params(),
+        )
+    })
 }
 
 async fn organizations(state: &HekatekeyState, user_id: Uuid) -> Result<Vec<Uuid>, ApiError> {
@@ -367,7 +373,11 @@ async fn not_used_before(
     rules: &[PasswordRules],
 ) -> Result<(), ApiError> {
     match find_used_before(state, user_id, password, rules).await? {
-        Some(violation) => Err(bad_request(violation.to_string())),
+        Some(violation) => Err(ApiError::password_policy(
+            violation.to_string(),
+            violation.keycloak_message_key(),
+            violation.keycloak_params(),
+        )),
         None => Ok(()),
     }
 }

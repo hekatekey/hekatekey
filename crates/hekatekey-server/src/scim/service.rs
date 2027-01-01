@@ -296,7 +296,10 @@ async fn check_new_password(
     let prepared = prepare_password(password);
     new_password::check(&ctx.state, holder, &prepared)
         .await
-        .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
+        .map_err(|e| {
+            ScimError::invalid_value(e.message().to_string())
+                .with_keycloak_error(e.code(), e.policy_params().to_vec())
+        })?;
     Ok(prepared)
 }
 

@@ -61,6 +61,7 @@ const REALM_KNOWN: &[&str] = &[
     "maxSecondaryAuthFailures",
     // What has no effect in these is found in `realm_without_effect`.
     "passwordPolicy",
+    "resetCredentialsFlow",
     "smtpServer",
     "browserSecurityHeaders",
     "internationalizationEnabled",
@@ -205,7 +206,6 @@ const REALM_INERT: Inert = &[
     ("browserFlow", &["\"browser\""]),
     ("registrationFlow", &["\"registration\""]),
     ("directGrantFlow", &["\"direct grant\""]),
-    ("resetCredentialsFlow", &["\"reset credentials\""]),
     ("clientAuthenticationFlow", &["\"clients\""]),
     ("dockerAuthenticationFlow", &["\"docker auth\""]),
     ("firstBrokerLoginFlow", &["\"first broker login\""]),

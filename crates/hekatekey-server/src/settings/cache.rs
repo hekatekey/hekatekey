@@ -254,9 +254,10 @@ impl OrganizationSettings {
         }
         effective.brute_force = self.brute_force.clone();
         if let Some(policy) = &self.password_policy {
-            // Checked when it was written: one that another version wrote and
-            // this one cannot read allows no new password.
-            let rules = PasswordRules::parse(policy);
+            // Checked when it was written: use `parse_stored` so legacy inert
+            // hashing/threshold tokens saved by earlier releases do not drop
+            // active rules, while genuinely unreadable policies still fail closed.
+            let rules = PasswordRules::parse_stored(policy);
             effective.password_rules = rules.unwrap_or_else(|_| PasswordRules::unreadable());
         }
         let code = self.authorization_code_ttl_seconds;
