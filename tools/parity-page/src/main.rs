@@ -427,6 +427,14 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
     let path = parity_dir.join(spec.file);
     let text =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_core_str(spec.id, spec.file, &text)
+}
+
+fn parse_core_str(
+    area_id: &str,
+    filename: &str,
+    text: &str,
+) -> Result<(Vec<ParityRow>, Counts), String> {
     let lines: Vec<&str> = text.lines().collect();
 
     let mut rows = Vec::new();
@@ -450,6 +458,15 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
                 i += 2;
                 while i < lines.len() && lines[i].starts_with('|') {
                     let mut cells = split_md_row(lines[i]);
+                    if cells.len() > headers.len() {
+                        return Err(format!(
+                            "{}:{}: row has {} cells, expected at most {} (unescaped `|` in a cell?)",
+                            filename,
+                            i + 1,
+                            cells.len(),
+                            headers.len()
+                        ));
+                    }
                     if cells.len() < headers.len() {
                         cells.resize(headers.len(), String::new());
                     }
@@ -470,7 +487,7 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
                     ) {
                         return Err(format!(
                             "{}:{}: unexpected status {:?}",
-                            spec.file,
+                            filename,
                             i + 1,
                             status
                         ));
@@ -494,7 +511,7 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
 
                     counts.record(&status, &pri);
                     rows.push(ParityRow {
-                        area: spec.id.to_string(),
+                        area: area_id.to_string(),
                         section: section.clone(),
                         status,
                         pri,
@@ -2693,6 +2710,18 @@ mod tests {
             clean_md_inline("See **[Matrix](../keycloak-parity.md)** and `ML-DSA-65`."),
             "See Matrix and `ML-DSA-65`."
         );
+    }
+
+    #[test]
+    fn parse_core_str_rejects_rows_with_extra_unescaped_pipes() {
+        let md = "\
+| Status | Pri | Effort | Feature | What is missing | Keycloak | Hekatekey | Scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| implemented | — | — | Feat | `id|uri` unescaped | kc | hk | — |
+";
+        let err = parse_core_str("oidc", "oidc.md", md).expect_err("must reject extra cells");
+        assert!(err.contains("oidc.md:3"), "unexpected error: {err}");
+        assert!(err.contains("9 cells"), "unexpected error: {err}");
     }
 
     #[test]
