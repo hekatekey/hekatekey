@@ -110,16 +110,23 @@ fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
 }
 
 /// Snapshot of an existing organization member before SCIM linking, so a
-/// rollback restores both the SCIM link and the prior role / suspension state.
+/// rollback restores the SCIM link, prior role / suspension state, prior user
+/// attributes, and removes any role mappings or group memberships added by the
+/// failed import.
 struct LinkedUserUndo {
     user_id: Uuid,
     user_name_key: String,
     prior_role: Role,
     prior_suspended_at: Option<DateTime<Utc>>,
+    attributes_modified: bool,
+    prior_attributes: Option<Item>,
+    added_roles: Vec<Uuid>,
+    added_groups: Vec<Uuid>,
 }
 
-/// Tracks every item written during an import call so any mid-import failure
-/// or refusal can roll back completely instead of leaving partial state.
+/// Tracks every item written or replaced during an import call so any
+/// mid-import failure or refusal can roll back completely instead of leaving
+/// partial state or permanently deleted replaced records.
 struct ImportUndo {
     org_id: Uuid,
     created_org: bool,
@@ -133,6 +140,7 @@ struct ImportUndo {
     linked_users: Vec<LinkedUserUndo>,
     created_webauthn: Vec<(Uuid, Uuid)>,
     created_mfa: Vec<Uuid>,
+    replaced_items: Vec<Item>,
 }
 
 impl ImportUndo {
@@ -150,6 +158,7 @@ impl ImportUndo {
             linked_users: Vec::new(),
             created_webauthn: Vec::new(),
             created_mfa: Vec::new(),
+            replaced_items: Vec::new(),
         }
     }
 
@@ -197,6 +206,37 @@ impl ImportUndo {
             record(res);
         }
         for linked in self.linked_users.into_iter().rev() {
+            for gid in linked.added_groups.into_iter().rev() {
+                let res = match groups
+                    .remove_group_member(self.org_id, gid, linked.user_id)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.is_not_found() => Ok(()),
+                    Err(err) => Err(err),
+                };
+                record(res);
+            }
+            for rid in linked.added_roles.into_iter().rev() {
+                record(
+                    kc.set_role_mapping(self.org_id, RoleHolder::User(linked.user_id), rid, false)
+                        .await,
+                );
+            }
+            if linked.attributes_modified {
+                let attr_res = match linked.prior_attributes {
+                    Some(prior_item) => table.put(prior_item, None).await.map(|_| ()),
+                    None => {
+                        table
+                            .delete_many(&[super::keycloak::user_attributes_key(
+                                self.org_id,
+                                linked.user_id,
+                            )])
+                            .await
+                    }
+                };
+                record(attr_res);
+            }
             record(
                 scim.unlink_scim_user(self.org_id, linked.user_id, &linked.user_name_key)
                     .await,
@@ -268,6 +308,11 @@ impl ImportUndo {
                 Err(err) => Err(err),
             };
             record(org_res);
+        }
+        // Restore every snapshotted `partial.replaced` item AFTER newly created
+        // items have been deleted so unique aliases and keys never collide.
+        for item in self.replaced_items.into_iter().rev() {
+            record(table.put(item, None).await.map(|_| ()));
         }
 
         match first_error {
@@ -417,6 +462,55 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     return Ok(refused_finding(
                         format!("client:saml:{sp_id}"),
                         format!("replaced SAML client `{sp_id}` does not exist in this realm"),
+                    ));
+                }
+            }
+            if !partial.replaced.roles.is_empty() {
+                let existing_role_ids: HashSet<Uuid> = kc
+                    .all_roles(partial.org_id)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.role_id)
+                    .collect();
+                for &role_id in &partial.replaced.roles {
+                    if !existing_role_ids.contains(&role_id) {
+                        return Ok(refused_finding(
+                            format!("role:{role_id}"),
+                            format!("replaced role `{role_id}` does not exist in this realm"),
+                        ));
+                    }
+                }
+            }
+            if !partial.replaced.groups.is_empty() {
+                let existing_group_ids: HashSet<Uuid> = groups
+                    .list_groups_for_org(partial.org_id)
+                    .await?
+                    .into_iter()
+                    .map(|g| g.group_id)
+                    .collect();
+                for &group_id in &partial.replaced.groups {
+                    if !existing_group_ids.contains(&group_id) {
+                        return Ok(refused_finding(
+                            format!("group:{group_id}"),
+                            format!("replaced group `{group_id}` does not exist in this realm"),
+                        ));
+                    }
+                }
+            }
+            // Refuse replacing any Owner member (or non-existent member) in
+            // Phase 1 BEFORE deleting any replaced clients, roles, or groups.
+            for &user_id in &partial.replaced.users {
+                let Some(member_item) = self.table.get(member_key(partial.org_id, user_id)).await?
+                else {
+                    return Ok(refused_finding(
+                        format!("user:{user_id}"),
+                        format!("replaced user `{user_id}` does not exist in this realm"),
+                    ));
+                };
+                if membership_from(&member_item)?.role == Role::Owner {
+                    return Ok(refused_finding(
+                        format!("user:{user_id}"),
+                        "owners cannot be replaced or deleted through import",
                     ));
                 }
             }
@@ -828,27 +922,37 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 oidc.set_organization_slug(org_id, Some(&plan.slug)).await?;
             }
 
-            // Apply validated partial-import replacements (propagating errors).
+            // Snapshot and apply validated partial-import replacements so any
+            // subsequent refusal or mid-write error restores them completely.
             if let Some(partial) = &run.partial {
                 for client_id in &partial.replaced.clients {
+                    let snap = super::oauth_client::snapshot_client(&self.table, client_id).await?;
                     clients.delete(client_id).await?;
+                    undo.replaced_items.extend(snap);
                 }
                 for &sp_id in &partial.replaced.saml_clients {
+                    let snap = saml.snapshot_service_provider(org_id, sp_id).await?;
                     saml.delete_service_provider(org_id, sp_id).await?;
+                    undo.replaced_items.extend(snap);
                 }
                 for &role_id in &partial.replaced.roles {
+                    let snap = kc.snapshot_role(org_id, role_id).await?;
                     kc.delete_role(org_id, role_id).await?;
+                    undo.replaced_items.extend(snap);
                 }
                 for &group_id in &partial.replaced.groups {
+                    let snap = groups.snapshot_group_subtree(org_id, group_id).await?;
                     match groups.delete_group(org_id, group_id).await {
-                        Ok(()) => {}
+                        Ok(()) => undo.replaced_items.extend(snap),
                         Err(e) if e.is_not_found() => {}
                         Err(e) => return Err(e),
                     }
                 }
                 for &user_id in &partial.replaced.users {
+                    let snap = scim.snapshot_user_delete(org_id, user_id).await?;
                     match scim.delete_user(org_id, user_id).await {
-                        Ok(_) | Err(ScimStoreError::NotFound) => {}
+                        Ok(_) => undo.replaced_items.extend(snap),
+                        Err(ScimStoreError::NotFound) => {}
                         Err(e) => return Err(scim_err(e)),
                     }
                 }
@@ -1360,6 +1464,10 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     user_name_key: key,
                                     prior_role,
                                     prior_suspended_at,
+                                    attributes_modified: false,
+                                    prior_attributes: None,
+                                    added_roles: Vec::new(),
+                                    added_groups: Vec::new(),
                                 });
                             }
                         }
@@ -1371,7 +1479,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         }
                     }
                 };
-                if created.account_created {
+                let linked_idx = if created.account_created {
                     undo.created_users.push(created.user_id);
                     summary.users_created += 1;
                     let ids = (org_id, created.user_id);
@@ -1382,6 +1490,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             .set_password_hash(created.user_id, hash, 0, None)
                             .await?;
                     }
+                    None
                 } else {
                     let (prior_role, prior_suspended_at) = match prior_member {
                         Some((uid, role, suspended_at)) if uid == created.user_id => {
@@ -1394,15 +1503,32 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             ));
                         }
                     };
+                    let idx = undo.linked_users.len();
                     undo.linked_users.push(LinkedUserUndo {
                         user_id: created.user_id,
                         user_name_key: key,
                         prior_role,
                         prior_suspended_at,
+                        attributes_modified: false,
+                        prior_attributes: None,
+                        added_roles: Vec::new(),
+                        added_groups: Vec::new(),
                     });
                     summary.users_linked += 1;
-                }
+                    Some(idx)
+                };
                 if !user.attributes.is_empty() {
+                    if let Some(idx) = linked_idx {
+                        let prior_attr = self
+                            .table
+                            .get(super::keycloak::user_attributes_key(
+                                org_id,
+                                created.user_id,
+                            ))
+                            .await?;
+                        undo.linked_users[idx].prior_attributes = prior_attr;
+                        undo.linked_users[idx].attributes_modified = true;
+                    }
                     let attrs: Map<String, Value> = user
                         .attributes
                         .iter()
@@ -1418,10 +1544,28 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     kc.set_user_attributes(org_id, created.user_id, &Value::Object(attrs))
                         .await?;
                 }
+                let prior_role_ids: HashSet<Uuid> = if linked_idx.is_some()
+                    && (!user.realm_roles.is_empty() || !user.client_roles.is_empty())
+                {
+                    kc.held_roles(org_id, RoleHolder::User(created.user_id))
+                        .await?
+                        .into_iter()
+                        .map(|r| r.role_id)
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 for role_name in &user.realm_roles {
                     if let Some(&rid) = role_ids.get(&(None, role_name.clone())) {
                         kc.set_role_mapping(org_id, RoleHolder::User(created.user_id), rid, true)
                             .await?;
+                        if let Some(idx) = linked_idx {
+                            if !prior_role_ids.contains(&rid)
+                                && !undo.linked_users[idx].added_roles.contains(&rid)
+                            {
+                                undo.linked_users[idx].added_roles.push(rid);
+                            }
+                        }
                     }
                 }
                 for (kc_client_id, names) in &user.client_roles {
@@ -1437,15 +1581,40 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     true,
                                 )
                                 .await?;
+                                if let Some(idx) = linked_idx {
+                                    if !prior_role_ids.contains(&rid)
+                                        && !undo.linked_users[idx].added_roles.contains(&rid)
+                                    {
+                                        undo.linked_users[idx].added_roles.push(rid);
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                let prior_group_ids: HashSet<Uuid> =
+                    if linked_idx.is_some() && !user.groups.is_empty() {
+                        groups
+                            .list_groups_for_user(org_id, created.user_id)
+                            .await?
+                            .into_iter()
+                            .map(|g| g.group_id)
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    };
                 for group_path in &user.groups {
                     if let Some(&gid) = group_ids.get(group_path) {
                         groups
                             .add_group_member(org_id, gid, created.user_id)
                             .await?;
+                        if let Some(idx) = linked_idx {
+                            if !prior_group_ids.contains(&gid)
+                                && !undo.linked_users[idx].added_groups.contains(&gid)
+                            {
+                                undo.linked_users[idx].added_groups.push(gid);
+                            }
+                        }
                     }
                 }
                 summary

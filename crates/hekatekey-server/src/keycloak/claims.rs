@@ -428,11 +428,12 @@ pub(crate) async fn enrich_access_token(
     claims.extra.insert("typ".into(), json!("Bearer"));
     claims.extra.insert("azp".into(), json!(client));
     let said = names(&claims.scope);
-    let unsaid: Vec<String> = applied
+    let unsaid_scopes: Vec<&TokenScope> = applied
         .iter()
+        .copied()
         .filter(|scope| !said.iter().any(|name| scope.matches_requested(name)))
-        .map(|scope| scope.name.clone())
         .collect();
+    let unsaid = scope_names_for(scopes.issued.unwrap_or(scopes.requested), &unsaid_scopes);
     if !unsaid.is_empty() {
         claims.extra.insert(APPLIED_SCOPES.into(), json!(unsaid));
     }
@@ -665,19 +666,8 @@ impl ClientScopes {
         let (said, unsaid): (Vec<&TokenScope>, Vec<&TokenScope>) = applied
             .into_iter()
             .partition(|scope| scope.in_token_scope() && !scope.api);
-        let mut said_names = Vec::new();
-        for scope in said {
-            if scope.is_dynamic() {
-                for req in scopes {
-                    if scope.matches_requested(req) && !said_names.contains(req) {
-                        said_names.push(req.clone());
-                    }
-                }
-            } else {
-                said_names.push(scope.name.clone());
-            }
-        }
-        let unsaid_names: Vec<String> = unsaid.iter().map(|s| s.name.clone()).collect();
+        let said_names = scope_names_for(scopes, &said);
+        let unsaid_names = scope_names_for(scopes, &unsaid);
         Ok(Self {
             said: said_names,
             unsaid: unsaid_names,
@@ -685,6 +675,25 @@ impl ClientScopes {
             role,
         })
     }
+}
+
+/// Resolve applied [`TokenScope`]s to the concrete scope strings carried in
+/// `scope` or `APPLIED_SCOPES`, preserving matched `<name>:<param>` strings
+/// for dynamic scopes instead of collapsing to the bare scope name.
+fn scope_names_for(requested: &[String], scopes: &[&TokenScope]) -> Vec<String> {
+    let mut out = Vec::new();
+    for scope in scopes {
+        if scope.is_dynamic() {
+            for req in requested {
+                if scope.matches_requested(req) && !out.contains(req) {
+                    out.push(req.clone());
+                }
+            }
+        } else if !out.contains(&scope.name) {
+            out.push(scope.name.clone());
+        }
+    }
+    out
 }
 
 /// The client scopes `token` was issued with that its `scope` leaves out.
@@ -973,6 +982,42 @@ mod tests {
         let without = client_roles(&held, false);
         assert_eq!(without["acme-web"], ["web-admin"]);
         assert!(!without.contains_key("account"));
+    }
+
+    #[test]
+    fn unsaid_dynamic_scope_preserves_parameterized_name_in_applied_scopes() {
+        let mut attrs = Map::new();
+        attrs.insert("is.dynamic.scope".into(), json!("true"));
+        attrs.insert("dynamic.scope.regexp".into(), json!("^files:[a-z0-9-]+$"));
+        attrs.insert("include.in.token.scope".into(), json!("false"));
+        let files_scope = TokenScope {
+            scope_id: Uuid::now_v7(),
+            name: "files".to_string(),
+            optional: true,
+            attributes: attrs,
+            mappers: Vec::new(),
+            roles: Vec::new(),
+            api: false,
+        };
+        let cfg = TokenConfiguration {
+            scopes: vec![files_scope],
+            ..TokenConfiguration::default()
+        };
+        let requested = vec!["openid".to_string(), "files:abc".to_string()];
+        let roles = RoleClaims::default();
+        let applied: Vec<&TokenScope> = cfg.applied(&requested, Some(&requested), &roles).collect();
+        let scope_claim = cfg.scope_claim(&requested, &applied);
+        assert_eq!(scope_claim, "openid");
+
+        let said = names(&scope_claim);
+        let unsaid_scopes: Vec<&TokenScope> = applied
+            .iter()
+            .copied()
+            .filter(|scope| !said.iter().any(|name| scope.matches_requested(name)))
+            .collect();
+        let unsaid = scope_names_for(&requested, &unsaid_scopes);
+        assert_eq!(unsaid, vec!["files:abc".to_string()]);
+        assert!(!unsaid.iter().any(|s| s == "files"));
     }
 
     #[test]

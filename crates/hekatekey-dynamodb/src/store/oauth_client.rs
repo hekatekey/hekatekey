@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::agent::agent_key;
 use super::authorization_services;
-use super::keycloak::delete_client_service_account;
+use super::keycloak::{delete_client_service_account, snapshot_client_service_account};
 use super::oidc::origin_key;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
@@ -122,6 +122,73 @@ fn unchanged(
             "attribute_exists(pk) AND attribute_not_exists({attribute})"
         )),
     }
+}
+
+/// Snapshot every DynamoDB item that [`delete_client`] removes so a rolled-back
+/// partial import can restore the client, its secret, policy, CORS origin
+/// pointers, Keycloak alias sentinel, registration token, agent, service
+/// account, and Authorization Services records verbatim.
+pub(crate) async fn snapshot_client(table: &Table, client_id: &str) -> Result<Vec<Item>, Error> {
+    let keys = [
+        client_key(client_id),
+        agent_pointer_key(client_id),
+        policy_key(client_id),
+        secret_key(client_id),
+    ];
+    let [client, agent, policy, secret] = get_array(table, keys).await?;
+    let Some(client) = client else {
+        return Ok(Vec::new());
+    };
+    let org_id = client.uuid("org_id")?;
+    let mut items = Vec::new();
+    let mut extra_keys = vec![org_client_key(org_id, client_id)];
+    if let Some(token) = client.opt_str("registration_token_hash")? {
+        extra_keys.push(registration_key(token));
+    }
+    if let Some(kc_id) = client
+        .opt_str("keycloak_client_id")?
+        .filter(|name| *name != client_id)
+    {
+        let org_str = org_id.to_string();
+        let kc_val = [org_str.as_str(), kc_id];
+        extra_keys.push(
+            Unique {
+                kind: "KC_CLIENT_NAME",
+                value: &kc_val,
+            }
+            .key(),
+        );
+    }
+    if let Some(policy_item) = &policy {
+        for origin in opt_from_json::<Vec<String>>(policy_item, "web_origins")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.to_lowercase())
+            .collect::<BTreeSet<_>>()
+        {
+            extra_keys.push(origin_key(&origin, client_id));
+        }
+    }
+    if let Some(pointer) = &agent {
+        extra_keys.push(agent_key(
+            pointer.uuid("org_id")?,
+            pointer.uuid("agent_id")?,
+        ));
+    }
+    items.push(client);
+    if let Some(item) = agent {
+        items.push(item);
+    }
+    if let Some(item) = policy {
+        items.push(item);
+    }
+    if let Some(item) = secret {
+        items.push(item);
+    }
+    items.extend(table.get_many(&extra_keys).await?.into_iter().flatten());
+    items.extend(snapshot_client_service_account(table, org_id, client_id).await?);
+    items.extend(authorization_services::snapshot_with_client(table, client_id).await?);
+    Ok(items)
 }
 
 /// Delete a client, its credentials, its policy & CORS origin pointers, its

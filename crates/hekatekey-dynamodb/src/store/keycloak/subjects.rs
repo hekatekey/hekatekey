@@ -18,7 +18,7 @@ use crate::tx::{backoff, Expr, Tx};
 
 const PERSISTENT_NAME_ID: &str = "saml.persistent.name.id.for.";
 
-fn user_attributes_key(org_id: Uuid, user_id: Uuid) -> Key {
+pub(crate) fn user_attributes_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("KC#USER_ATTR#{user_id}"))
 }
 

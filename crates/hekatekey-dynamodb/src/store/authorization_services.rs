@@ -1262,6 +1262,38 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
     }
 }
 
+/// Snapshot every Authorization Services item that [`delete_with_client`] removes
+/// so an import rollback can restore them verbatim.
+pub(super) async fn snapshot_with_client(
+    table: &Table,
+    client_id: &str,
+) -> Result<Vec<Item>, Error> {
+    let Some(item) = table.get(settings_key(client_id)).await? else {
+        return Ok(Vec::new());
+    };
+    let settings = settings_from(&item)?;
+    let mut keys = Vec::new();
+    for scope in &settings.scopes {
+        keys.push(entity_pointer_key(scope.id));
+    }
+    for policy in &settings.policies {
+        keys.push(entity_pointer_key(policy.id));
+    }
+    let resources = table
+        .query(&client_key(client_id).pk, resource_prefix())
+        .await?;
+    for res_item in &resources {
+        let resource = resource_from(res_item)?.resource;
+        keys.push(entity_pointer_key(resource.id));
+    }
+    let mut items = vec![item];
+    items.extend(resources);
+    if !keys.is_empty() {
+        items.extend(table.get_many(&keys).await?.into_iter().flatten());
+    }
+    Ok(items)
+}
+
 /// Plan the removal of everything owned by a client's resource server. The
 /// caller removes the client in the same transaction.
 pub(super) async fn delete_with_client(

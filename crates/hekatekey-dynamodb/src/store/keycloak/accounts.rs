@@ -301,6 +301,47 @@ impl DynamoKeycloakStore {
     }
 }
 
+/// Snapshot every service-account item that [`delete_client_service_account`]
+/// removes so an import rollback can restore them verbatim.
+pub(crate) async fn snapshot_client_service_account(
+    table: &Table,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<Vec<Item>, Error> {
+    let client_value = [client_id];
+    let client_name = client_unique(&client_value);
+    let Some(owner) = client_name.owner(table).await? else {
+        return Ok(Vec::new());
+    };
+    let user_id = Uuid::parse_str(&owner)
+        .map_err(|_| Error::Database("malformed Keycloak service-account owner".into()))?;
+    let Some(current) = table.get(service_account_key(org_id, user_id)).await? else {
+        return Ok(Vec::new());
+    };
+    let account = account_from(&current)?;
+    let org = org_id.to_string();
+    let username_value = [org.as_str(), account.username.as_str()];
+    let username = username_unique(&username_value);
+    let mut items = vec![current];
+    let keys = [
+        client_name.key(),
+        username.key(),
+        service_account_client_key(org_id, client_id),
+        service_account_pointer_key(user_id),
+    ];
+    items.extend(table.get_many(&keys).await?.into_iter().flatten());
+    items.extend(
+        query_org(
+            table,
+            org_id,
+            &super::holder_prefix(RoleHolder::ServiceAccount(user_id)),
+        )
+        .await?,
+    );
+    items.extend(query_org(table, org_id, &service_account_group_prefix(user_id)).await?);
+    Ok(items)
+}
+
 pub(crate) async fn delete_client_service_account(
     table: &Table,
     tx: &mut Tx,

@@ -681,6 +681,35 @@ impl SamlServiceProviderStore for DynamoSamlStore {
     }
 }
 
+impl DynamoSamlStore {
+    /// Snapshot every item deleted by [`SamlServiceProviderStore::delete_service_provider`]
+    /// (the SP record, entity/URL uniqueness sentinels, and SAML client roles)
+    /// so a rolled-back partial import can restore them verbatim.
+    pub(crate) async fn snapshot_service_provider(
+        &self,
+        org_id: Uuid,
+        client_id: Uuid,
+    ) -> Result<Vec<Item>, Error> {
+        let Some(sp_item) = self.table.get(saml_sp_key(org_id, client_id)).await? else {
+            return Ok(Vec::new());
+        };
+        let existing = sp_from(&sp_item)?;
+        let org_str = org_id.to_string();
+        let mut keys = vec![sp_entity_sentinel(&[&org_str, &existing.entity_id]).key()];
+        if let Some(url_name) = &existing.settings.idp_initiated_url_name {
+            keys.push(sp_url_name_sentinel(&[&org_str, url_name]).key());
+        }
+        let mut items = vec![sp_item];
+        items.extend(self.table.get_many(&keys).await?.into_iter().flatten());
+        let kc = super::keycloak::DynamoKeycloakStore::new(self.table.clone());
+        let saml_client_id = format!("saml:{client_id}");
+        for role in kc.roles(org_id, Some(&saml_client_id)).await? {
+            items.extend(kc.snapshot_role(org_id, role.role_id).await?);
+        }
+        Ok(items)
+    }
+}
+
 #[async_trait]
 impl SamlRequestStore for DynamoSamlStore {
     async fn store_auth_request(&self, record: &SamlAuthRequestRecord) -> Result<(), Error> {

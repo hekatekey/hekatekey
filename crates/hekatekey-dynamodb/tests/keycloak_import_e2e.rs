@@ -1329,6 +1329,396 @@ async fn partial_overwrite_oidc_client_same_and_new_id_and_cli_dup_refusal() {
     guard.cleanup().await;
 }
 
+#[tokio::test]
+async fn partial_replaced_owner_refused_in_phase1_and_mid_write_failure_restores_replaced_items() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(guard.0.clone());
+    let oidc = DynamoOidcStore::new(guard.0.clone());
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let clients = DynamoOAuthClientStore::new(guard.0.clone());
+    let saml = DynamoSamlStore::new(guard.0.clone());
+    let groups = DynamoGroupStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    let sp_entity = "https://sp.rollback.test/saml";
+    let seed_json = json!({
+        "realm": "replace-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": "shop",
+                "publicClient": true,
+                "redirectUris": ["https://shop.rollback.test/cb"],
+                "webOrigins": ["https://extra.rollback.test"]
+            },
+            {
+                "clientId": sp_entity,
+                "protocol": "saml",
+                "enabled": true,
+                "attributes": {
+                    "saml.client.signature": "false",
+                    "saml_assertion_consumer_url_post": "https://sp.rollback.test/acs"
+                }
+            }
+        ],
+        "roles": { "realm": [{ "name": "editor" }] },
+        "groups": [{ "name": "ops", "path": "/ops" }],
+        "users": [{
+            "username": "bob",
+            "email": "bob@rollback.test",
+            "enabled": true,
+            "realmRoles": ["editor"],
+            "groups": ["/ops"]
+        }]
+    });
+    let seed_export: RealmExport = serde_json::from_value(seed_json).unwrap();
+    let seed_plan = plan_import(&seed_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let seeded = stores
+        .importer
+        .import(&seed_plan, &policy, &ImportRun::new(TotpSeeds::AsTheyCame))
+        .await
+        .unwrap();
+    assert!(!seeded.refused, "{:?}", seeded.findings);
+    let org_id = seeded.org_id;
+
+    // Add an Owner member to test Phase 1 OwnerProtected refusal.
+    let owner_user = orgs
+        .upsert_user(Uuid::now_v7(), Some("owner@rollback.test"), Some("Owner"))
+        .await
+        .unwrap();
+    orgs.add_member(
+        org_id,
+        owner_user.user_id,
+        Role::Owner,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+
+    let shop_cid = kc
+        .hekatekey_client_id(org_id, "shop")
+        .await
+        .unwrap()
+        .expect("shop client");
+    let sp = saml
+        .get_service_provider_by_entity_id(org_id, sp_entity)
+        .await
+        .unwrap()
+        .expect("SAML SP");
+    let editor_role = kc
+        .roles(org_id, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "editor")
+        .expect("editor role");
+    let ops_group = groups
+        .list_groups_for_org(org_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.name == "ops")
+        .expect("ops group");
+    let bob_uid = *seeded
+        .written
+        .get(&(ResourceType::User, "bob".to_string()))
+        .expect("bob uid");
+
+    // 1. Phase 1 rejects replacing an Owner member BEFORE deleting `shop`!
+    let owner_replace_run = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                clients: vec![shop_cid.clone()],
+                users: vec![owner_user.user_id],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let empty_export: RealmExport =
+        serde_json::from_value(json!({ "realm": "replace-rollback", "enabled": true })).unwrap();
+    let empty_plan = plan_import(&empty_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let owner_res = stores
+        .importer
+        .import(&empty_plan, &policy, &owner_replace_run)
+        .await
+        .unwrap();
+    assert!(
+        owner_res.refused,
+        "replacing an Owner must be refused in Phase 1"
+    );
+    assert!(
+        clients.get(&shop_cid).await.unwrap().is_some(),
+        "Phase 1 refusal must leave `shop` untouched"
+    );
+    assert_eq!(
+        kc.hekatekey_client_id(org_id, "shop").await.unwrap(),
+        Some(shop_cid.clone())
+    );
+
+    // 2. Replace `shop`, SAML SP, `editor` role, `/ops` group, and `bob`, then
+    //    fail mid-write on an oversized user — rollback MUST restore every
+    //    replaced item (including aliases, policy, SAML SP, role, group, and user)!
+    let boom_json = json!({
+        "realm": "replace-rollback",
+        "enabled": true,
+        "clients": [{
+            "clientId": "shop",
+            "publicClient": true,
+            "redirectUris": ["https://shop.rollback.test/cb-v2"]
+        }],
+        "users": [{
+            "username": "boom",
+            "email": "boom@rollback.test",
+            "enabled": true
+        }]
+    });
+    let boom_export: RealmExport = serde_json::from_value(boom_json).unwrap();
+    let mut boom_plan = plan_import(&boom_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    boom_plan.users[0].first_name = Some("x".repeat(450_000));
+    let boom_run = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                clients: vec![shop_cid.clone()],
+                saml_clients: vec![sp.id],
+                roles: vec![editor_role.role_id],
+                groups: vec![ops_group.group_id],
+                users: vec![bob_uid],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let err = stores.importer.import(&boom_plan, &policy, &boom_run).await;
+    assert!(
+        err.is_err(),
+        "mid-write failure must return Err and roll back"
+    );
+
+    // Verify EVERY replaced item was restored verbatim!
+    let restored_shop = clients
+        .get(&shop_cid)
+        .await
+        .unwrap()
+        .expect("restored shop client");
+    assert_eq!(
+        restored_shop.metadata.redirect_uris,
+        vec!["https://shop.rollback.test/cb"]
+    );
+    assert_eq!(
+        kc.hekatekey_client_id(org_id, "shop").await.unwrap(),
+        Some(shop_cid.clone())
+    );
+    let restored_policy = oidc.client_policy(&shop_cid).await.unwrap();
+    assert_eq!(
+        restored_policy.web_origins,
+        vec!["https://extra.rollback.test"]
+    );
+    let restored_sp = saml
+        .get_service_provider_by_entity_id(org_id, sp_entity)
+        .await
+        .unwrap()
+        .expect("restored SAML SP");
+    assert_eq!(restored_sp.id, sp.id);
+    assert!(
+        kc.roles(org_id, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.role_id == editor_role.role_id && r.name == "editor"),
+        "restored editor role"
+    );
+    assert!(
+        groups
+            .list_groups_for_org(org_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|g| g.group_id == ops_group.group_id && g.name == "ops"),
+        "restored ops group"
+    );
+    let restored_bob = orgs
+        .get_user_by_email("bob@rollback.test")
+        .await
+        .expect("restored bob user");
+    assert_eq!(restored_bob.user_id, bob_uid);
+    assert!(
+        orgs.get_membership(org_id, bob_uid).await.is_ok(),
+        "restored bob membership"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn linked_member_rollback_restores_attributes_roles_and_groups() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(guard.0.clone());
+    let oidc = DynamoOidcStore::new(guard.0.clone());
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let groups = DynamoGroupStore::new(guard.0.clone());
+    let scim = DynamoScimStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    let org = orgs.create_organization("Linked Authz Org").await.unwrap();
+    oidc.set_organization_slug(org.org_id, Some("linked-authz"))
+        .await
+        .unwrap();
+    let clara = orgs
+        .upsert_user(
+            Uuid::now_v7(),
+            Some("clara@linked.test"),
+            Some("Clara Preexisting"),
+        )
+        .await
+        .unwrap();
+    orgs.add_member(
+        org.org_id,
+        clara.user_id,
+        Role::Member,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+
+    // Give Clara prior attributes, a prior realm role (`baseline`), and a prior group (`core`).
+    kc.set_user_attributes(org.org_id, clara.user_id, &json!({ "tier": ["silver"] }))
+        .await
+        .unwrap();
+    let baseline_role = hekatekey_identity::keycloak_storage::KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: None,
+        name: "baseline".to_string(),
+        description: None,
+        attributes: json!({}),
+    };
+    assert!(kc.create_role(org.org_id, &baseline_role).await.unwrap());
+    kc.set_role_mapping(
+        org.org_id,
+        hekatekey_identity::keycloak_storage::RoleHolder::User(clara.user_id),
+        baseline_role.role_id,
+        true,
+    )
+    .await
+    .unwrap();
+    let core_group = groups.create_group(org.org_id, "core", None).await.unwrap();
+    groups
+        .add_group_member(org.org_id, core_group.group_id, clara.user_id)
+        .await
+        .unwrap();
+
+    // Partial import links Clara with new attributes, a new role (`elevated`),
+    // and a new group (`/added-grp`), then fails mid-write on `boom`.
+    let import_json = json!({
+        "realm": "linked-authz",
+        "enabled": true,
+        "roles": { "realm": [{ "name": "elevated" }] },
+        "groups": [{ "name": "added-grp", "path": "/added-grp" }],
+        "users": [
+            {
+                "username": "clara",
+                "email": "clara@linked.test",
+                "enabled": true,
+                "attributes": { "tier": ["gold"], "extra": ["yes"] },
+                "realmRoles": ["baseline", "elevated"],
+                "groups": ["/added-grp"]
+            },
+            {
+                "username": "boom",
+                "email": "boom@linked.test",
+                "enabled": true
+            }
+        ]
+    });
+    let export: RealmExport = serde_json::from_value(import_json).unwrap();
+    let mut plan = plan_import(&export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    plan.users[1].first_name = Some("x".repeat(450_000));
+    let run = ImportRun {
+        partial: Some(PartialRun {
+            org_id: org.org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced::default(),
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let err = stores.importer.import(&plan, &policy, &run).await;
+    assert!(
+        err.is_err(),
+        "mid-write failure must roll back linked user changes"
+    );
+
+    // Verify Clara's attributes, roles, groups, and SCIM status are completely unchanged!
+    assert!(
+        scim.get_user(org.org_id, "default", clara.user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .provisioned
+            .is_none(),
+        "SCIM link must be rolled back"
+    );
+    let attrs = kc
+        .user_attributes(org.org_id, &[clara.user_id])
+        .await
+        .unwrap();
+    assert_eq!(
+        attrs.get(&clara.user_id),
+        Some(&json!({ "tier": ["silver"] })),
+        "prior user attributes must be restored verbatim"
+    );
+    let held_roles: Vec<String> = kc
+        .held_roles(
+            org.org_id,
+            hekatekey_identity::keycloak_storage::RoleHolder::User(clara.user_id),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(
+        held_roles,
+        vec!["baseline".to_string()],
+        "only pre-existing role may remain"
+    );
+    let user_groups: Vec<String> = groups
+        .list_groups_for_user(org.org_id, clara.user_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
+    assert_eq!(
+        user_groups,
+        vec!["core".to_string()],
+        "only pre-existing group membership may remain"
+    );
+
+    guard.cleanup().await;
+}
+
 contract_tests! { open;
     keycloak_import::second_factors_come_with_their_user,
 }
