@@ -2272,7 +2272,11 @@ pub(crate) async fn registration_password_required(
         .and_then(Value::as_str)
         .unwrap_or("registration");
     let all = merged_flows(org_id, &document);
-    let executions = collect_runtime_executions(&all, binding);
+    let Some(executions) = collect_runtime_executions(&all, binding) else {
+        // Fail closed: require a password if the bound registrationFlow cannot
+        // be resolved.
+        return Ok(true);
+    };
     if executions.is_empty() {
         return Ok(true);
     }
