@@ -2,6 +2,7 @@
 
 mod catalog;
 mod dispatch;
+pub mod offline;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -238,6 +239,32 @@ pub(crate) fn opt_object<'a>(
     }
 }
 
+pub(crate) fn opt_str_array(
+    args: &Map<String, Value>,
+    field: &str,
+) -> Result<Vec<String>, McpError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
+                    McpError::InvalidArgument {
+                        field: field.into(),
+                        reason: "must be an array of non-empty strings".into(),
+                    }
+                })?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(McpError::InvalidArgument {
+            field: field.into(),
+            reason: "must be an array of non-empty strings".into(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -248,7 +275,7 @@ mod tests {
     fn catalog_has_unique_names_and_strict_schemas() {
         let registry = ToolRegistry::new(false);
         let tools = registry.list();
-        assert_eq!(tools.len(), 47, "expected 47 registered MCP tools");
+        assert_eq!(tools.len(), 63, "expected 63 registered MCP tools");
 
         let mut names = HashSet::new();
         for tool in &tools {
@@ -334,5 +361,37 @@ mod tests {
             .list()
             .iter()
             .any(|t| t.name == "hekatekey_update_pqc_settings"));
+
+        // Verify read-only visibility for all newly unified tools.
+        for ro_tool in [
+            "hekatekey_inspect_token",
+            "hekatekey_compute_jwk_thumbprint",
+            "hekatekey_check_discovery",
+            "hekatekey_list_agents",
+            "hekatekey_whoami",
+            "hekatekey_list_default_groups",
+        ] {
+            assert!(
+                ro.list().iter().any(|t| t.name == ro_tool),
+                "read-only catalog must expose {ro_tool}"
+            );
+        }
+        for mutating_tool in [
+            "hekatekey_register_agent",
+            "hekatekey_disable_agent",
+            "hekatekey_add_default_group",
+            "hekatekey_remove_default_group",
+            "hekatekey_test_smtp_connection",
+            "hekatekey_partial_import",
+            "hekatekey_create_client_scope",
+            "hekatekey_delete_client_scope",
+            "hekatekey_delete_identity_provider",
+            "hekatekey_rotate_client_secret",
+        ] {
+            assert!(
+                !ro.list().iter().any(|t| t.name == mutating_tool),
+                "read-only catalog must hide {mutating_tool}"
+            );
+        }
     }
 }

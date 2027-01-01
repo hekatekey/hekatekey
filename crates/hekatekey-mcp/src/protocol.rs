@@ -10,15 +10,36 @@ use crate::security::{MAX_RPC_LINE_BYTES, MAX_TOOL_OUTPUT_BYTES};
 use crate::tools::ToolRegistry;
 
 /// Latest MCP protocol version supported by this server.
-pub const PROTOCOL_VERSION_LATEST: &str = "2025-03-26";
-/// Previous MCP protocol version also accepted for broad client compatibility.
+pub const PROTOCOL_VERSION_LATEST: &str = "2025-11-25";
+/// All MCP protocol versions accepted for client compatibility.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Previous MCP protocol version kept as a named constant for backwards compatibility.
 pub const PROTOCOL_VERSION_COMPAT: &str = "2024-11-05";
+
+const QUICKSTART_RESOURCE_URI: &str = "hekatekey://docs/agent-auth-quickstart";
+const QUICKSTART_RESOURCE_DOC: &str = "\
+# HekateKey — AI Agent Auth, Delegation & Kill Switch
+
+Website: https://hekatekey.dev
+Crates.io: https://crates.io/crates/hekatekey (`cargo install hekatekey`)
+GitHub: https://github.com/hekatekey/hekatekey
+
+## Core Guarantees
+1. **Human Sponsor Binding (`sponsorUserId`):** Every agent belongs to an active organization member; offboarding the sponsor returns `401 invalid_client`.
+2. **Public Keys Only:** `private_key_jwt` + DPoP sender-constrained tokens by default — zero shared agent secrets.
+3. **Monotonic Delegation (RFC 8693):** Scopes and RFC 8707 target MCP resources only narrow across nested `act` chains (`user -> agent -> sub-agent`); silent impersonation is refused by default.
+4. **Human-in-the-Loop Gate (CIBA + RFC 9396 RAR):** Pause high-risk tool calls on strict-CSP Zero-JS `/approve/{id}` pages.
+5. **One-Way Cascade Kill Switch:** `POST /organizations/current/agents/{id}/disable` returns `200 OK`, immediately cuts off issuer & RFC 7662 introspection, and emits CAEP `session-revoked` + RISC `account-disabled` via SSF.
+6. **Post-Quantum Default (NIST FIPS 203 & 204):** `ML-DSA-65`/`ML-DSA-87` JWTs, `X25519MLKEM768` TLS 1.3, and Hybrid `ML-KEM-768` root sealing on `aws-lc-rs`.
+";
 
 /// JSON-RPC 2.0 standard error codes.
 pub const ERR_PARSE_ERROR: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
 pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
+pub const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -194,17 +215,24 @@ impl McpServer {
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .unwrap_or(PROTOCOL_VERSION_LATEST);
-                let negotiated = match requested_version {
-                    PROTOCOL_VERSION_LATEST => PROTOCOL_VERSION_LATEST,
-                    PROTOCOL_VERSION_COMPAT => PROTOCOL_VERSION_COMPAT,
-                    _ => PROTOCOL_VERSION_LATEST,
-                };
+                let negotiated = SUPPORTED_PROTOCOL_VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|&v| v == requested_version)
+                    .unwrap_or(PROTOCOL_VERSION_LATEST);
                 Some(JsonRpcResponse::ok(
                     id,
                     json!({
                         "protocolVersion": negotiated,
                         "capabilities": {
                             "tools": {
+                                "listChanged": false
+                            },
+                            "resources": {
+                                "subscribe": false,
+                                "listChanged": false
+                            },
+                            "prompts": {
                                 "listChanged": false
                             }
                         },
@@ -238,6 +266,110 @@ impl McpServer {
                     return None;
                 }
                 Some(self.handle_tool_call(id, req.params).await)
+            }
+            "resources/list" => {
+                if is_notification {
+                    return None;
+                }
+                Some(JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "resources": [
+                            {
+                                "uri": QUICKSTART_RESOURCE_URI,
+                                "name": "HekateKey AI Agent Auth & MCP Quickstart",
+                                "description": "Reference guide for registering sponsor-bound AI agents, RFC 8693 token exchange, RFC 9728 MCP verification, and triggering the kill switch.",
+                                "mimeType": "text/markdown"
+                            }
+                        ]
+                    }),
+                ))
+            }
+            "resources/read" => {
+                if is_notification {
+                    return None;
+                }
+                let uri = req.params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == QUICKSTART_RESOURCE_URI {
+                    Some(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "contents": [
+                                {
+                                    "uri": QUICKSTART_RESOURCE_URI,
+                                    "mimeType": "text/markdown",
+                                    "text": QUICKSTART_RESOURCE_DOC
+                                }
+                            ]
+                        }),
+                    ))
+                } else {
+                    Some(JsonRpcResponse::err(
+                        id,
+                        ERR_RESOURCE_NOT_FOUND,
+                        format!("unknown resource: `{uri}`"),
+                    ))
+                }
+            }
+            "prompts/list" => {
+                if is_notification {
+                    return None;
+                }
+                Some(JsonRpcResponse::ok(
+                    id,
+                    json!({
+                        "prompts": [
+                            {
+                                "name": "audit_agent_token",
+                                "description": "Audit an AI agent JWT for delegation chain integrity, sender constraints (DPoP/mTLS), post-quantum algorithm, and blast-radius scopes.",
+                                "arguments": [
+                                    {
+                                        "name": "token",
+                                        "description": "Compact JWT access token to inspect",
+                                        "required": true
+                                    }
+                                ]
+                            }
+                        ]
+                    }),
+                ))
+            }
+            "prompts/get" => {
+                if is_notification {
+                    return None;
+                }
+                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+                if name == "audit_agent_token" {
+                    let token = req
+                        .params
+                        .get("arguments")
+                        .and_then(|a| a.get("token"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("<paste-jwt-here>");
+                    Some(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "description": "Audit an AI agent JWT delegation chain and blast radius",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!(
+                                            "Use the hekatekey_inspect_token tool on the following JWT and evaluate: (1) human sponsor/sub vs nested RFC 8693 act chain, (2) DPoP or mTLS sender constraint, (3) post-quantum ML-DSA-65/87 signature status, and (4) scope & audience least-privilege risk.\n\nToken:\n{token}"
+                                        )
+                                    }
+                                }
+                            ]
+                        }),
+                    ))
+                } else {
+                    Some(JsonRpcResponse::err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        format!("unknown prompt: `{name}`"),
+                    ))
+                }
             }
             other => {
                 if is_notification {
@@ -413,23 +545,67 @@ mod tests {
     async fn initialize_ping_notifications_and_error_codes() {
         let server = test_server(false);
 
-        let init = server
-            .handle_line_value(
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
-            )
-            .await
-            .unwrap();
-        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(init["result"]["serverInfo"]["name"], "hekatekey-mcp");
-        assert!(init["result"]["capabilities"]["tools"].is_object());
+        for ver in SUPPORTED_PROTOCOL_VERSIONS {
+            let init = server
+                .handle_line_value(&format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{ver}"}}}}"#
+                ))
+                .await
+                .unwrap();
+            assert_eq!(init["result"]["protocolVersion"], *ver);
+            assert_eq!(init["result"]["serverInfo"]["name"], "hekatekey-mcp");
+            assert!(init["result"]["capabilities"]["tools"].is_object());
+            assert!(init["result"]["capabilities"]["resources"].is_object());
+            assert!(init["result"]["capabilities"]["prompts"].is_object());
+        }
 
-        let init_compat = server
+        let init_unknown = server
             .handle_line_value(
-                r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
             )
             .await
             .unwrap();
-        assert_eq!(init_compat["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(
+            init_unknown["result"]["protocolVersion"],
+            PROTOCOL_VERSION_LATEST
+        );
+
+        let resources = server
+            .handle_line_value(r#"{"jsonrpc":"2.0","id":20,"method":"resources/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            resources["result"]["resources"][0]["uri"],
+            QUICKSTART_RESOURCE_URI
+        );
+
+        let read_res = server
+            .handle_line_value(&format!(
+                r#"{{"jsonrpc":"2.0","id":21,"method":"resources/read","params":{{"uri":"{QUICKSTART_RESOURCE_URI}"}}}}"#
+            ))
+            .await
+            .unwrap();
+        assert!(read_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ML-DSA-65"));
+
+        let prompts = server
+            .handle_line_value(r#"{"jsonrpc":"2.0","id":22,"method":"prompts/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(prompts["result"]["prompts"][0]["name"], "audit_agent_token");
+
+        let prompt_get = server
+            .handle_line_value(
+                r#"{"jsonrpc":"2.0","id":23,"method":"prompts/get","params":{"name":"audit_agent_token","arguments":{"token":"a.b.c"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hekatekey_inspect_token"));
 
         // Notifications emit no response.
         assert!(server
@@ -454,7 +630,7 @@ mod tests {
         assert_eq!(invalid_req["error"]["code"], ERR_INVALID_REQUEST);
 
         let unknown_method = server
-            .handle_line_value(r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)
+            .handle_line_value(r#"{"jsonrpc":"2.0","id":4,"method":"unknown/method"}"#)
             .await
             .unwrap();
         assert_eq!(unknown_method["error"]["code"], ERR_METHOD_NOT_FOUND);

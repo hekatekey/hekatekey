@@ -1,0 +1,65 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.hekatekey/hekatekey-mcp",
+  "title": "HekateKey MCP Server",
+  "description": "Official pure-Rust MCP server built into HekateKey (`hekatekey mcp`): 63 tools for AI agent delegation inspection, ML-DSA-65/87 PQC thumbprints & settings, kill switch, Keycloak Admin API, UMA 2.0, federation, and audit.",
+  "version": "0.9.0",
+  "websiteUrl": "https://hekatekey.dev",
+  "repository": {
+    "url": "https://github.com/hekatekey/hekatekey",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/hekatekey/hekatekey:0.9.0",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "HEKATEKEY_URL",
+          "description": "Base URL of your HekateKey server (https://... or loopback http://...).",
+          "isRequired": true,
+          "isSecret": false
+        },
+        {
+          "name": "HEKATEKEY_TOKEN",
+          "description": "Static Bearer token (wsk_ API key or admin JWT) for authenticating MCP calls.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "HEKATEKEY_CLIENT_ID",
+          "description": "OAuth 2.0 client_credentials client ID (alternative to HEKATEKEY_TOKEN).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "HEKATEKEY_CLIENT_SECRET",
+          "description": "OAuth 2.0 client_credentials client secret.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "HEKATEKEY_AUTH_REALM",
+          "description": "Realm hosting the OAuth 2.0 token endpoint for client_credentials (default: master).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "HEKATEKEY_MCP_READ_ONLY",
+          "description": "Set to true to hide and reject all mutating, destructive, and secret-retrieval tools.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

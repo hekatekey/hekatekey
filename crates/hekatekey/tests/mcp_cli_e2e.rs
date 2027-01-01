@@ -106,9 +106,10 @@ async fn mcp_cli_stdio_roundtrip_keeps_stdout_pure_jsonrpc() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26" }
+            "params": { "protocolVersion": "2025-11-25" }
         }),
     );
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init["result"]["serverInfo"]["name"], "hekatekey-mcp");
 
     let health = send_and_recv(
@@ -123,6 +124,25 @@ async fn mcp_cli_stdio_roundtrip_keeps_stdout_pure_jsonrpc() {
     );
     assert_eq!(health["result"]["isError"], false, "{health}");
 
+    let thumb = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "hekatekey_compute_jwk_thumbprint",
+                "arguments": { "jwk": { "kty": "AKP", "alg": "ML-DSA-65", "pub": "pqc-pub-key" } }
+            }
+        }),
+    );
+    assert_eq!(thumb["result"]["isError"], false, "{thumb}");
+    assert!(thumb["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"post_quantum\":true"));
+
     let blocked = send_and_recv(
         &mut stdin,
         &mut reader,
@@ -134,6 +154,18 @@ async fn mcp_cli_stdio_roundtrip_keeps_stdout_pure_jsonrpc() {
         }),
     );
     assert_eq!(blocked["error"]["code"], -32602, "{blocked}");
+
+    let blocked_kill = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "hekatekey_disable_agent", "arguments": { "agentId": "ag-1", "reason": "test" } }
+        }),
+    );
+    assert_eq!(blocked_kill["error"]["code"], -32602, "{blocked_kill}");
 
     drop(stdin);
     let status = child.wait().expect("wait for hekatekey mcp");
