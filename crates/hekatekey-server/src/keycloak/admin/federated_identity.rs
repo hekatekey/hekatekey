@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::service_accounts::{account, account_to_change, Account};
 use super::{db, object, page, Admin, KcError, KcResult, Realm};
-use crate::auth::federated::is_federated_session;
+use crate::auth::federated::is_restricted_session;
 use crate::{HekatekeyState, Principal};
 
 /// Longest `userId` or `userName` accepted for an external identity.
@@ -228,7 +228,7 @@ async fn check_privileged_target(
 ) -> KcResult<()> {
     if for_mutation {
         if let Principal::User { session_id, .. } = &admin.principal {
-            if is_federated_session(state, *session_id).await? {
+            if is_restricted_session(state, *session_id).await? {
                 return Err(KcError::new(
                     StatusCode::FORBIDDEN,
                     "changing federated identities requires a direct sign-in",
@@ -252,7 +252,7 @@ async fn check_privileged_target(
                 role: Role::Owner,
                 session_id,
                 ..
-            } if !admin.is_limited() => !is_federated_session(state, *session_id).await?,
+            } if !admin.is_limited() => !is_restricted_session(state, *session_id).await?,
             _ => false,
         };
         if !direct_owner {

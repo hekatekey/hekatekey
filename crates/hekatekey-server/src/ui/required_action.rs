@@ -52,7 +52,9 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::auth::evidence::Evidence;
-use crate::auth::federated::is_federated_session;
+use crate::auth::federated::{
+    is_impersonated, is_impersonated_session, is_restricted, is_restricted_session,
+};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::required_actions;
@@ -118,6 +120,19 @@ pub(crate) fn pending(
     // Without an interaction, a live session signed its user in: the page
     // starts one.
     let interaction = flow.interaction.as_ref();
+    if flow
+        .browser
+        .as_ref()
+        .is_some_and(|session| is_impersonated(&session.amr))
+        || interaction.is_some_and(|i| {
+            i.state
+                .authenticated
+                .as_ref()
+                .is_some_and(|a| is_impersonated(&a.amr))
+        })
+    {
+        return None;
+    }
     if interaction.is_some_and(|i| i.state.kc_action_status.is_some())
         || !flow.in_browser
         || session_id.is_none()
@@ -241,17 +256,15 @@ impl At {
         self.session_id.filter(|_| !signed_in)
     }
 
-    async fn is_federated(&self, state: &HekatekeyState) -> Result<bool, ApiError> {
+    async fn is_restricted(&self, state: &HekatekeyState) -> Result<bool, ApiError> {
         match self.session_id {
-            Some(sid) => is_federated_session(state, sid).await,
+            Some(sid) => is_restricted_session(state, sid).await,
             None => Ok(self
                 .interaction
                 .state
                 .authenticated
                 .as_ref()
-                .is_none_or(|a| {
-                    a.federated_org.is_some() || crate::auth::federated::is_federated(&a.amr)
-                })),
+                .is_none_or(|a| a.federated_org.is_some() || is_restricted(&a.amr))),
         }
     }
 
@@ -375,6 +388,23 @@ async fn render(state: &HekatekeyState, headers: &HeaderMap, at: At, extra: Valu
     .await
 }
 
+/// Whether the interaction or backing session at `at` came from admin impersonation.
+async fn is_at_impersonated(state: &HekatekeyState, at: &At) -> Result<bool, ApiError> {
+    if at
+        .interaction
+        .state
+        .authenticated
+        .as_ref()
+        .is_some_and(|a| is_impersonated(&a.amr))
+    {
+        return Ok(true);
+    }
+    match at.session_id {
+        Some(sid) => is_impersonated_session(state, sid).await,
+        None => Ok(false),
+    }
+}
+
 /// The required action's page.
 #[utoipa::path(get, path = "/login/action", security(()), tag = "oauth",
     params(("interaction" = String, Query, description = "The interaction id")),
@@ -393,6 +423,17 @@ pub async fn action_page(
         Ok(found) => found,
         Err(response) => return response,
     };
+    match is_at_impersonated(&state, &at).await {
+        Ok(true) => {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "an impersonated session cannot perform account actions",
+            )
+            .into_response();
+        }
+        Err(e) => return e.into_response(),
+        Ok(false) => {}
+    }
     if let Err(e) = opened(&state, &mut at).await {
         return e.into_response();
     }
@@ -649,6 +690,17 @@ pub async fn action_submit(
         Ok(found) => found,
         Err(response) => return response,
     };
+    match is_at_impersonated(&state, &at).await {
+        Ok(true) => {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "an impersonated session cannot perform account actions",
+            )
+            .into_response();
+        }
+        Err(e) => return e.into_response(),
+        Ok(false) => {}
+    }
     let (action, user_id, org_id) = (at.action, at.user_id, at.org_id);
     // A form of another action, sent twice or from an earlier page, says
     // nothing about this one.
@@ -695,11 +747,15 @@ pub async fn action_submit(
                 if present("username") {
                     body.insert("username".into(), Value::String(field("username")));
                 }
-                let federated = match at.is_federated(&state).await {
-                    Ok(federated) => federated,
+                let restricted = match at.is_restricted(&state).await {
+                    Ok(restricted) => restricted,
                     Err(e) => return e.into_response(),
                 };
-                let acting_as = if federated { Role::Member } else { Role::Owner };
+                let acting_as = if restricted {
+                    Role::Member
+                } else {
+                    Role::Owner
+                };
                 let updated = account::update_profile(
                     &state,
                     org_id,
@@ -774,11 +830,11 @@ pub async fn action_submit(
                 .await
             }
             RequiredAction::UpdateEmail => {
-                let federated = match at.is_federated(&state).await {
-                    Ok(federated) => federated,
+                let restricted = match at.is_restricted(&state).await {
+                    Ok(restricted) => restricted,
                     Err(e) => return e.into_response(),
                 };
-                if federated {
+                if restricted {
                     Err(ApiError::new(
                         StatusCode::FORBIDDEN,
                         "you signed in through your organization's identity provider; sign in \

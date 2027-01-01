@@ -546,11 +546,18 @@ async fn resolve_principal(
         ));
     }
     session_used(auth, session_id, &session.life(), &rule, now).await;
-    let scopes = settings.scopes_for_role(membership.role);
+    let role = if membership.role.can_manage()
+        && federated::is_impersonated_session(auth, session_id).await?
+    {
+        Role::Member
+    } else {
+        membership.role
+    };
+    let scopes = settings.scopes_for_role(role);
     Ok(Some(Resolved::plain(Principal::User {
         user_id: session.user_id,
         org_id: session.org_id,
-        role: membership.role,
+        role,
         session_id,
         scopes,
     })))

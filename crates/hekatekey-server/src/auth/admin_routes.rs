@@ -359,7 +359,7 @@ async fn own_sessions(
         .list_active_sessions_for_user(user.user_id)
         .await
         .map_err(|e| internal_error("listing sessions", e))?;
-    if crate::auth::federated::is_federated_session(state, user.session_id).await? {
+    if crate::auth::federated::is_restricted_session(state, user.session_id).await? {
         sessions.retain(|session| session.org_id == user.org_id);
     }
     super::active_sessions(state, sessions).await
@@ -410,6 +410,14 @@ pub async fn revoke_my_session(
     let auth = &state;
     let sessions = own_sessions(&state, &user).await?;
     let session = find_by_ref(&sessions, wanted).ok_or_else(|| not_found("session"))?;
+    if session.session_id != user.session_id
+        && crate::auth::federated::is_impersonated_session(auth, user.session_id).await?
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot revoke other sessions",
+        ));
+    }
     auth.sessions
         .revoke_session(session.session_id)
         .await
@@ -457,7 +465,13 @@ pub async fn revoke_other_sessions(
     user: CurrentUser,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
-    let federated = crate::auth::federated::is_federated_session(auth, user.session_id).await?;
+    if crate::auth::federated::is_impersonated_session(auth, user.session_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot revoke other sessions",
+        ));
+    }
+    let federated = crate::auth::federated::is_restricted_session(auth, user.session_id).await?;
     let only = federated.then_some(user.org_id);
     let ended = auth.sessions.end_sign_ins(user.user_id, only).await;
     ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;

@@ -1095,8 +1095,8 @@ pub async fn me(
     user: CurrentUser,
 ) -> Result<Json<MeResponse>, ApiError> {
     let mut me = me_response(&state, user.user_id, user.org_id).await?;
-    // The other organizations are not this identity provider's business.
-    if super::federated::is_federated_session(&state, user.session_id).await? {
+    // Other organizations are not exposed to federated or impersonated sessions.
+    if super::federated::is_restricted_session(&state, user.session_id).await? {
         me.organizations
             .retain(|organization| organization.organization_id == user.org_id);
     }
@@ -1255,7 +1255,7 @@ pub async fn change_password(
     // a silent success, because other sessions might still be alive.
     // A federated (directory) session only revokes sessions and refresh
     // families in its own organization so it never disrupts other orgs.
-    let federated = super::federated::is_federated_session(auth, user.session_id).await?;
+    let federated = super::federated::is_restricted_session(auth, user.session_id).await?;
     if federated {
         auth.tokens
             .refresh
@@ -1668,10 +1668,16 @@ pub async fn leave_organization(
     client: ClientContext,
     user: CurrentUser,
 ) -> Result<Response, ApiError> {
+    if super::federated::is_impersonated_session(&state, user.session_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot leave an organization",
+        ));
+    }
     if user.role == Role::Owner {
         super::federated::require_direct_sign_in(&state, &user).await?;
     }
-    let federated = super::federated::is_federated_session(&state, user.session_id).await?;
+    let federated = super::federated::is_restricted_session(&state, user.session_id).await?;
     let auth = &state;
     let signed_in = SignedIn::by_session(auth, user.session_id).await?;
     let leaving = crate::ssf::events::LeavingMember::read(auth, user.user_id, user.org_id).await;

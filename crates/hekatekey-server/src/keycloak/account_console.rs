@@ -43,7 +43,7 @@ use super::account::{self, FieldError, UnlinkResult};
 use super::Realm;
 use crate::auth::argon2_pool;
 use crate::auth::evidence::Evidence;
-use crate::auth::federated::is_federated_session;
+use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::routes::{require_same_origin, try_start_session, SignedIn};
@@ -183,6 +183,20 @@ pub(super) async fn handle(
             StatusCode::FORBIDDEN,
         )
         .await;
+    }
+
+    if path != "/logout" {
+        match is_impersonated_session(state, session.session_id).await {
+            Ok(true) => {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "an impersonated session cannot modify account settings",
+                )
+                .into_response();
+            }
+            Err(e) => return e.into_response(),
+            Ok(false) => {}
+        }
     }
 
     match path {
@@ -1356,7 +1370,7 @@ async fn post_personal_info(
         )
         .await;
     }
-    let federated = match is_federated_session(state, session.session_id).await {
+    let federated = match is_restricted_session(state, session.session_id).await {
         Ok(f) => f,
         Err(e) => return e.into_response(),
     };
@@ -1524,7 +1538,7 @@ async fn post_change_password(
         )
         .await;
     }
-    let federated = match is_federated_session(state, session.session_id).await {
+    let federated = match is_restricted_session(state, session.session_id).await {
         Ok(f) => f,
         Err(e) => return e.into_response(),
     };
@@ -1786,7 +1800,7 @@ async fn post_setup_totp(
         )
         .await;
     }
-    let federated = match is_federated_session(state, session.session_id).await {
+    let federated = match is_restricted_session(state, session.session_id).await {
         Ok(f) => f,
         Err(e) => return e.into_response(),
     };
@@ -1909,7 +1923,7 @@ async fn post_confirm_totp(
         )
         .await;
     }
-    let federated = match is_federated_session(state, session.session_id).await {
+    let federated = match is_restricted_session(state, session.session_id).await {
         Ok(f) => f,
         Err(e) => return e.into_response(),
     };
@@ -2027,7 +2041,7 @@ async fn post_disable_totp(
         )
         .await;
     }
-    let federated = match is_federated_session(state, session.session_id).await {
+    let federated = match is_restricted_session(state, session.session_id).await {
         Ok(f) => f,
         Err(e) => return e.into_response(),
     };
@@ -2194,7 +2208,7 @@ async fn post_delete_passkey(
         )
         .await;
     }
-    let federated = match is_federated_session(state, session.session_id).await {
+    let federated = match is_restricted_session(state, session.session_id).await {
         Ok(f) => f,
         Err(e) => return e.into_response(),
     };

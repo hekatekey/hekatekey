@@ -3511,7 +3511,7 @@ mod tests {
             "roles": { "realm": [
                 { "name": "auditor" },
                 { "name": "chief", "composites":
-                    { "client": { "realm-management": ["impersonation", "view-users"] } } }
+                    { "client": { "realm-management": ["create-realm", "impersonation", "view-users"] } } }
             ] },
             "clients": [{"clientId": "job", "secret": "s", "serviceAccountsEnabled": true,
                          "standardFlowEnabled": false}],
@@ -3520,7 +3520,7 @@ mod tests {
                 "username": "service-account-job", "email": "job@example.test",
                 "serviceAccountClientId": "job", "enabled": false,
                 "realmRoles": ["auditor"],
-                "clientRoles": { "realm-management": ["view-users", "create-client"] },
+                "clientRoles": { "realm-management": ["view-users", "create-client", "unknown-admin-role"] },
                 "groups": ["/gone"]
             }]
         }));
@@ -3540,9 +3540,11 @@ mod tests {
                 .any(|f| f.subject == subject && f.message.contains(what))
         };
         assert!(said("user:service-account-job", "no email"));
-        assert!(said("user:service-account-job", "create-client"));
+        assert!(!said("user:service-account-job", "create-client"));
+        assert!(said("user:service-account-job", "unknown-admin-role"));
         assert!(said("user:service-account-job", "/gone"));
-        assert!(said("role:chief", "impersonation"));
+        assert!(!said("role:chief", "impersonation"));
+        assert!(said("role:chief", "create-realm"));
     }
 
     #[test]

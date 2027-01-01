@@ -374,9 +374,10 @@ pub(super) async fn needs_fresh_login(
     // A Service Provider serves one organization: whoever is signed in
     // without belonging to it can still sign in as someone who does.
     if let Some(sign_in) = &request.saml {
-        // Another organization's identity provider vouches for nobody here.
+        // Another organization's identity provider or impersonated session
+        // vouches for nobody here.
         let vouched_elsewhere =
-            crate::auth::federated::is_federated(&session.amr) && session.org_id != sign_in.org_id;
+            crate::auth::federated::is_restricted(&session.amr) && session.org_id != sign_in.org_id;
         if vouched_elsewhere
             || eligible_organizations(state, session.user_id, Some(sign_in.org_id))
                 .await?
@@ -431,6 +432,9 @@ async fn may_run(
     interaction: Option<&Interaction>,
     session: &BrowserSession,
 ) -> Result<bool, ApiError> {
+    if crate::auth::federated::is_impersonated(&session.amr) {
+        return Ok(false);
+    }
     let opened = interaction.and_then(|i| i.state.action_opened);
     if opened != Some((action, session.session_id))
         && required_action::needs_login(state, action, org_id, session.auth_time).await?
@@ -555,7 +559,7 @@ pub(crate) async fn advance(
                 auth_time: session.auth_time,
                 amr: session.amr.clone(),
                 fresh: false,
-                federated_org: crate::auth::federated::is_federated(&session.amr)
+                federated_org: crate::auth::federated::is_restricted(&session.amr)
                     .then_some(session.org_id),
                 proof: session.proof,
             },
@@ -1117,7 +1121,17 @@ pub(crate) async fn advance(
     // Keycloak's application-initiated action, before consent
     // (`AuthenticationManager.nextRequiredAction`): its page, until the
     // interaction recorded an outcome.
-    if identity.federated_org.is_some() || crate::auth::federated::is_federated(&identity.amr) {
+    if crate::auth::federated::is_impersonated(&identity.amr) {
+        if required_action::requested(&flow.request).is_some() {
+            return Err(error(
+                flow,
+                "access_denied",
+                "an impersonated session cannot execute account actions",
+            ));
+        }
+    } else if identity.federated_org.is_some()
+        || crate::auth::federated::is_federated(&identity.amr)
+    {
         let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
         let user = by_directory.then_some(identity.user_id);
         required_action::refuse_credential_change(state, flow, user).await?;
@@ -1150,6 +1164,15 @@ pub(crate) async fn advance(
     // With nothing to approve, the grant is the request, and each token gets
     // what the role holds then.
     let mut scopes = request.scopes.clone();
+    if crate::auth::federated::is_impersonated(&identity.amr)
+        && scopes.iter().any(|scope| scope == "offline_access")
+    {
+        return Err(error(
+            flow,
+            "access_denied",
+            "an impersonated session cannot request offline_access",
+        ));
+    }
     if consented_here || !skip_consent {
         let role = member_in_good_standing(state, org_id, identity.user_id).await?;
         scopes = within_role(state, org_id, role, &request.scopes).await?;
@@ -1262,6 +1285,13 @@ async fn demand(
     action: RequiredAction,
     why: Why,
 ) -> Result<Step, Rejection> {
+    if crate::auth::federated::is_impersonated(&identity.amr) {
+        return Err(error(
+            flow,
+            "access_denied",
+            "an impersonated session cannot complete account actions",
+        ));
+    }
     // Credentials are set only by who has just signed in.
     let too_old = action.changes_credentials()
         && !identity.fresh

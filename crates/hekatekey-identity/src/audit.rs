@@ -358,10 +358,17 @@ pub enum AuditEventType {
     /// An administrator cleared the failed sign-ins of a user, or of every
     /// member (no `target_user_id`).
     LockoutCleared,
+    /// An administrator opened a least-privilege impersonation session for a
+    /// realm member. `target_user_id` is the impersonated user; `metadata`
+    /// records the impersonator and session id.
+    UserImpersonated,
+    /// An administrator's impersonation request was refused (insufficient
+    /// privilege, protected operator/admin target, or disabled/locked user).
+    UserImpersonationDenied,
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 129] = [
+    pub const ALL: [AuditEventType; 131] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -491,6 +498,8 @@ impl AuditEventType {
         AuditEventType::UserProfileUpdated,
         AuditEventType::CredentialRemoved,
         AuditEventType::LockoutCleared,
+        AuditEventType::UserImpersonated,
+        AuditEventType::UserImpersonationDenied,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -624,6 +633,8 @@ impl AuditEventType {
             AuditEventType::UserProfileUpdated => "user_profile_updated",
             AuditEventType::CredentialRemoved => "credential_removed",
             AuditEventType::LockoutCleared => "lockout_cleared",
+            AuditEventType::UserImpersonated => "user_impersonated",
+            AuditEventType::UserImpersonationDenied => "user_impersonation_denied",
         }
     }
 

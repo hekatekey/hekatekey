@@ -47,7 +47,7 @@ async fn built_in_clients_and_admin_roles_are_seeded_once() {
     let realm_admin = AdminRole::RealmAdmin.id(acme);
     assert_eq!(
         store.composite_children(realm_admin).await.unwrap().len(),
-        16
+        AdminRole::ALL.len() - 1
     );
     assert_eq!(
         store

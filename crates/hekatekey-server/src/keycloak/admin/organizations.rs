@@ -15,6 +15,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::keycloak_contents::partial::{KnownOrganization, ResourceType};
 use hekatekey_identity::keycloak_contents::NewOrganization;
 use hekatekey_identity::keycloak_import::ImportSummary;
+use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::scim::precis::user_name_key;
 use serde::Deserialize;
@@ -58,6 +59,10 @@ pub(super) async fn list(
     Query(query): Query<OrgQuery>,
 ) -> KcResult<Json<Vec<Value>>> {
     let realm = admin.realm(&state, &realm).await?;
+    // `query-organizations` alone may ask, and sees none.
+    if !admin.sees_organizations() {
+        return Ok(Json(Vec::new()));
+    }
     let brief = query.brief_representation.unwrap_or(true);
     let matched = matching(&load(&state, &realm).await?, &query)?;
     let page = page(matched, query.first, query.max.or(Some(100)));
@@ -71,6 +76,9 @@ pub(super) async fn count(
     Query(query): Query<OrgQuery>,
 ) -> KcResult<Json<usize>> {
     let realm = admin.realm(&state, &realm).await?;
+    if !admin.sees_organizations() {
+        return Ok(Json(0));
+    }
     let matched = matching(&load(&state, &realm).await?, &query)?;
     Ok(Json(matched.len()))
 }
@@ -129,6 +137,16 @@ pub(super) async fn delete(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    if admin.is_limited() {
+        let org = one(&load(&state, &realm).await?, &id)?;
+        for member_id in member_ids(&org) {
+            if let Ok(record) = users::record(&state, realm.org_id, &member_id).await {
+                admin
+                    .check_user(&state, &realm, RoleHolder::User(record.user_id))
+                    .await?;
+            }
+        }
+    }
     state
         .keycloak()
         .update_realm_document(realm.org_id, &|doc| remove(doc, &id))
@@ -169,7 +187,10 @@ pub(super) async fn add_member(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let member = member_body(&body)?;
-    users::record(&state, realm.org_id, &member).await?;
+    let record = users::record(&state, realm.org_id, &member).await?;
+    admin
+        .check_user(&state, &realm, RoleHolder::User(record.user_id))
+        .await?;
     state
         .keycloak()
         .update_realm_document(realm.org_id, &|doc| link_member(doc, &id, &member))
@@ -208,7 +229,10 @@ pub(super) async fn remove_member(
     Path((realm, id, member)): Path<(String, String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    users::record(&state, realm.org_id, &member).await?;
+    let record = users::record(&state, realm.org_id, &member).await?;
+    admin
+        .check_user(&state, &realm, RoleHolder::User(record.user_id))
+        .await?;
     state
         .keycloak()
         .update_realm_document(realm.org_id, &|doc| unlink_member(doc, &id, &member))

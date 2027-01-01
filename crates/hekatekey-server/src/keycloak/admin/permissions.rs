@@ -60,6 +60,9 @@ const READ_USERS: &[AdminRole] = &[ViewUsers, ManageUsers];
 const SEARCH_USERS: &[AdminRole] = &[QueryUsers, ViewUsers, ManageUsers];
 const SEARCH_GROUPS: &[AdminRole] = &[QueryGroups, ViewUsers, ManageUsers];
 const READ_CLIENTS: &[AdminRole] = &[ViewClients, ManageClients];
+const READ_ORGANIZATIONS: &[AdminRole] = &[ViewOrganizations, ManageOrganizations];
+const SEARCH_ORGANIZATIONS: &[AdminRole] =
+    &[QueryOrganizations, ViewOrganizations, ManageOrganizations];
 
 const READ_AUTHORIZATION: &[AdminRole] = &[ViewAuthorization, ManageAuthorization];
 const MANAGE_AUTHORIZATION: &[AdminRole] = &[ManageAuthorization, ManageClients];
@@ -175,7 +178,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         // clients
         "/clients" => either(
             &[&[ViewClients, ManageClients, QueryClients]],
-            &[&[ManageClients]],
+            &[&[CreateClient, ManageClients]],
         ),
         "/clients/{id}/session-count"
         | "/clients/{id}/user-sessions"
@@ -217,17 +220,24 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ViewIdentityProviders, ManageIdentityProviders]],
             &[&[ManageIdentityProviders]],
         ),
-        // Organizations live on the realm. No organizations role exists
-        // here, so only a full administrator may read or change them.
-        "/organizations"
-        | "/organizations/count"
-        | "/organizations/members/{id}/organizations"
-        | "/organizations/{id}"
+        // Organizations live on the realm; `query-organizations` opens list and
+        // count (seeing none without `view-organizations`/`manage-organizations`),
+        // `view-organizations` opens read endpoints, and `manage-organizations`
+        // opens mutations (with anti-escalation checks on members).
+        "/organizations" => either(&[SEARCH_ORGANIZATIONS], &[&[ManageOrganizations]]),
+        "/organizations/count" => Need::Each(&[SEARCH_ORGANIZATIONS]),
+        "/organizations/members/{id}/organizations" => Need::Each(&[READ_ORGANIZATIONS]),
+        "/organizations/{id}"
         | "/organizations/{id}/members"
         | "/organizations/{id}/members/count"
         | "/organizations/{id}/members/{member}"
         | "/organizations/{id}/identity-providers"
-        | "/organizations/{id}/identity-providers/{alias}" => Need::Full,
+        | "/organizations/{id}/identity-providers/{alias}" => {
+            either(&[READ_ORGANIZATIONS], &[&[ManageOrganizations]])
+        }
+        // User impersonation requires the explicit `impersonation` role (or
+        // `realm-admin` / full administration); `manage-users` alone is refused.
+        "/users/{id}/impersonation" => Need::Each(&[&[Impersonation]]),
         // LDAP directories; the handlers ask for a full administrator
         // where one is added or changed.
         "/components" | "/components/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),
@@ -296,6 +306,11 @@ impl Admin {
         delegated: bool,
     ) -> KcResult<Access> {
         let org_id = principal.org_id();
+        if let Principal::User { session_id, .. } = principal {
+            if crate::auth::federated::is_impersonated_session(state, *session_id).await? {
+                return Ok(Access::Limited(AdminRoles::default()));
+            }
+        }
         let subject = match principal {
             _ if operator => return Ok(Access::Full),
             Principal::User { role, .. } if role.can_manage() && !delegated => {
@@ -346,6 +361,10 @@ impl Admin {
 
     pub(super) fn sees_clients(&self) -> bool {
         self.holds(READ_CLIENTS)
+    }
+
+    pub(super) fn sees_organizations(&self) -> bool {
+        self.holds(READ_ORGANIZATIONS)
     }
 
     /// Whether the caller may read, or change, a role of the realm
@@ -706,5 +725,101 @@ mod tests {
             &[ViewRealm]
         ));
         assert!(!allows(Method::DELETE, "/events", &[ViewEvents]));
+        // create-client opens POST /clients only, not reads, updates, deletes, or secrets.
+        assert!(allows(Method::POST, "/clients", &[CreateClient]));
+        assert!(!allows(Method::GET, "/clients", &[CreateClient]));
+        assert!(!allows(Method::GET, "/clients/{id}", &[CreateClient]));
+        assert!(!allows(Method::PUT, "/clients/{id}", &[CreateClient]));
+        assert!(!allows(Method::DELETE, "/clients/{id}", &[CreateClient]));
+        assert!(!allows(
+            Method::GET,
+            "/clients/{id}/client-secret",
+            &[CreateClient]
+        ));
+        // query-groups opens GET /groups and /groups/count only.
+        assert!(allows(Method::GET, "/groups", &[QueryGroups]));
+        assert!(allows(Method::GET, "/groups/count", &[QueryGroups]));
+        assert!(!allows(Method::GET, "/groups/{id}", &[QueryGroups]));
+        assert!(!allows(Method::POST, "/groups", &[QueryGroups]));
+        assert!(!allows(Method::PUT, "/groups/{id}", &[QueryGroups]));
+        assert!(!allows(Method::DELETE, "/groups/{id}", &[QueryGroups]));
+        // organizations roles: query < view < manage.
+        assert!(allows(Method::GET, "/organizations", &[QueryOrganizations]));
+        assert!(allows(
+            Method::GET,
+            "/organizations/count",
+            &[QueryOrganizations]
+        ));
+        assert!(!allows(
+            Method::GET,
+            "/organizations/{id}",
+            &[QueryOrganizations]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/organizations",
+            &[QueryOrganizations]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/organizations/{id}",
+            &[ViewOrganizations]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/organizations/{id}/members",
+            &[ViewOrganizations]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/organizations/members/{id}/organizations",
+            &[ViewOrganizations]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/organizations",
+            &[ViewOrganizations]
+        ));
+        assert!(!allows(
+            Method::PUT,
+            "/organizations/{id}",
+            &[ViewOrganizations]
+        ));
+        assert!(!allows(
+            Method::DELETE,
+            "/organizations/{id}",
+            &[ViewOrganizations]
+        ));
+        assert!(allows(
+            Method::POST,
+            "/organizations",
+            &[ManageOrganizations]
+        ));
+        assert!(allows(
+            Method::POST,
+            "/organizations/{id}/members",
+            &[ManageOrganizations]
+        ));
+        assert!(allows(
+            Method::DELETE,
+            "/organizations/{id}/identity-providers/{alias}",
+            &[ManageOrganizations]
+        ));
+        // impersonation is distinct from manage-users.
+        assert!(allows(
+            Method::POST,
+            "/users/{id}/impersonation",
+            &[Impersonation]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/users/{id}/impersonation",
+            &[ManageUsers]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/users/{id}/impersonation",
+            &[ViewUsers]
+        ));
     }
 }

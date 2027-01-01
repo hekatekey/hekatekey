@@ -5,10 +5,6 @@
 //! (`RealmManager.setupRealmAdminManagement`). Their ids are derived from
 //! the realm, and a privilege hangs on the id, never on a name: a client or
 //! role an administrator creates cannot pass for one of these.
-//!
-//! Only the roles that open something here exist. Keycloak's `create-client`,
-//! `impersonation` and the `organizations` ones guard what Hekatekey does not
-//! serve, so granting one would mean nothing.
 
 use std::collections::HashSet;
 
@@ -30,38 +26,48 @@ pub enum AdminRole {
     ViewClients,
     ViewEvents,
     ViewIdentityProviders,
+    ViewAuthorization,
+    ViewOrganizations,
     ManageRealm,
     ManageUsers,
     ManageClients,
     ManageEvents,
     ManageIdentityProviders,
-    ViewAuthorization,
     ManageAuthorization,
+    ManageOrganizations,
     QueryRealms,
     QueryUsers,
     QueryClients,
     QueryGroups,
+    QueryOrganizations,
+    CreateClient,
+    Impersonation,
 }
 
 impl AdminRole {
-    pub const ALL: [AdminRole; 17] = [
+    pub const ALL: [AdminRole; 22] = [
         AdminRole::RealmAdmin,
         AdminRole::ViewRealm,
         AdminRole::ViewUsers,
         AdminRole::ViewClients,
         AdminRole::ViewEvents,
         AdminRole::ViewIdentityProviders,
+        AdminRole::ViewAuthorization,
+        AdminRole::ViewOrganizations,
         AdminRole::ManageRealm,
         AdminRole::ManageUsers,
         AdminRole::ManageClients,
         AdminRole::ManageEvents,
         AdminRole::ManageIdentityProviders,
-        AdminRole::ViewAuthorization,
         AdminRole::ManageAuthorization,
+        AdminRole::ManageOrganizations,
         AdminRole::QueryRealms,
         AdminRole::QueryUsers,
         AdminRole::QueryClients,
         AdminRole::QueryGroups,
+        AdminRole::QueryOrganizations,
+        AdminRole::CreateClient,
+        AdminRole::Impersonation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,17 +78,22 @@ impl AdminRole {
             AdminRole::ViewClients => "view-clients",
             AdminRole::ViewEvents => "view-events",
             AdminRole::ViewIdentityProviders => "view-identity-providers",
+            AdminRole::ViewAuthorization => "view-authorization",
+            AdminRole::ViewOrganizations => "view-organizations",
             AdminRole::ManageRealm => "manage-realm",
             AdminRole::ManageUsers => "manage-users",
             AdminRole::ManageClients => "manage-clients",
             AdminRole::ManageEvents => "manage-events",
             AdminRole::ManageIdentityProviders => "manage-identity-providers",
-            AdminRole::ViewAuthorization => "view-authorization",
             AdminRole::ManageAuthorization => "manage-authorization",
+            AdminRole::ManageOrganizations => "manage-organizations",
             AdminRole::QueryRealms => "query-realms",
             AdminRole::QueryUsers => "query-users",
             AdminRole::QueryClients => "query-clients",
             AdminRole::QueryGroups => "query-groups",
+            AdminRole::QueryOrganizations => "query-organizations",
+            AdminRole::CreateClient => "create-client",
+            AdminRole::Impersonation => "impersonation",
         }
     }
 
@@ -95,6 +106,7 @@ impl AdminRole {
                 .collect(),
             AdminRole::ViewUsers => vec![AdminRole::QueryUsers, AdminRole::QueryGroups],
             AdminRole::ViewClients => vec![AdminRole::QueryClients],
+            AdminRole::ViewOrganizations => vec![AdminRole::QueryOrganizations],
             _ => Vec::new(),
         }
     }
@@ -198,6 +210,10 @@ mod tests {
         assert!(users.covers(&AdminRoles::default()));
         assert!(!users.covers(&of(&[AdminRole::ManageUsers, AdminRole::ViewRealm])));
         assert!(!of(&[AdminRole::ViewUsers]).covers(&users));
-        assert_eq!(AdminRole::RealmAdmin.composites().len(), 16);
+        assert_eq!(AdminRole::RealmAdmin.composites().len(), 21);
+        assert_eq!(
+            AdminRole::ViewOrganizations.composites(),
+            vec![AdminRole::QueryOrganizations]
+        );
     }
 }

@@ -56,7 +56,7 @@ use uuid::Uuid;
 
 use super::Realm;
 use crate::auth::evidence::{self, Evidence};
-use crate::auth::federated::is_federated_session;
+use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::Principal;
 use crate::cors::VerifiedClient;
@@ -155,6 +155,18 @@ async fn answer(
     if !user.has_any_role(required_roles) {
         return error(StatusCode::FORBIDDEN, "Insufficient account role");
     }
+    if !matches!(parts.method, Method::GET | Method::HEAD) {
+        match is_impersonated_session(state, user.session_id).await {
+            Ok(true) => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "an impersonated session cannot modify the account",
+                );
+            }
+            Err(e) => return e.into_response(),
+            Ok(false) => {}
+        }
+    }
     let result = match (&parts.method, path) {
         (&Method::GET, "") => account(state, realm, user, &query).await,
         (&Method::POST, "") => {
@@ -163,11 +175,15 @@ async fn answer(
             };
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(body)) => {
-                    let federated = match is_federated_session(state, user.session_id).await {
-                        Ok(federated) => federated,
+                    let restricted = match is_restricted_session(state, user.session_id).await {
+                        Ok(restricted) => restricted,
                         Err(e) => return e.into_response(),
                     };
-                    let acting_as = if federated { Role::Member } else { Role::Owner };
+                    let acting_as = if restricted {
+                        Role::Member
+                    } else {
+                        Role::Owner
+                    };
                     let session = Some(user.session_id);
                     let updated = update_profile(
                         state,

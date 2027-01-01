@@ -486,6 +486,11 @@ async fn make(
     let mut body = body;
     let authorization = authorization_services(&mut body, false)?;
     let body = body;
+    if authorization.enabled == Some(true)
+        && !admin.holds(&[AdminRole::ManageAuthorization, AdminRole::ManageClients])
+    {
+        return Err(KcError::forbidden());
+    }
     if !is_valid_client_id(&keycloak_id) {
         return Err(KcError::bad_request(
             "clientId: 1 to 255 characters of letters, digits and - . _ ~ :",
@@ -542,6 +547,16 @@ async fn make(
     )
     .await
     .map_err(|reply| KcError::raw(reply.into_response()))?;
+    if admin.is_limited()
+        && metadata
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split(' ')
+            .any(crate::clients::is_administrative_scope)
+    {
+        return Err(KcError::forbidden());
+    }
     let secret = if metadata.auth_method().uses_secret() {
         let plaintext = body
             .get("secret")
@@ -757,6 +772,16 @@ pub(super) async fn update(
     )
     .await
     .map_err(|reply| KcError::raw(reply.into_response()))?;
+    if admin.is_limited()
+        && metadata
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split(' ')
+            .any(crate::clients::is_administrative_scope)
+    {
+        return Err(KcError::forbidden());
+    }
     // Before anything is written.
     service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
     if service_accounts::is_enabled(&metadata) && !service_accounts::is_enabled(&client.metadata) {

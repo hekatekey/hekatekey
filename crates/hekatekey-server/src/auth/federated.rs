@@ -23,6 +23,9 @@ use crate::ApiError;
 /// The `amr` value of every federated session.
 pub(crate) const AMR_FEDERATED: &str = "fed";
 
+/// The `amr` value of a session opened through Keycloak admin impersonation.
+pub(crate) const AMR_IMPERSONATION: &str = "imp";
+
 /// Mark a sign-in with a password a directory verified.
 pub(crate) fn vouched_by_directory(mut amr: Vec<String>) -> Vec<String> {
     amr.push(AMR_FEDERATED.to_string());
@@ -40,6 +43,18 @@ pub(crate) fn is_federated(amr: &[String]) -> bool {
     amr.iter().any(|method| method == AMR_FEDERATED)
 }
 
+/// Whether these authentication methods come from admin impersonation.
+pub(crate) fn is_impersonated(amr: &[String]) -> bool {
+    amr.iter().any(|method| method == AMR_IMPERSONATION)
+}
+
+/// Whether these authentication methods come from a non-direct (federated or
+/// impersonated) session that must stay pinned to its organization and never
+/// exercise direct-sign-in or elevated account privileges.
+pub(crate) fn is_restricted(amr: &[String]) -> bool {
+    is_federated(amr) || is_impersonated(amr)
+}
+
 /// Whether session `session_id` was started by an identity provider.
 pub(crate) async fn is_federated_session(
     state: &HekatekeyState,
@@ -54,14 +69,47 @@ pub(crate) async fn is_federated_session(
         .is_some_and(|authentication| is_federated(&authentication.amr)))
 }
 
-/// `403` for a federated session: the operation reaches beyond the
-/// organization whose identity provider vouched for the user, or is an
-/// owner's alone, and an administrator who sets up a provider could sign in
-/// through it as the owner.
+/// Whether session `session_id` was opened through admin impersonation.
+pub(crate) async fn is_impersonated_session(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(state
+        .provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| is_impersonated(&authentication.amr)))
+}
+
+/// Whether session `session_id` is federated or impersonated ([`is_restricted`]).
+pub(crate) async fn is_restricted_session(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(state
+        .provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| is_restricted(&authentication.amr)))
+}
+
+/// `403` for a federated or impersonated session: the operation reaches beyond
+/// the organization whose identity provider vouched for the user, or changes
+/// account-wide credentials/security state.
 pub(crate) async fn require_direct_sign_in(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
+    if is_impersonated_session(state, user.session_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot perform this action",
+        ));
+    }
     if is_federated_session(state, user.session_id).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -80,6 +128,9 @@ pub(crate) async fn require_own_second_factor(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
+    if is_impersonated_session(state, user.session_id).await? {
+        return require_direct_sign_in(state, user).await;
+    }
     if is_directorys_session(state, user).await? {
         let organizations = state
             .orgs
@@ -105,6 +156,9 @@ pub(crate) async fn require_own_password(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
+    if is_impersonated_session(state, user.session_id).await? {
+        return require_direct_sign_in(state, user).await;
+    }
     use crate::ldap::password::{keeper, Keeper};
     if !is_directorys_session(state, user).await? {
         return require_direct_sign_in(state, user).await;
@@ -147,13 +201,17 @@ async fn is_directorys_session(
     Ok(link.is_some_and(|link| link.org_id == user.org_id))
 }
 
-/// The role a member with `role` acts with in `session_id`: an owner whom an
-/// identity provider vouched for acts as an admin, who chose the provider.
+/// The role a member with `role` acts with in `session_id`: an impersonated
+/// session always acts as a plain member, and an owner whom an identity
+/// provider vouched for acts as an admin, who chose the provider.
 pub(crate) async fn acting_role(
     state: &HekatekeyState,
     role: Role,
     session_id: Uuid,
 ) -> Result<Role, ApiError> {
+    if is_impersonated_session(state, session_id).await? {
+        return Ok(Role::Member);
+    }
     if role == Role::Owner && is_federated_session(state, session_id).await? {
         return Ok(Role::Admin);
     }
@@ -161,7 +219,7 @@ pub(crate) async fn acting_role(
 }
 
 /// Whether the user operates the whole deployment in this session. Never in a
-/// federated one: an organization's identity provider cannot vouch for that.
+/// federated or impersonated one.
 pub(crate) async fn is_operator(
     state: &HekatekeyState,
     user_id: Uuid,
@@ -173,7 +231,9 @@ pub(crate) async fn is_operator(
         .is_platform_admin(user_id)
         .await
         .map_err(|e| crate::internal_error("checking platform operator", e))?;
-    Ok(operator && !is_federated_session(state, session_id).await?)
+    Ok(operator
+        && !is_impersonated_session(state, session_id).await?
+        && !is_federated_session(state, session_id).await?)
 }
 
 /// The protocol a [`binding_cookie`] belongs to.
@@ -312,5 +372,10 @@ mod tests {
         assert!(is_federated(&["fed".to_string(), "saml".to_string()]));
         assert!(!is_federated(&["pwd".to_string(), "otp".to_string()]));
         assert!(!is_federated(&[]));
+        assert!(is_impersonated(&["imp".to_string()]));
+        assert!(!is_impersonated(&["fed".to_string()]));
+        assert!(is_restricted(&["fed".to_string()]));
+        assert!(is_restricted(&["imp".to_string()]));
+        assert!(!is_restricted(&["pwd".to_string(), "otp".to_string()]));
     }
 }

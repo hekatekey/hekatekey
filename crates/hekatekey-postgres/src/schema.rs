@@ -1387,6 +1387,9 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
     // was restored or written after `0005_fapi` was already recorded, promote
     // its entries into `hekatekey_resources` and strip the obsolete key.
     backfill_legacy_resources(conn).await?;
+    // Idempotently add any newly introduced built-in `realm-management` roles
+    // and composites to existing realms that already have `realm-management`.
+    keycloak_service_account_store::complete_admin_roles(conn).await?;
     Ok(())
 }
 

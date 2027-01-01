@@ -495,6 +495,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             delete(consents::revoke),
         )
         .at(&format!("{r}/users/{{id}}/logout"), post(users::logout))
+        .only(
+            &format!("{r}/users/{{id}}/impersonation"),
+            post(users::impersonate),
+        )
         .at(&format!("{r}/users/{{id}}/groups"), get(users::groups))
         .at(
             &format!("{r}/users/{{id}}/groups/count"),
