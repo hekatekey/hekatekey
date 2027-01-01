@@ -10,8 +10,6 @@ authors.workspace = true
 readme = "../../README.md"
 keywords = ["oauth2", "oidc", "dynamodb", "identity", "authentication"]
 categories = ["authentication", "database"]
-# Not published until every storage trait is implemented (#48).
-publish = false
 
 [dependencies]
 hekatekey-core = { workspace = true }

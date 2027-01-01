@@ -9,8 +9,10 @@
 #   annotated tag `vX.Y.Z`, which invokes `.github/workflows/release.yml` to
 #   build and attest the 5 platform binaries, multi-arch Docker image, and OCI
 #   Helm chart.
-# - `crates.io` publication stays disabled (`git_only = true`, `publish = false`)
-#   until a `CARGO_REGISTRY_TOKEN` is intentionally configured.
+# - `crates.io` publication stays disabled in `release-plz` (`git_only = true`,
+#   `publish = false`) because crates are published via OIDC Trusted Publishing
+#   in `.github/workflows/publish-crates.yml` (triggered by `v*` tags or
+#   `workflow_dispatch`).
 
 [workspace]
 git_only = true
@@ -68,6 +70,11 @@ changelog_update = false
 
 [[package]]
 name = "hekatekey-resource"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-mcp"
 version_group = "hekatekey"
 changelog_update = false
 
