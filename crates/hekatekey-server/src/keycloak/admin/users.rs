@@ -5,19 +5,22 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::Response;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
+use hekatekey_identity::lockout::{is_locked, LockoutKey};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::required_actions::RequiredAction;
+use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::security_event::InitiatingEntity;
+use hekatekey_identity::session::{NewSession, Proof, SessionToken};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -29,12 +32,15 @@ use super::groups::{group_brief, group_paths};
 use super::required_actions;
 use super::roles::{check_default_role, group_grants};
 use super::service_accounts::{self, account, account_to_change, Account};
-use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
+use super::{
+    absolute, created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm,
+};
 use crate::auth::admin_routes::sign_out_in_org;
-use crate::auth::federated::is_federated_session;
+use crate::auth::federated::{is_federated_session, AMR_IMPERSONATION};
 use crate::auth::login_hardening::{count_request, ClientContext};
 use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail, ResetPage};
 use crate::auth::required_actions::realm_actions;
+use crate::auth::session_cookie;
 use crate::keycloak::mail::{mailer_of, sender_about};
 use crate::scim::service;
 use crate::ui::email_code::an_hour;
@@ -1711,6 +1717,176 @@ pub(super) async fn logout(
         )
         .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /users/{id}/impersonation`: open a non-elevating, revocable browser
+/// session as a realm member (`UserResource.java:395`).
+///
+/// Strictly fails closed: refuses service accounts, cross-realm accounts,
+/// platform operators (unconditionally), targets holding more privilege than
+/// the caller, and disabled, suspended, or locked users. Every attempt
+/// (denied or succeeded) is audit-logged, and the minted session carries
+/// `amr = ["imp"]` so it can never elevate to operator, org admin, Admin API
+/// caller, or account-wide credential/security mutations.
+pub(super) async fn impersonate(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    client: ClientContext,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    let record = match account(&state, realm.org_id, &id).await? {
+        Account::Member(record) => record,
+        Account::Service(sa) => {
+            admin
+                .audit(
+                    &state,
+                    realm.org_id,
+                    AuditEventType::UserImpersonationDenied,
+                    Some(sa.user_id),
+                    json!({ "reason": "service_account" }),
+                )
+                .await;
+            return Err(KcError::bad_request(
+                "service accounts cannot be impersonated",
+            ));
+        }
+    };
+    let user_id = record.user_id;
+
+    // Platform operators can never be impersonated, even by another operator.
+    if state.storage.admin.is_platform_admin(user_id).await? {
+        admin
+            .audit(
+                &state,
+                realm.org_id,
+                AuditEventType::UserImpersonationDenied,
+                Some(user_id),
+                json!({ "reason": "platform_operator" }),
+            )
+            .await;
+        return Err(KcError::new(
+            StatusCode::FORBIDDEN,
+            "platform operators cannot be impersonated",
+        ));
+    }
+
+    // Never impersonate a user holding more privilege than the caller.
+    if let Err(err) = admin
+        .check_user(&state, &realm, RoleHolder::User(user_id))
+        .await
+    {
+        admin
+            .audit(
+                &state,
+                realm.org_id,
+                AuditEventType::UserImpersonationDenied,
+                Some(user_id),
+                json!({ "reason": "insufficient_privilege" }),
+            )
+            .await;
+        return Err(err);
+    }
+
+    // Refuse disabled, suspended, or locked accounts.
+    let access_state = state
+        .storage
+        .admin
+        .access_state(Some(user_id), realm.org_id)
+        .await?;
+    let membership = state.orgs.get_membership(realm.org_id, user_id).await?;
+    let now = Utc::now();
+    let realm_lock = state
+        .hardening
+        .lockouts
+        .get_lockout_state(LockoutKey::organization(user_id, realm.org_id))
+        .await?;
+    let deployment_lock = state
+        .hardening
+        .lockouts
+        .get_lockout_state(LockoutKey::deployment(user_id))
+        .await?;
+    if access_state.is_blocked()
+        || membership.status != MemberStatus::Active
+        || is_locked(&realm_lock, now)
+        || is_locked(&deployment_lock, now)
+    {
+        admin
+            .audit(
+                &state,
+                realm.org_id,
+                AuditEventType::UserImpersonationDenied,
+                Some(user_id),
+                json!({ "reason": "user_disabled_or_locked" }),
+            )
+            .await;
+        return Err(KcError::bad_request(
+            "cannot impersonate a disabled, suspended, or locked user",
+        ));
+    }
+
+    let settings = state.org_settings(realm.org_id).await?;
+    let limits = settings
+        .tokens
+        .sessions
+        .session_since(false, now, now)
+        .ok_or_else(|| KcError::bad_request("unable to establish a session for this realm"))?;
+    let token = SessionToken::generate();
+    let ip_address = client.ip_string();
+    let Some(session) = state
+        .sessions
+        .create_session(NewSession {
+            session_id: token.session_id(),
+            user_id,
+            org_id: realm.org_id,
+            limits,
+            ip_address: ip_address.as_deref(),
+            user_agent: client.user_agent.as_deref(),
+            proof: Proof {
+                began_at: access_state.read_at,
+                password: None,
+                own_event: None,
+            },
+        })
+        .await?
+    else {
+        admin
+            .audit(
+                &state,
+                realm.org_id,
+                AuditEventType::UserImpersonationDenied,
+                Some(user_id),
+                json!({ "reason": "session_blocked" }),
+            )
+            .await;
+        return Err(KcError::bad_request("cannot open a session for this user"));
+    };
+    state
+        .provider
+        .oidc
+        .set_session_authentication(session.session_id, now, &[AMR_IMPERSONATION.to_string()])
+        .await
+        .map_err(db("recording impersonated session authentication"))?;
+
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::UserImpersonated,
+            Some(user_id),
+            json!({ "sessionId": session.session_id }),
+        )
+        .await;
+
+    let redirect = absolute(&state, &format!("/realms/{}/account", realm.name)).await;
+    let cookie = session_cookie(&settings.auth, &token, None);
+    let mut response = Json(json!({
+        "sameRealm": true,
+        "redirect": redirect,
+    }))
+    .into_response();
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(response)
 }
 
 #[derive(Deserialize, Default)]

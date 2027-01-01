@@ -174,6 +174,8 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
         T::RefreshReuseDetected => ("REFRESH_TOKEN_ERROR", Some("invalid_token")),
         T::AuthorizationCodeReplayed => ("CODE_TO_TOKEN_ERROR", Some("invalid_code")),
         T::TokenExchanged => ("TOKEN_EXCHANGE", None),
+        T::UserImpersonated => ("IMPERSONATE", None),
+        T::UserImpersonationDenied => ("IMPERSONATE_ERROR", Some("not_allowed")),
         T::TokenIssued => match event.metadata.get("grant").and_then(Value::as_str) {
             Some("authorization_code") => ("CODE_TO_TOKEN", None),
             Some("refresh_token") => ("REFRESH_TOKEN", None),
@@ -300,6 +302,7 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
             "USER_LOGIN_FAILURE",
             format!("attack-detection/brute-force/{}", user()),
         ),
+        T::UserImpersonated => ("ACTION", "USER", format!("{}/impersonation", user())),
         T::UserProfileUpdated => ("UPDATE", "USER_PROFILE", "users/profile".to_string()),
         // The events config is the realm's, at a path of its own.
         T::OrganizationUpdated if event.metadata["changes"] == json!(["eventsConfig"]) => {
