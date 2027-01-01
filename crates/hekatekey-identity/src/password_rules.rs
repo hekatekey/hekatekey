@@ -141,7 +141,25 @@ fn number(name: &str, config: Option<&str>, default: i64, max: i64) -> Result<i6
 impl PasswordRules {
     /// Read `raw` (`rule(config) and rule and ...`), as Keycloak does; of a
     /// rule named twice the last one counts. The error is Keycloak's.
+    ///
+    /// Strictly validates `hashAlgorithm`, `hashIterations`, and
+    /// `recoveryCodesWarningThreshold` on writes.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_with_mode(raw, true)
+    }
+
+    /// Read an already-persisted `raw` policy from storage.
+    ///
+    /// Preserves upgrade safety for policies saved by older versions that
+    /// accepted legacy `hashAlgorithm`, `hashIterations`, or
+    /// `recoveryCodesWarningThreshold` arguments as inert rules (new hashes
+    /// always use Argon2id). All other rules remain strictly validated so a
+    /// genuinely unreadable policy still fails closed.
+    pub fn parse_stored(raw: &str) -> Result<Self, String> {
+        Self::parse_with_mode(raw, false)
+    }
+
+    fn parse_with_mode(raw: &str, strict_inert: bool) -> Result<Self, String> {
         let mut rules = PasswordRules::default();
         if raw.trim().is_empty() {
             return Ok(rules);
@@ -157,7 +175,7 @@ impl PasswordRules {
                     (name.trim(), Some(config))
                 }
             };
-            rules.add(name, config)?;
+            rules.add(name, config, strict_inert)?;
         }
         Ok(rules)
     }
@@ -200,7 +218,7 @@ impl PasswordRules {
         most(|rules| rules.length).unwrap_or(0).max(kinds) > longest
     }
 
-    fn add(&mut self, name: &str, config: Option<&str>) -> Result<(), String> {
+    fn add(&mut self, name: &str, config: Option<&str>, strict_inert: bool) -> Result<(), String> {
         let count = |default: i64| {
             number(name, config, default, 1024).map(|n| Some(usize::try_from(n).unwrap_or(0)))
         };
@@ -247,6 +265,11 @@ impl PasswordRules {
                         // and imported PBKDF2 hashes are upgraded on first sign-in.
                         self.without_effect(name, &lower);
                     }
+                    _ if !strict_inert => {
+                        // Persisted by an earlier release; keep inert without dropping
+                        // the rest of the realm's password policy.
+                        self.without_effect(name, &lower);
+                    }
                     _ => {
                         return Err(format!(
                             "Invalid config for {name}: unsupported or weak algorithm"
@@ -254,18 +277,29 @@ impl PasswordRules {
                     }
                 }
             }
-            "hashIterations" => {
-                let iterations = number(name, config, 210_000, 5_000_000)?;
-                if iterations == 0 {
+            "hashIterations" => match number(name, config, 210_000, 5_000_000) {
+                Ok(iterations) if iterations > 0 => {
+                    // New hashes always enforce deployment Argon2id cost parameters.
+                    self.without_effect(name, config.unwrap_or_default());
+                }
+                _ if !strict_inert => {
+                    self.without_effect(name, config.unwrap_or_default());
+                }
+                Ok(_) => {
                     return Err(format!("Invalid config for {name}: from 1 to 5000000"));
                 }
-                // New hashes always enforce deployment Argon2id cost parameters.
-                self.without_effect(name, config.unwrap_or_default());
-            }
-            "recoveryCodesWarningThreshold" => {
-                let threshold = number(name, config, 4, 100)?;
-                self.recovery_codes_warning_threshold = Some(u32::try_from(threshold).unwrap_or(4));
-            }
+                Err(e) => return Err(e),
+            },
+            "recoveryCodesWarningThreshold" => match number(name, config, 4, 100) {
+                Ok(threshold) => {
+                    self.recovery_codes_warning_threshold =
+                        Some(u32::try_from(threshold).unwrap_or(4));
+                }
+                Err(_) if !strict_inert => {
+                    self.without_effect(name, config.unwrap_or_default());
+                }
+                Err(e) => return Err(e),
+            },
             _ => return Err("Password policy not found".to_string()),
         }
         Ok(())
@@ -674,6 +708,29 @@ mod tests {
                 "expected refusal for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn parse_stored_preserves_legacy_policies_without_disabling_other_rules() {
+        let legacy = "length(12) and hashAlgorithm(pbkdf2) and hashIterations(0) and \
+                      recoveryCodesWarningThreshold(999) and forceExpiredPasswordChange(1) \
+                      and maxAuthAge(60)";
+        // Strict parse refuses on write.
+        assert!(PasswordRules::parse(legacy).is_err());
+        // Stored parse keeps all active rules enforced after upgrading from earlier releases.
+        let rules = PasswordRules::parse_stored(legacy).expect("legacy persisted policy loads");
+        assert_eq!(rules.check("short", ANA), Err(RuleViolation::TooShort(12)));
+        assert_eq!(rules.check("twelve-chars-ok", ANA), Ok(()));
+        assert!(rules.expires());
+        assert_eq!(rules.max_auth_age(), Some(60));
+        assert_eq!(rules.recovery_codes_warning_threshold(), None);
+        assert!(rules.inert().contains(&"hashAlgorithm".to_string()));
+        assert!(rules.inert().contains(&"hashIterations".to_string()));
+        assert!(rules
+            .inert()
+            .contains(&"recoveryCodesWarningThreshold".to_string()));
+        // Truly unknown / corrupted rules still fail closed on read.
+        assert!(PasswordRules::parse_stored("length(12) and unknownRule(1)").is_err());
     }
 
     #[test]

@@ -49,9 +49,10 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mailer::{public_link, EmailMessage};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::password_reset::{
-    generate_password_reset_token, hash_password_reset_token, hosted_password_reset_path,
-    is_well_formed_password_reset_token, may_request_password_reset, password_reset_path,
-    password_reset_state, password_reset_token_matches, PasswordReset, PasswordResetState,
+    generate_admin_password_reset_token, generate_password_reset_token, hash_password_reset_token,
+    hosted_password_reset_path, is_admin_password_reset_token, is_well_formed_password_reset_token,
+    may_request_password_reset, password_reset_path, password_reset_state,
+    password_reset_token_matches, PasswordReset, PasswordResetState,
     DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW, DEFAULT_PASSWORD_RESET_TTL_MINUTES,
     PASSWORD_RESET_WINDOW_MINUTES,
 };
@@ -483,7 +484,11 @@ pub(crate) async fn issue_password_reset(
         .await
         .map_err(|e| internal_error("password reset: choosing the mail server", e))?;
 
-    let token = generate_password_reset_token();
+    let token = if sent_by.is_some() {
+        generate_admin_password_reset_token()
+    } else {
+        generate_password_reset_token()
+    };
     auth.password_resets
         .create_password_reset(
             user.user_id,
@@ -600,21 +605,25 @@ pub(crate) async fn open_reset(
         || super::admin_routes::user_disabled(auth, reset.user_id).await?
         || !is_theirs(auth, &reset).await?
         || !is_awaited(auth, &reset).await?
-        || !reset_password_step_enabled(auth, &reset).await?
+        || !reset_password_step_enabled(auth, &reset, token).await?
     {
         return Ok(None);
     }
     Ok(Some((reset, evidence)))
 }
 
-/// Whether `reset-password` remains enabled in the bound `resetCredentialsFlow`
-/// of every organization `reset.user_id` belongs to (admin first-password links
-/// bypass the self-service reset flow).
+/// Whether `reset-password` remains enabled (and no unsupported `REQUIRED`
+/// authenticator blocks the flow) in the bound `resetCredentialsFlow` of every
+/// organization `reset.user_id` belongs to. Administrator-initiated
+/// `execute-actions-email` `UPDATE_PASSWORD` tokens (cryptographically bound
+/// by the hashed admin prefix) and first-password links bypass the
+/// self-service `resetCredentialsFlow` gate.
 async fn reset_password_step_enabled(
     auth: &HekatekeyState,
     reset: &PasswordReset,
+    token: &str,
 ) -> Result<bool, ApiError> {
-    if reset.first_password_of.is_some() {
+    if reset.first_password_of.is_some() || is_admin_password_reset_token(token) {
         return Ok(true);
     }
     let theirs = auth
@@ -626,7 +635,7 @@ async fn reset_password_step_enabled(
         let flow =
             crate::keycloak::admin::authentication_flows::reset_credentials_flow(auth, org.org_id)
                 .await?;
-        if !flow.reset_password_enabled {
+        if !flow.reset_password_enabled || flow.has_unsupported_required {
             return Ok(false);
         }
     }

@@ -11,6 +11,7 @@ use hekatekey_server::testing::grants::CapturingMailer;
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world, world_mailing, World};
 use hekatekey_server::testing::scim::send;
+use hekatekey_server::testing::Stored as _;
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -39,7 +40,7 @@ fn extract_reset_token(body: &str) -> String {
     if let Some(idx) = body.find("token=") {
         return body[idx + "token=".len()..]
             .chars()
-            .take_while(char::is_ascii_hexdigit)
+            .take_while(|c| !c.is_whitespace() && *c != '&' && *c != '"')
             .collect();
     }
     panic!("no reset token in email body: {body}");
@@ -346,7 +347,7 @@ async fn configurable_reset_credentials_flow_and_anti_enumeration_e2e() {
 
     // Create a dedicated member for password reset flows so redeeming their
     // reset link revokes only their sessions, keeping the realm admin session active.
-    let _bob_id = create_user_expect_ok(&world, "bob", GOOD_PW).await;
+    let bob_id = create_user_expect_ok(&world, "bob", GOOD_PW).await;
 
     // 1. Inspect built-in `reset credentials` flow executions.
     let builtin_execs = world
@@ -607,8 +608,56 @@ async fn configurable_reset_credentials_flow_and_anti_enumeration_e2e() {
         blocked_redeem.text
     );
 
-    // 7. Re-enable `reset-password`, then raise `reset-password` priority above
-    //    `reset-credential-email` -> misordered flow fails closed.
+    // Prepending the admin prefix to a self-service token must NEVER bypass the gate.
+    let forged_admin_redeem = send(
+        reqwest::Client::new()
+            .post(world.app.url("/auth/password/reset"))
+            .json(&json!({
+                "token": format!("adm.{token_2}"),
+                "newPassword": GOOD_PW
+            })),
+    )
+    .await;
+    assert_eq!(
+        forged_admin_redeem.status, 400,
+        "forged admin prefix on self-service token must be rejected: {}",
+        forged_admin_redeem.text
+    );
+
+    // Admin-initiated `execute-actions-email` (`UPDATE_PASSWORD`) MUST still
+    // succeed and redeem cleanly even while self-service `reset-password` is DISABLED.
+    let admin_exec_actions = world
+        .admin(
+            Method::PUT,
+            &format!("/users/{bob_id}/execute-actions-email"),
+            json!(["UPDATE_PASSWORD"]),
+        )
+        .await;
+    assert_eq!(
+        admin_exec_actions.status, 204,
+        "{}",
+        admin_exec_actions.text
+    );
+    let mails_3 = wait_mail_count(&mailer, "bob@example.com", 3).await;
+    let admin_token = extract_reset_token(&mails_3[2]);
+    assert!(
+        admin_token.starts_with("adm."),
+        "admin execute-actions-email token must carry admin prefix: {admin_token}"
+    );
+    let admin_redeem = send(
+        reqwest::Client::new()
+            .post(world.app.url("/auth/password/reset"))
+            .json(&json!({ "token": admin_token, "newPassword": GOOD_PW })),
+    )
+    .await;
+    assert_eq!(
+        admin_redeem.status, 204,
+        "admin execute-actions-email UPDATE_PASSWORD link must redeem even when self-service reset-password is DISABLED: {}",
+        admin_redeem.text
+    );
+
+    // 7. Re-enable `reset-password`, then add unsupported REQUIRED authenticators
+    //    (`deny-access-authenticator` and `auth-otp-form`) -> flow fails closed.
     assert_eq!(
         world
             .admin(
@@ -620,6 +669,69 @@ async fn configurable_reset_credentials_flow_and_anti_enumeration_e2e() {
             .status,
         204
     );
+    for unsupported_provider in ["deny-access-authenticator", "auth-otp-form"] {
+        let added = world
+            .admin(
+                Method::POST,
+                "/authentication/flows/custom-reset/executions/execution",
+                json!({ "provider": unsupported_provider }),
+            )
+            .await;
+        assert_eq!(added.status, 201, "{unsupported_provider}: {}", added.text);
+        let added_id = added
+            .header("location")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            world
+                .admin(
+                    Method::PUT,
+                    "/authentication/flows/custom-reset/executions",
+                    json!({ "id": added_id, "requirement": "REQUIRED" }),
+                )
+                .await
+                .status,
+            204
+        );
+        let blocked_org = send(
+            reqwest::Client::new()
+                .post(world.app.url("/auth/password/forgot"))
+                .json(&json!({
+                    "email": "bob@example.com",
+                    "organizationId": world.owner.org
+                })),
+        )
+        .await;
+        assert_eq!(
+            blocked_org.status, 403,
+            "unsupported REQUIRED execution `{unsupported_provider}` must block forgot-password: {}",
+            blocked_org.text
+        );
+        let browser_un = Browser::new(&world.app);
+        let (login_un, _) = world.authorize(&browser_un, "openid").await;
+        assert!(
+            !login_un.page().has("#forgot-password"),
+            "unsupported REQUIRED execution `{unsupported_provider}` must hide #forgot-password"
+        );
+        // Remove the extra execution before next check.
+        assert_eq!(
+            world
+                .admin(
+                    Method::DELETE,
+                    &format!("/authentication/executions/{added_id}"),
+                    Value::Null,
+                )
+                .await
+                .status,
+            204
+        );
+    }
+
+    // 8. Raise `reset-password` priority above `reset-credential-email`
+    //    -> misordered flow fails closed.
     assert_eq!(
         world
             .admin(
@@ -644,6 +756,79 @@ async fn configurable_reset_credentials_flow_and_anti_enumeration_e2e() {
         misordered_forgot.status, 403,
         "misordered reset flow (reset-password before reset-credential-email) must fail closed"
     );
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_persisted_password_policy_remains_enforced_after_upgrade_e2e() {
+    let Some(world) = world("kc_legacy_pw_policy").await else {
+        return;
+    };
+    let org_id = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+    let scope = hekatekey_identity::storage::SettingsScope::Organization(org_id);
+    let current = world.db.storage().settings.get(scope).await.unwrap();
+    let mut doc = current.map(|r| r.document).unwrap_or_else(|| json!({}));
+    // Simulate a policy persisted on v0.8.0 that contains legacy `hashAlgorithm(pbkdf2)`
+    // alongside active `length(14)` and `forceExpiredPasswordChange(1)`.
+    doc["passwordPolicy"] =
+        json!("length(14) and hashAlgorithm(pbkdf2) and forceExpiredPasswordChange(1)");
+    world
+        .db
+        .storage()
+        .settings
+        .put(scope, &doc, None)
+        .await
+        .expect("persist legacy org settings");
+
+    // Spawn a fresh server instance reading the persisted policy from storage.
+    let reloaded = hekatekey_server::testing::spawn(&world.db, json!({})).await;
+    let owner_api = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let login = send(owner_api.post(reloaded.url("/auth/login")).json(&json!({
+        "email": "owner@example.com",
+        "password": PASSWORD,
+        "organizationId": world.owner.org
+    })))
+    .await;
+    assert_eq!(login.status, 200, "{}", login.text);
+
+    // Short password (10 chars < length(14)) MUST be refused with invalidPasswordMinLengthMessage
+    // (NOT invalidPasswordGenericMessage / unreadable).
+    let short_user = send(
+        owner_api
+            .post(reloaded.url("/admin/realms/acme/users"))
+            .json(&json!({
+                "username": "legacy-short",
+                "email": "legacy-short@example.com",
+                "enabled": true,
+                "credentials": [{ "type": "password", "value": "Short1234!" }]
+            })),
+    )
+    .await;
+    assert_eq!(short_user.status, 400, "{}", short_user.text);
+    assert_eq!(
+        short_user.body["errorMessage"],
+        "invalidPasswordMinLengthMessage"
+    );
+    assert_eq!(short_user.body["params"], json!(["14"]));
+
+    // Compliant password (14+ chars) MUST be accepted (proving policy did NOT fall back
+    // to PasswordRules::unreadable()).
+    let ok_user = send(
+        owner_api
+            .post(reloaded.url("/admin/realms/acme/users"))
+            .json(&json!({
+                "username": "legacy-ok",
+                "email": "legacy-ok@example.com",
+                "enabled": true,
+                "credentials": [{ "type": "password", "value": GOOD_PW }]
+            })),
+    )
+    .await;
+    assert_eq!(ok_user.status, 201, "{}", ok_user.text);
 
     world.done().await;
 }
