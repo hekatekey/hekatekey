@@ -223,6 +223,7 @@ impl DynamoKeycloakStore {
                 return Ok(());
             };
             let revision = current.revision()?;
+            let old_username = current.str("username")?;
             let mut item = account_item(org_id, account).with(REVISION, revision + 1);
             if let Some(instance_id) = current.opt_uuid("instance_id")? {
                 item = item.with("instance_id", instance_id);
@@ -230,10 +231,28 @@ impl DynamoKeycloakStore {
             if let Some(default_role) = current.opt_bool("default_role")? {
                 item = item.with("default_role", default_role);
             }
+            let org = org_id.to_string();
+            let owner = account.user_id.to_string();
+            let new_username_value = [org.as_str(), account.username.as_str()];
+            let old_username_value = [org.as_str(), old_username];
             let mut tx = Tx::new();
             let changed = tx.put(&self.table, item, Some(Expr::at_revision(revision)));
+            let username_claim = if old_username != account.username {
+                let claim =
+                    username_unique(&new_username_value).claim(&self.table, &mut tx, &owner);
+                username_unique(&old_username_value).release(&self.table, &mut tx, &owner);
+                Some(claim)
+            } else {
+                None
+            };
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(()),
+                Err(e) if username_claim.is_some_and(|idx| e.failed_at(idx)) => {
+                    return Err(Error::Conflict(format!(
+                        "User {} already exists",
+                        account.username
+                    )))
+                }
                 Err(e) if e.failed_at(changed) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("update Keycloak service account")),
             }

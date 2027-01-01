@@ -8,8 +8,14 @@ use serde_json::{Map, Value};
 
 use super::Refusal;
 
+/// Maximum raw byte length of a declarative `pattern` validator regex.
+const MAX_PATTERN_LEN: usize = 2048;
+
 /// Maximum compiled NFA size for a declarative `pattern` validator (ReDoS guard).
 const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+
+/// Maximum lazy DFA cache size for a declarative `pattern` validator (ReDoS guard).
+const PATTERN_DFA_SIZE_LIMIT: usize = 64 * 1024;
 
 /// Root user fields mirrored into User Profile evaluation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,8 +101,14 @@ pub fn check(config: &Value) -> Result<(), Refusal> {
 }
 
 fn compile_pattern(raw: &str) -> Result<regex::Regex, String> {
+    if raw.len() > MAX_PATTERN_LEN {
+        return Err(format!(
+            "pattern exceeds maximum length of {MAX_PATTERN_LEN} bytes"
+        ));
+    }
     RegexBuilder::new(&format!(r"\A(?:{raw})\z"))
         .size_limit(PATTERN_SIZE_LIMIT)
+        .dfa_size_limit(PATTERN_DFA_SIZE_LIMIT)
         .build()
         .map_err(|e| format!("invalid regex: {e}"))
 }
@@ -240,11 +252,43 @@ pub fn validate_admin_update(
         let Some(validations) = attr.get("validations").and_then(Value::as_object) else {
             continue;
         };
-        // Sort validator names deterministically for consistent error reporting.
+        // Sort validator names deterministically for consistent error reporting,
+        // compiling any regex validator once per attribute rather than per value.
         let sorted: BTreeMap<&str, &Value> =
             validations.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        for value in non_empty {
-            for (validator, cfg) in &sorted {
+        for (validator, cfg) in &sorted {
+            if *validator == "pattern" {
+                let map = cfg.as_object();
+                let Some(raw_pattern) = map.and_then(|m| m.get("pattern")).and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let regex = compile_pattern(raw_pattern).map_err(|why| {
+                    ProfileValidationError::new(
+                        name,
+                        "error-pattern-no-match",
+                        format!("attribute '{name}' validator pattern is invalid: {why}"),
+                        vec![name.to_string()],
+                    )
+                })?;
+                let key = map
+                    .and_then(|m| m.get("error-message"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("error-pattern-no-match");
+                for value in &non_empty {
+                    if !regex.is_match(value) {
+                        return Err(ProfileValidationError::new(
+                            name,
+                            key,
+                            format!("attribute '{name}' does not match required pattern"),
+                            vec![name.to_string()],
+                        ));
+                    }
+                }
+                continue;
+            }
+            for value in &non_empty {
                 run_validator(name, value, validator, cfg)?;
             }
         }
@@ -287,33 +331,6 @@ fn run_validator(
                         vec![field.to_string(), max.to_string()],
                     ));
                 }
-            }
-        }
-        "pattern" => {
-            let Some(raw_pattern) = map.and_then(|m| m.get("pattern")).and_then(Value::as_str)
-            else {
-                return Ok(());
-            };
-            let regex = compile_pattern(raw_pattern).map_err(|why| {
-                ProfileValidationError::new(
-                    field,
-                    "error-pattern-no-match",
-                    format!("attribute '{field}' validator pattern is invalid: {why}"),
-                    vec![field.to_string()],
-                )
-            })?;
-            if !regex.is_match(value) {
-                let key = map
-                    .and_then(|m| m.get("error-message"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("error-pattern-no-match");
-                return Err(ProfileValidationError::new(
-                    field,
-                    key,
-                    format!("attribute '{field}' does not match required pattern"),
-                    vec![field.to_string()],
-                ));
             }
         }
         "options" => {
@@ -670,6 +687,35 @@ mod tests {
                 .unwrap_err()
                 .message_key,
             "error-invalid-multivalued-size"
+        );
+    }
+
+    #[test]
+    fn oversized_pattern_validator_is_rejected() {
+        let huge = "a".repeat(MAX_PATTERN_LEN + 1);
+        let cfg = json!({
+            "attributes": [
+                { "name": "username" },
+                { "name": "email" },
+                {
+                    "name": "badge",
+                    "permissions": { "edit": ["admin"] },
+                    "validations": { "pattern": { "pattern": huge } }
+                }
+            ]
+        });
+        assert!(check(&cfg).is_err());
+        let root = RootUserFields {
+            username: Some("alice".into()),
+            email: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let after = json!({ "badge": ["aaa"] });
+        assert_eq!(
+            validate_admin_update(&cfg, &root, &root, None, after.as_object())
+                .unwrap_err()
+                .message_key,
+            "error-pattern-no-match"
         );
     }
 }

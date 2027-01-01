@@ -554,6 +554,38 @@ pub async fn a_client_name_is_one_clients(SamlStores { saml, stores, .. }: &Saml
     assert_eq!(renamed.await.unwrap_err().status_code(), 400);
     let set = keycloak.set_keycloak_client_id(acme, "portal", &client);
     assert!(!set.await.unwrap());
+    // Client's existing alias stays intact after the rejected SAML conflict.
+    assert_eq!(
+        keycloak
+            .keycloak_client_id(acme, &client)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("web")
+    );
+
+    // Renaming back to a client's own internal `client_id` must also fail if a
+    // SAML SP claimed that entity_id while the OAuth client was aliased away.
+    let self_clash = crate::keycloak::client_with_id(stores, acme, "sp-self-clash".into()).await;
+    assert!(keycloak
+        .set_keycloak_client_id(acme, "sp-self-clash-moved", &self_clash)
+        .await
+        .unwrap());
+    saml.create_service_provider(&new_sp(acme, "sp-self-clash", None))
+        .await
+        .unwrap();
+    assert!(!keycloak
+        .set_keycloak_client_id(acme, "sp-self-clash", &self_clash)
+        .await
+        .unwrap());
+    assert_eq!(
+        keycloak
+            .keycloak_client_id(acme, &self_clash)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("sp-self-clash-moved")
+    );
 
     // At the same time, one of the two gets it.
     for n in 0..8 {

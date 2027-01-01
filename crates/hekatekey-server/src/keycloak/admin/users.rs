@@ -1317,9 +1317,11 @@ pub(super) async fn update(
             _ => {}
         }
     } else {
+        let stored_username = current.user_name();
+        let stored_username_lower = stored_username.to_lowercase();
         let username = string(&body, "username").map(|u| u.trim().to_lowercase());
         if let Some(username) = username {
-            if !username.is_empty() && username != current.user_name() {
+            if !username.is_empty() && username != stored_username_lower {
                 service_accounts::check_username(&state, &realm, &username).await?;
                 operations.push(replace("userName", Value::String(username)));
             }
@@ -1403,16 +1405,24 @@ pub(super) async fn update(
                 .and_then(|d| text(d, &["name", "familyName"]))
                 .map(str::to_string),
         };
+        let stored_username_lower = before_root.username.as_deref().map(str::to_lowercase);
         let next_username = if settings.registration_email_as_username {
             match &email {
-                Some(Some(e)) => Some(e.clone()),
+                Some(Some(e))
+                    if stored_username_lower.as_deref() != Some(e.to_lowercase().as_str()) =>
+                {
+                    Some(e.clone())
+                }
                 _ => before_root.username.clone(),
             }
         } else {
-            string(&body, "username")
+            match string(&body, "username")
                 .map(|u| u.trim().to_lowercase())
                 .filter(|u| !u.is_empty())
-                .or_else(|| before_root.username.clone())
+            {
+                Some(u) if stored_username_lower.as_deref() != Some(u.as_str()) => Some(u),
+                _ => before_root.username.clone(),
+            }
         };
         let next_email = match &email {
             Some(Some(e)) => Some(e.clone()),

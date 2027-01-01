@@ -729,7 +729,7 @@ async fn make(
         None
     };
     service_accounts::check_name(&keycloak_id)?;
-    service_accounts::check(&state, &realm, &keycloak_id, &metadata).await?;
+    service_accounts::check(&state, &realm, &keycloak_id, None, &metadata).await?;
     if service_accounts::is_enabled(&metadata) {
         check_default_role(&state, &admin, &realm).await?;
     }
@@ -965,9 +965,28 @@ pub(super) async fn update(
         return Err(KcError::forbidden());
     }
     // Before anything is written.
-    service_accounts::check(&state, &realm, effective_keycloak_id, &metadata).await?;
+    service_accounts::check(
+        &state,
+        &realm,
+        effective_keycloak_id,
+        Some(&client.client_id),
+        &metadata,
+    )
+    .await?;
     if service_accounts::is_enabled(&metadata) && !service_accounts::is_enabled(&client.metadata) {
         check_default_role(&state, &admin, &realm).await?;
+    }
+    // Atomically claim the new clientId BEFORE rotating or mutating secrets
+    // so a concurrent rename collision aborts cleanly with 409 Conflict
+    // without touching the existing client secret.
+    if let Some(new_id) = &renamed_to {
+        if !state
+            .keycloak()
+            .set_keycloak_client_id(realm.org_id, new_id, &client.client_id)
+            .await?
+        {
+            return Err(KcError::conflict(format!("Client {new_id} already exists")));
+        }
     }
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
@@ -995,17 +1014,6 @@ pub(super) async fn update(
         };
         if !same {
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
-        }
-    }
-    // Atomically claim the new clientId before applying any other mutations
-    // so a concurrent rename collision aborts cleanly with 409 Conflict.
-    if let Some(new_id) = &renamed_to {
-        if !state
-            .keycloak()
-            .set_keycloak_client_id(realm.org_id, new_id, &client.client_id)
-            .await?
-        {
-            return Err(KcError::conflict(format!("Client {new_id} already exists")));
         }
     }
     // Keycloak drops it when the field is not given; here only when told to,

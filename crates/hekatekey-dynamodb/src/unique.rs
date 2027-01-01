@@ -30,6 +30,11 @@ impl Unique<'_> {
         tx.put(table, item, Some(Expr::absent()))
     }
 
+    /// Assert in `tx` that nobody currently owns this unique value.
+    pub fn check_absent(&self, table: &Table, tx: &mut Tx) -> usize {
+        tx.check(table, self.key(), Expr::absent())
+    }
+
     /// Give the value up. The action's condition fails when `owner` does
     /// not have it.
     pub fn release(&self, table: &Table, tx: &mut Tx, owner: &str) -> usize {

@@ -163,29 +163,46 @@ async fn url_client_id_creation_tokens_and_atomic_rename_e2e() {
         .await;
     assert_eq!(reserved_rename.status, 409, "{}", reserved_rename.text);
 
-    // Renaming a built-in client (`realm-management`) is refused.
-    let rm_list = world
-        .admin(
-            Method::GET,
-            "/clients?clientId=realm-management",
-            Value::Null,
-        )
-        .await;
-    assert_eq!(rm_list.status, 200, "{}", rm_list.text);
-    let rm_uuid = rm_list.body[0]["id"].as_str().unwrap();
-    let rm_rename = world
+    // Renaming a regular client to any of the 6 stock built-in clients is also refused.
+    let stock_rename = world
         .admin(
             Method::PUT,
-            &format!("/clients/{rm_uuid}"),
-            json!({ "clientId": "renamed-rm" }),
+            &format!("/clients/{uuid}"),
+            json!({
+                "clientId": "account-console",
+                "redirectUris": [REDIRECT],
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": true
+            }),
         )
         .await;
-    assert!(
-        rm_rename.status == 400 || rm_rename.status == 403,
-        "built-in client rename must be refused: {} {}",
-        rm_rename.status,
-        rm_rename.text
-    );
+    assert_eq!(stock_rename.status, 409, "{}", stock_rename.text);
+
+    // Renaming a built-in client (`realm-management` or `account-console`) is refused.
+    for built_in_name in ["realm-management", "account-console"] {
+        let bi_list = world
+            .admin(
+                Method::GET,
+                &format!("/clients?clientId={built_in_name}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(bi_list.status, 200, "{built_in_name}: {}", bi_list.text);
+        let bi_uuid = bi_list.body[0]["id"].as_str().unwrap();
+        let bi_rename = world
+            .admin(
+                Method::PUT,
+                &format!("/clients/{bi_uuid}"),
+                json!({ "clientId": format!("renamed-{built_in_name}") }),
+            )
+            .await;
+        assert!(
+            bi_rename.status == 400 || bi_rename.status == 403,
+            "built-in client {built_in_name} rename must be refused: {} {}",
+            bi_rename.status,
+            bi_rename.text
+        );
+    }
 
     // 4. Atomic rename of our URL client to a new URL clientId succeeds,
     //    old clientId stops resolving, new clientId issues tokens, and old
@@ -251,6 +268,124 @@ async fn url_client_id_creation_tokens_and_atomic_rename_e2e() {
         )
         .await;
     assert_eq!(reclaimed.status, 201, "{}", reclaimed.text);
+
+    // 4. Service-account rename semantics: case-only rename does not self-collide,
+    //    renaming updates the service-account username and releases the old one,
+    //    and a 409 rename conflict leaves the existing client secret untouched.
+    let sa_orig_secret = "sa-original-secret-value-123456";
+    let sa_created = world
+        .admin(
+            Method::POST,
+            "/clients",
+            json!({
+                "clientId": "sa-app-old",
+                "redirectUris": [REDIRECT],
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": true,
+                "publicClient": false,
+                "secret": sa_orig_secret
+            }),
+        )
+        .await;
+    assert_eq!(sa_created.status, 201, "{}", sa_created.text);
+    let sa_id = sa_created
+        .header("location")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Case-only rename (`sa-app-old` -> `SA-APP-OLD`) succeeds with serviceAccountsEnabled=true.
+    let case_rename = world
+        .admin(
+            Method::PUT,
+            &format!("/clients/{sa_id}"),
+            json!({
+                "clientId": "SA-APP-OLD",
+                "redirectUris": [REDIRECT],
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": true,
+                "publicClient": false
+            }),
+        )
+        .await;
+    assert_eq!(case_rename.status, 204, "{}", case_rename.text);
+
+    // Conflicting rename carrying a new `secret` returns 409 and MUST NOT rotate the secret.
+    let conflict_with_secret = world
+        .admin(
+            Method::PUT,
+            &format!("/clients/{sa_id}"),
+            json!({
+                "clientId": new_url_id,
+                "redirectUris": [REDIRECT],
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": true,
+                "publicClient": false,
+                "secret": "must-never-be-persisted-secret"
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict_with_secret.status, 409,
+        "{}",
+        conflict_with_secret.text
+    );
+    let (still_ok, _, still_body) = post_form(
+        &world.app,
+        token_url,
+        &[
+            ("grant_type", "client_credentials"),
+            ("client_id", "SA-APP-OLD"),
+            ("client_secret", sa_orig_secret),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(still_ok, 200, "{still_body}");
+
+    // Renaming `SA-APP-OLD` -> `sa-app-new` updates the service account username to
+    // `service-account-sa-app-new` and frees `service-account-sa-app-old` for reuse.
+    let sa_rename = world
+        .admin(
+            Method::PUT,
+            &format!("/clients/{sa_id}"),
+            json!({
+                "clientId": "sa-app-new",
+                "redirectUris": [REDIRECT],
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": true,
+                "publicClient": false
+            }),
+        )
+        .await;
+    assert_eq!(sa_rename.status, 204, "{}", sa_rename.text);
+
+    let sa_user = world
+        .admin(
+            Method::GET,
+            &format!("/clients/{sa_id}/service-account-user"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(sa_user.status, 200, "{}", sa_user.text);
+    assert_eq!(sa_user.body["username"], "service-account-sa-app-new");
+
+    let reuse_sa_old = world
+        .admin(
+            Method::POST,
+            "/clients",
+            json!({
+                "clientId": "sa-app-old",
+                "redirectUris": [REDIRECT],
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": true,
+                "publicClient": false
+            }),
+        )
+        .await;
+    assert_eq!(reuse_sa_old.status, 201, "{}", reuse_sa_old.text);
 
     world.done().await;
 }
@@ -411,6 +546,47 @@ async fn put_user_enforces_declarative_user_profile_validators_e2e() {
     assert_eq!(shown.status, 200, "{}", shown.text);
     assert_eq!(shown.body["attributes"]["department"], json!(["sec"]));
     assert_eq!(shown.body["attributes"]["badge"], json!(["SE-404"]));
+
+    // Case-only username echo when `username` is read-only for admin:
+    // echoing an unchanged username (including uppercase variants) must succeed,
+    // while actually changing the username must fail with error-user-attribute-read-only.
+    let ro_up_cfg = json!({
+        "attributes": [
+            { "name": "username", "permissions": { "view": ["admin", "user"], "edit": ["user"] } },
+            { "name": "email", "permissions": { "view": ["admin", "user"], "edit": ["admin", "user"] }, "validations": { "email": {} } }
+        ]
+    });
+    let set_ro = world.admin(Method::PUT, "/users/profile", ro_up_cfg).await;
+    assert_eq!(set_ro.status, 200, "{}", set_ro.text);
+
+    let echo_upper = world
+        .admin(
+            Method::PUT,
+            &user_path,
+            json!({
+                "username": "CAROL",
+                "firstName": "Carol"
+            }),
+        )
+        .await;
+    assert_eq!(echo_upper.status, 204, "{}", echo_upper.text);
+
+    let mutate_ro_user = world
+        .admin(
+            Method::PUT,
+            &user_path,
+            json!({
+                "username": "bob",
+                "firstName": "Carol"
+            }),
+        )
+        .await;
+    assert_eq!(mutate_ro_user.status, 400, "{}", mutate_ro_user.text);
+    assert_eq!(mutate_ro_user.body["field"], "username");
+    assert_eq!(
+        mutate_ro_user.body["errorMessage"],
+        "error-user-attribute-read-only"
+    );
 
     world.done().await;
 }

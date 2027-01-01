@@ -508,7 +508,8 @@ pub(super) async fn hekatekey_client_id_in_tx(
 }
 
 /// Bind `keycloak_client_id` to `client_id` inside `tx`. Returns `false` if
-/// another client in `org_id` already holds that name.
+/// another client in `org_id` (including a SAML SP or unaliased OAuth client)
+/// already holds that name.
 pub(super) async fn set_keycloak_client_id_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
@@ -529,22 +530,23 @@ pub(super) async fn set_keycloak_client_id_in_tx(
         return Ok(true);
     }
     let org = org_id.to_string();
-    if keycloak_client_id != client_id {
-        let new_val = [org.as_str(), keycloak_client_id];
-        match name_value(&new_val).owner_in(tx).await? {
-            Some(owner) if owner != client_id => return Ok(false),
-            Some(_) => {}
-            None => {
-                if !name_value(&new_val).try_claim(tx, client_id).await? {
-                    return Ok(false);
-                }
+    let new_val = [org.as_str(), keycloak_client_id];
+    let new_name = name_value(&new_val);
+    match new_name.owner_in(tx).await? {
+        Some(owner) if owner != client_id => return Ok(false),
+        Some(_) => {}
+        None => {
+            if !new_name.try_claim(tx, client_id).await? {
+                return Ok(false);
             }
         }
     }
-    if let Some(old_name) = old {
-        if old_name != client_id {
-            let old_val = [org.as_str(), old_name.as_str()];
-            name_value(&old_val).release(tx, client_id).await?;
+    let previous = old.as_deref().unwrap_or(client_id);
+    if previous != keycloak_client_id {
+        let old_val = [org.as_str(), previous];
+        let old_name = name_value(&old_val);
+        if old_name.owner_in(tx).await?.as_deref() == Some(client_id) {
+            old_name.release(tx, client_id).await?;
         }
     }
     tx.update(
@@ -1365,24 +1367,24 @@ async fn ensure_roles_client(
         .ok_or_else(|| no_client(client_id))?;
     let old_name = client.opt_text("keycloak_client_id")?;
     if old_name.as_deref() != Some(name) {
-        if name != client_id {
-            let value = [org.as_str(), name];
-            match name_value(&value).owner_in(tx).await? {
-                Some(owner) if owner != client_id => {
-                    // Another client already owns this name (matches ON CONFLICT DO NOTHING);
-                    // never record `keycloak_client_id` without holding the Unique entry.
-                    return Ok(());
-                }
-                Some(_) => {}
-                None => {
-                    claim_or_race(&name_value(&value), tx, client_id).await?;
-                }
+        let value = [org.as_str(), name];
+        match name_value(&value).owner_in(tx).await? {
+            Some(owner) if owner != client_id => {
+                // Another client already owns this name (matches ON CONFLICT DO NOTHING);
+                // never record `keycloak_client_id` without holding the Unique entry.
+                return Ok(());
+            }
+            Some(_) => {}
+            None => {
+                claim_or_race(&name_value(&value), tx, client_id).await?;
             }
         }
-        if let Some(old_name) = old_name {
-            if old_name != client_id {
-                let old_val = [org.as_str(), old_name.as_str()];
-                name_value(&old_val).release(tx, client_id).await?;
+        let previous = old_name.as_deref().unwrap_or(client_id);
+        if previous != name {
+            let old_val = [org.as_str(), previous];
+            let prev_name = name_value(&old_val);
+            if prev_name.owner_in(tx).await?.as_deref() == Some(client_id) {
+                prev_name.release(tx, client_id).await?;
             }
         }
         tx.update(
@@ -1854,21 +1856,21 @@ impl KeycloakStore for FirestoreKeycloakStore {
                 return Ok(true);
             }
             let org = org_id.to_string();
-            if keycloak_client_id != client_id {
-                let new_val = [org.as_str(), keycloak_client_id];
-                let new_name = name_value(&new_val);
-                if let Some(owner) = new_name.owner_in(tx).await? {
-                    if owner != client_id {
-                        return Ok(false);
-                    }
-                } else {
-                    claim_or_race(&new_name, tx, client_id).await?;
+            let new_val = [org.as_str(), keycloak_client_id];
+            let new_name = name_value(&new_val);
+            if let Some(owner) = new_name.owner_in(tx).await? {
+                if owner != client_id {
+                    return Ok(false);
                 }
+            } else {
+                claim_or_race(&new_name, tx, client_id).await?;
             }
-            if let Some(old_name) = old {
-                if old_name != client_id {
-                    let old_val = [org.as_str(), old_name.as_str()];
-                    name_value(&old_val).release(tx, client_id).await?;
+            let previous = old.as_deref().unwrap_or(client_id);
+            if previous != keycloak_client_id {
+                let old_val = [org.as_str(), previous];
+                let old_name = name_value(&old_val);
+                if old_name.owner_in(tx).await?.as_deref() == Some(client_id) {
+                    old_name.release(tx, client_id).await?;
                 }
             }
             tx.update(
@@ -3771,12 +3773,36 @@ impl KeycloakStore for FirestoreKeycloakStore {
                 return Ok(());
             };
             let org_id = found.uuid("org_id")?;
+            let old_username = found.text("username")?;
             authorization_changed(tx, org_id).await?;
+            if old_username != account.username {
+                let org = org_id.to_string();
+                let owner = account.user_id.to_string();
+                let new_val = [org.as_str(), account.username.as_str()];
+                let new_unique = service_account_username_value(&new_val);
+                if let Some(existing) = new_unique.owner_in(tx).await? {
+                    if existing != owner {
+                        return Err(Error::Conflict(format!(
+                            "User {} already exists",
+                            account.username
+                        ))
+                        .into());
+                    }
+                } else {
+                    claim_or_race(&new_unique, tx, &owner).await?;
+                }
+                let old_val = [org.as_str(), old_username.as_str()];
+                let old_unique = service_account_username_value(&old_val);
+                if old_unique.owner_in(tx).await?.as_deref() == Some(owner.as_str()) {
+                    old_unique.release(tx, &owner).await?;
+                }
+            }
             tx.update(
                 SERVICE_ACCOUNTS,
                 uuid(account.user_id),
                 doc! {
                     "$set": {
+                        "username": &account.username,
                         "enabled": account.enabled,
                         "first_name": &account.first_name,
                         "last_name": &account.last_name,

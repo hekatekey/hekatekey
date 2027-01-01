@@ -43,7 +43,7 @@ pub(crate) async fn client(stores: &Stores, org_id: Uuid) -> String {
     client_with_id(stores, org_id, generate_client_id()).await
 }
 
-async fn client_with_id(stores: &Stores, org_id: Uuid, client_id: String) -> String {
+pub(crate) async fn client_with_id(stores: &Stores, org_id: Uuid, client_id: String) -> String {
     let new = NewOAuthClient {
         client_id,
         org_id,
@@ -726,4 +726,132 @@ pub async fn a_group_moves_within_its_realm_without_cycles(stores: &Stores) {
     store.move_group(acme, child, None).await.unwrap();
     let top = stores.groups.get_group(acme, child).await.unwrap();
     assert_eq!(top.parent_group_id, None);
+}
+
+/// `set_keycloak_client_id` enforces realm-wide uniqueness across aliases,
+/// non-aliased internal OAuth `client_id`s, and renames back to a client's own
+/// internal `client_id`, and `update_service_account` atomically renames the
+/// service account's username.
+pub async fn client_id_rename_checks_alias_and_unaliased_conflicts(stores: &Stores) {
+    let store = keycloak(stores);
+    let acme = org(stores, "Acme").await;
+
+    // 1. Alias conflict & non-aliased internal client_id conflict.
+    let raw_unaliased = client_with_id(stores, acme, "raw-unaliased".into()).await;
+    let client_a = client_with_id(stores, acme, "reclaim-me".into()).await;
+    let client_b = client(stores, acme).await;
+
+    // Client A renames away from its internal `client_id` ("reclaim-me") to a URL alias.
+    let url_a = "https://moved-a.example.test/app";
+    assert!(store
+        .set_keycloak_client_id(acme, url_a, &client_a)
+        .await
+        .unwrap());
+
+    // Client B cannot steal Client A's active alias.
+    assert!(!store
+        .set_keycloak_client_id(acme, url_a, &client_b)
+        .await
+        .unwrap());
+    assert_eq!(
+        store.keycloak_client_id(acme, &client_b).await.unwrap(),
+        None
+    );
+
+    // Client A cannot collide with an unaliased OAuth client's internal `client_id`.
+    assert!(!store
+        .set_keycloak_client_id(acme, &raw_unaliased, &client_a)
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .keycloak_client_id(acme, &client_a)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url_a)
+    );
+
+    // 2. Client B claims the freed "reclaim-me" name; Client A MUST NOT be able
+    // to rename back to its own internal `client_id` while Client B holds it.
+    assert!(store
+        .set_keycloak_client_id(acme, "reclaim-me", &client_b)
+        .await
+        .unwrap());
+    assert!(!store
+        .set_keycloak_client_id(acme, "reclaim-me", &client_a)
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .keycloak_client_id(acme, &client_a)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url_a)
+    );
+    assert_eq!(
+        store
+            .hekatekey_client_id(acme, "reclaim-me")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(client_b.as_str())
+    );
+
+    // Once Client B moves away, Client A can rename back to "reclaim-me".
+    assert!(store
+        .set_keycloak_client_id(acme, "moved-b", &client_b)
+        .await
+        .unwrap());
+    assert!(store
+        .set_keycloak_client_id(acme, "reclaim-me", &client_a)
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .hekatekey_client_id(acme, "reclaim-me")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(client_a.as_str())
+    );
+
+    // 3. Service account username rename releases the old username and prevents duplicates.
+    let mut sa_a = account(&client_a, "service-account-reclaim-me");
+    let sa_b = account(&client_b, "service-account-moved-b");
+    assert!(store.create_service_account(acme, &sa_a).await.unwrap());
+    assert!(store.create_service_account(acme, &sa_b).await.unwrap());
+
+    // Renaming to another service account's username fails cleanly.
+    let mut clash = sa_a.clone();
+    clash.username = "service-account-moved-b".into();
+    assert!(store.update_service_account(&clash).await.is_err());
+
+    // Renaming to a free username succeeds and frees the old username for reuse.
+    sa_a.username = "service-account-renamed-a".into();
+    store.update_service_account(&sa_a).await.unwrap();
+    assert_eq!(
+        store
+            .client_service_account(&client_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .username,
+        "service-account-renamed-a"
+    );
+    let client_c = client(stores, acme).await;
+    let sa_c = account(&client_c, "service-account-reclaim-me");
+    assert!(store.create_service_account(acme, &sa_c).await.unwrap());
+
+    // Deleting a renamed client succeeds cleanly without touching another client's name.
+    assert!(stores.oauth_clients.delete(&client_b).await.unwrap());
+    assert_eq!(
+        store
+            .hekatekey_client_id(acme, "reclaim-me")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(client_a.as_str())
+    );
 }

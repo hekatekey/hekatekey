@@ -434,6 +434,7 @@ macro_rules! keycloak_contract {
             keycloak::a_group_keeps_its_attributes_in_its_realm,
             keycloak::a_group_keeps_its_description_in_its_realm,
             keycloak::a_group_moves_within_its_realm_without_cycles,
+            keycloak::client_id_rename_checks_alias_and_unaliased_conflicts,
         }
     };
 }
