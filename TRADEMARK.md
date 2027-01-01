@@ -29,6 +29,10 @@ Without prior written authorization from HekateKey (`admin@hekatekey.dev`), you 
 - Distribute modified forks of the software under the HekateKey name or logos — forks must remove or replace the HekateKey branding.
 - Use HekateKey trademarks in paid search advertising, merchandise, or sponsorships in a way that suggests official sponsorship or affiliation.
 
+## Third-Party Trademarks
+
+*Keycloak® is a registered trademark of the Linux Foundation / CNCF. All other product names, logos, and trademarks are the property of their respective owners. HekateKey is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Keycloak project or the Linux Foundation.*
+
 ## Questions & Licensing
 
 For press inquiries, co-marketing, or trademark permissions, contact **`admin@hekatekey.dev`**.

@@ -47,8 +47,11 @@ jobs:
         run: |
           node --check crates/hekatekey-server/static/console/console.js
           node --check docs/site-state.js
+          node --check docs/site-ui.js
           node --check docs/i18n.js
+          node --check docs/docs-i18n.js
           node --check docs/hekatekey-architecture.js
+          node --check docs/keycloak-parity.js
 
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -71,6 +74,8 @@ jobs:
         run: |
           test -f docs/index.html
           test -f docs/docs.html
+          test -f docs/keycloak-parity.html
+          test -f docs/keycloak-parity.js
           test -f docs/token-check.html
           test -f docs/architecture.html
           test -f docs/site-state.js
@@ -82,6 +87,8 @@ jobs:
           test -f docs/robots.txt
           test -f docs/sitemap.xml
           test -f docs/llms.txt
+          cargo test --quiet --manifest-path tools/parity-page/Cargo.toml
+          cargo run --quiet --manifest-path tools/parity-page/Cargo.toml -- --check
 
   rust-test-backends:
     name: Rust tests (core & storage backends)

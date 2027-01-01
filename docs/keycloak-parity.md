@@ -128,6 +128,10 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | FAPI-CIBA | | `implemented` | `discovery.rs:296-318` | — | — | — |
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
-| UMA 2.0 Grant / Federated Authorization | | `missing` | Resource servers, policies and their evaluation exist for administrators only; no grant, ticket or Protection API | — | P1 (Keycloak Authorization Services users) | XL |
+| UMA 2.0 Grant / Federated Authorization | | `partial` (Protection API `/resource_set` & `/permission`, `uma-ticket` RPT/PCT/claim_token/`submit_request`, Bearer grant, resource/scope/policy evaluation; missing `/authz/protection/uma-policy`, `/authz/protection/permission/ticket`, and `token_type_hint=requesting_party_token` introspection) | `keycloak_uma_e2e`; `keycloak_uma_full_e2e` | — | P1 | M |
 | SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_clients_e2e`, `saml_logout_e2e`, `saml_providers_e2e`, `saml_signing_key_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |
+
+## Third-Party Trademarks
+
+*Keycloak® is a registered trademark of the Linux Foundation / CNCF. All other product names, logos, and trademarks are the property of their respective owners. HekateKey is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Keycloak project or the Linux Foundation.*

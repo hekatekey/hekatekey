@@ -9,7 +9,8 @@
 - Integration & Deployment Guide: https://hekatekey.dev/integration.md
 - MCP Server (`hekatekey mcp`): https://hekatekey.dev/mcp.md
 - Benchmarks vs Keycloak 26.8.4: https://hekatekey.dev/performance.md
-- Keycloak 26.8.4 Parity Matrix: https://hekatekey.dev/keycloak-parity.md
+- Keycloak 26.8.4 Parity Matrix (Interactive): https://hekatekey.dev/keycloak-parity.html
+- Keycloak 26.8.4 Parity Matrix (Markdown): https://hekatekey.dev/keycloak-parity.md
 - Brand & Media Kit: https://hekatekey.dev/brand.html
 - Live WebCrypto Verifier: https://hekatekey.dev/token-check.html
 - OpenAPI 3.1: https://hekatekey.dev/openapi.json
