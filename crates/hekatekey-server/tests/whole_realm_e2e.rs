@@ -322,7 +322,7 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         (400, "clients till: Invalid protocol mapper", |realm| {
             client(realm, "till")["protocolMappers"] = json!([{ "name": "x" }]);
         }),
-        (501, "authenticationFlows: browser", |realm| {
+        (400, "authenticationFlows browser", |realm| {
             let flows = realm["authenticationFlows"].as_array_mut().unwrap();
             let browser = flows.iter_mut().find(|flow| flow["alias"] == "browser");
             browser.unwrap()["authenticationExecutions"][0]["requirement"] = json!("DISABLED");

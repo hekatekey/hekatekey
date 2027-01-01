@@ -65,7 +65,7 @@ pub(crate) async fn seed(pool: &PgPool, org_id: Uuid) -> Result<(), Error> {
     tx.commit().await.map_err(db_err)
 }
 
-async fn seed_in(connection: &mut PgConnection, org_id: Uuid) -> Result<(), Error> {
+pub(crate) async fn seed_in(connection: &mut PgConnection, org_id: Uuid) -> Result<(), Error> {
     let slug: Option<Option<String>> =
         sqlx::query_scalar("SELECT slug FROM hekatekey_organizations WHERE org_id = $1")
             .bind(org_id)

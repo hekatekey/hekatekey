@@ -100,6 +100,7 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
         name: realm_name(org.org_id, org.slug.clone()),
     };
     realm["defaultRole"] = default_role(state, &of).await?;
+    realm["defaultGroups"] = json!(super::groups::default_group_paths(state, org.org_id).await?);
     Ok(realm)
 }
 
@@ -795,6 +796,32 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
     if let Some(texts) = body.get("localizationTexts") {
         super::localization::validate_realm_field(texts)?;
     }
+    for list_field in ["eventsListeners", "enabledEventTypes"] {
+        if let Some(val) = body.get(list_field).filter(|v| !v.is_null()) {
+            let valid = val.as_array().is_some_and(|arr| {
+                arr.len() <= 128
+                    && arr.iter().all(|item| {
+                        item.as_str().is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && s.len() <= 255
+                                && !s.chars().any(char::is_control)
+                        })
+                    })
+            });
+            if !valid {
+                return Err(KcError::bad_request(format!(
+                    "{list_field}: must be an array of valid strings"
+                )));
+            }
+        }
+    }
+    if let Some(exp) = body.get("eventsExpiration").filter(|v| !v.is_null()) {
+        if exp.as_i64().is_none_or(|n| n < 0) {
+            return Err(KcError::bad_request(
+                "eventsExpiration: must be a non-negative integer",
+            ));
+        }
+    }
     match keycloak_realm::realm_refused(body) {
         Some(reason) => Err(KcError::bad_request(reason)),
         None => Ok(()),
@@ -858,7 +885,7 @@ pub(super) async fn create(
     let settings = changed_settings(&admin, &own, &deployment, &body)?;
     let in_force = settings.apply(&deployment);
     let org_id = Uuid::now_v7();
-    let (plan, organizations, left_out) =
+    let (plan, organizations, auth_flows, left_out) =
         contents::plan(&state, &admin, (org_id, &name), &in_force, &body).await?;
 
     let mail = mail::change(&body, None).map_err(KcError::bad_request)?;
@@ -875,6 +902,7 @@ pub(super) async fn create(
         document[hekatekey_identity::idp_mapper::REALM_DOC_FIELD] =
             Value::Array(plan.identity_provider_mappers.clone());
     }
+    auth_flows.apply_to_document(&mut document);
     let plan = ImportPlan {
         display_name: display_name.clone(),
         ..plan
@@ -1081,6 +1109,12 @@ pub(super) async fn update(
     let told = mail.as_ref().map(mail::Change::told).unwrap_or_default();
     // What can fail comes before anything is changed.
     super::authentication_flows::check_flow_bindings(&state, &admin, realm.org_id, &body).await?;
+    let next_default_groups = match body.get("defaultGroups").filter(|v| !v.is_null()) {
+        Some(raw) => {
+            Some(super::groups::validate_default_group_paths(&state, &admin, &realm, raw).await?)
+        }
+        None => None,
+    };
     let mail = mail
         .map(|mail| mail.seal(&state, realm.org_id))
         .transpose()?;
@@ -1125,6 +1159,9 @@ pub(super) async fn update(
         }
     }
     keep_fields(&state, realm.org_id, &body).await?;
+    if let Some(ids) = next_default_groups {
+        super::groups::store_default_group_ids(&state, realm.org_id, ids).await?;
+    }
     let after = representation(&state, &load(&state, realm.org_id).await?).await?;
     let mut changes: Vec<&String> = after
         .as_object()

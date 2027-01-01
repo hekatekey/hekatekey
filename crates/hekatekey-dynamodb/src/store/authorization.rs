@@ -154,6 +154,19 @@ fn consent_from(item: &Item) -> Result<ConsentGrant, Error> {
     })
 }
 
+impl DynamoAuthorizationStore {
+    /// Snapshot a user's existing consent item for rollback during realm import.
+    pub(crate) async fn snapshot_consent(
+        &self,
+        user_id: Uuid,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<Item>, Error> {
+        let key = consent_key(user_id, org_id, &hashed(&[client_id]));
+        self.table.get(key).await
+    }
+}
+
 #[async_trait]
 impl ConsentStore for DynamoAuthorizationStore {
     async fn get_consent(

@@ -419,6 +419,22 @@ pub(crate) async fn resolve(
     if allowed.is_err() && resolved.provisioned {
         undo_provisioned(state, ctx, org_id, resolved.user_id).await?;
     }
+    if allowed.is_ok() && resolved.provisioned {
+        if let Err(e) = crate::keycloak::admin::groups::enroll_in_default_groups(
+            state,
+            org_id,
+            resolved.user_id,
+        )
+        .await
+        {
+            tracing::error!(
+                %org_id,
+                user_id = %resolved.user_id,
+                error = %e,
+                "enrolling broker-provisioned user in default groups"
+            );
+        }
+    }
     allowed.map(|()| resolved)
 }
 

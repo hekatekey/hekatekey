@@ -9,6 +9,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use futures_util::{stream, FutureExt, StreamExt, TryStreamExt};
+use hekatekey_identity::keycloak_auth_flows::ImportedFlows;
 use hekatekey_identity::keycloak_contents::partial::{read_partial, Known, Partial};
 use hekatekey_identity::keycloak_contents::{
     self, without_values, Contents, LeftOut, NewClient, NewOrganization, NewUser, Refused, Rules,
@@ -112,14 +113,15 @@ async fn read<T: Send + 'static>(
 }
 
 /// The plan for the new realm `org_id`, whose settings will be `settings`,
-/// its imported Keycloak organizations, and what of `body` it leaves out.
+/// its imported Keycloak organizations, normalized authentication flows, and
+/// what of `body` it leaves out.
 pub(super) async fn plan(
     state: &HekatekeyState,
     admin: &Admin,
     (org_id, name): (Uuid, &str),
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
-) -> KcResult<(ImportPlan, Vec<NewOrganization>, LeftOut)> {
+) -> KcResult<(ImportPlan, Vec<NewOrganization>, ImportedFlows, LeftOut)> {
     totp_seeds(state)?;
     let whole = body.clone();
     in_time(async {
@@ -130,9 +132,10 @@ pub(super) async fn plan(
         let left_out = std::mem::take(&mut contents.left_out);
         let scopes = std::mem::take(&mut contents.scopes);
         let organizations = std::mem::take(&mut contents.organizations);
+        let auth_flows = std::mem::take(&mut contents.authentication_flows);
         let mut plan = made(state, admin, (org_id, name), settings, contents).await?;
         plan.scopes = Some(scopes);
-        Ok((plan, organizations, left_out))
+        Ok((plan, organizations, auth_flows, left_out))
     })
     .await
 }
@@ -193,7 +196,9 @@ async fn made(
         realm: name.to_string(),
         slug: name.to_string(),
         roles: contents.roles,
+        default_role_composites: contents.default_role_composites,
         groups: contents.groups,
+        default_groups: contents.default_groups,
         clients,
         saml_clients: contents.saml_clients,
         users,

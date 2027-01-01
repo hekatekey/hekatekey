@@ -992,6 +992,20 @@ async fn change_mappings(
     let roles = resolve(state, realm, Some(container), body).await?;
     check_roles(state, admin, realm, &roles).await?;
     let (built_in, stored) = split(roles);
+    if add {
+        if let RoleHolder::Group(group_id) = holder {
+            if !stored.is_empty() {
+                let added_ids: Vec<Uuid> = stored.iter().map(|r| r.role_id).collect();
+                let added_grants = closure(state, realm.org_id, &added_ids).await?;
+                if !AdminRoles::among(realm.org_id, &added_grants).is_empty()
+                    && super::groups::subtree_contains_default_group(state, realm.org_id, group_id)
+                        .await?
+                {
+                    admin.check_vouching()?;
+                }
+            }
+        }
+    }
     if !built_in.is_empty() {
         let user_id = match holder {
             RoleHolder::User(user_id) => user_id,
@@ -1705,6 +1719,33 @@ async fn change_composites(
     let roles = resolve(state, realm, None, body).await?;
     check_roles(state, admin, realm, &roles).await?;
     if add {
+        let added_ids: Vec<Uuid> = roles
+            .iter()
+            .filter_map(|r| match r {
+                AnyRole::Stored(s) => Some(s.role_id),
+                AnyRole::BuiltIn(_) => None,
+            })
+            .collect();
+        if !added_ids.is_empty() {
+            let added_grants = closure(state, realm.org_id, &added_ids).await?;
+            if !AdminRoles::among(realm.org_id, &added_grants).is_empty() {
+                let mut protected_roots = vec![default_role_id(realm.org_id)];
+                for dg in super::groups::default_group_ids(state, realm.org_id).await? {
+                    for gid in group_chain(state, realm.org_id, dg).await? {
+                        protected_roots.extend(
+                            direct(state, realm.org_id, RoleHolder::Group(gid))
+                                .await?
+                                .into_iter()
+                                .map(|r| r.role_id),
+                        );
+                    }
+                }
+                let protected = closure(state, realm.org_id, &protected_roots).await?;
+                if protected.contains(&row.role_id) {
+                    admin.check_vouching()?;
+                }
+            }
+        }
         add_composites(state, realm, row.role_id, &roles).await?;
     } else {
         remove_composites(state, row.role_id, &roles).await?;

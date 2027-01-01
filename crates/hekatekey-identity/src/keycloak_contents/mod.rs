@@ -33,16 +33,18 @@ use zeroize::Zeroizing;
 
 use crate::client_scope;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_auth_flows::{self, ImportedFlows};
+use crate::keycloak_default_roles::{OFFLINE_ACCESS, UMA_AUTHORIZATION};
 use crate::keycloak_import::{
-    PlannedGroup, PlannedRole, PlannedSamlClient, PlannedScopeMapping, PlannedServiceAccount,
-    PlannedUser,
+    PlannedDefaultRoleComposites, PlannedGroup, PlannedRole, PlannedSamlClient,
+    PlannedScopeMapping, PlannedServiceAccount, PlannedUser,
 };
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::{self, ClientParts};
 use crate::keycloak_representation::{
     flag, mapper, profile, scope, string, type_fields, Kind, Refusal,
 };
-use crate::keycloak_storage::service_account_username;
+use crate::keycloak_storage::{service_account_username, MAX_DEFAULT_GROUPS};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::oauth_client::{validate_metadata, ClientMetadata, RegistrationPolicy};
 use crate::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
@@ -112,7 +114,9 @@ pub struct NewProvider {
 pub struct Contents {
     pub scopes: Vec<NewScope>,
     pub roles: Vec<PlannedRole>,
+    pub default_role_composites: PlannedDefaultRoleComposites,
     pub groups: Vec<PlannedGroup>,
+    pub default_groups: Vec<String>,
     pub clients: Vec<NewClient>,
     pub saml_clients: Vec<PlannedSamlClient>,
     pub users: Vec<NewUser>,
@@ -122,6 +126,8 @@ pub struct Contents {
     pub organizations: Vec<NewOrganization>,
     /// Normalized identity provider mapper records stored under `_hkIdpMappers`.
     pub identity_provider_mappers: Vec<Value>,
+    /// Validated custom authentication flows, authenticator configs, and flow bindings.
+    pub authentication_flows: ImportedFlows,
     /// The configuration of its user profile, when it is not Keycloak's.
     pub user_profile: Option<Value>,
     pub left_out: LeftOut,
@@ -251,6 +257,8 @@ struct Reader<'a> {
     /// Where what others name is in `contents`.
     scopes: BTreeMap<String, usize>,
     clients: BTreeSet<String>,
+    /// OIDC clients (existing or being created) eligible for OAuth consent grants.
+    oidc_clients: BTreeSet<String>,
     /// The clients with a service account.
     accounts: BTreeSet<String>,
     roles: BTreeMap<roles::RoleKey, usize>,
@@ -276,10 +284,13 @@ pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Ref
     let body = counted_and_typed(body)?;
     let mut reader = Reader::new(&body, rules, Refused::default());
     reader.realm();
+    reader.authentication_flows();
     reader.scopes();
     reader.clients();
     reader.roles();
+    reader.default_role();
     reader.groups();
+    reader.default_groups();
     reader.identity_providers();
     reader.identity_provider_mappers();
     reader.users();
@@ -359,6 +370,7 @@ impl<'a> Reader<'a> {
             refused,
             scopes: BTreeMap::new(),
             clients: BTreeSet::new(),
+            oidc_clients: BTreeSet::new(),
             accounts: BTreeSet::new(),
             roles: BTreeMap::new(),
             known_roles: BTreeSet::new(),
@@ -485,6 +497,207 @@ impl Reader<'_> {
             } else {
                 refused.unsupported("components", &format!("providers of {kind}"));
             }
+        }
+    }
+
+    fn authentication_flows(&mut self) {
+        let has_any = self
+            .body
+            .get(keycloak_auth_flows::FIELD)
+            .is_some_and(not_supported::holds)
+            || self
+                .body
+                .get(keycloak_auth_flows::CONFIG_FIELD)
+                .is_some_and(not_supported::holds)
+            || keycloak_auth_flows::FLOW_BINDING_DEFAULTS
+                .iter()
+                .any(|(b, _)| self.body.get(*b).is_some_and(|v| !v.is_null()));
+        if !has_any {
+            return;
+        }
+        match keycloak_auth_flows::plan_imported_flows(
+            self.rules.realm,
+            self.body,
+            |_alias, flow| self.stock.is_stock_item(keycloak_auth_flows::FIELD, flow),
+            |_alias, cfg| {
+                self.stock
+                    .is_stock_item(keycloak_auth_flows::CONFIG_FIELD, cfg)
+            },
+        ) {
+            Ok(imported) => {
+                if imported.flows.is_empty()
+                    && self
+                        .body
+                        .get(keycloak_auth_flows::FIELD)
+                        .is_some_and(not_supported::holds)
+                {
+                    self.left_out(keycloak_auth_flows::FIELD);
+                }
+                if imported.configs.is_empty()
+                    && self
+                        .body
+                        .get(keycloak_auth_flows::CONFIG_FIELD)
+                        .is_some_and(not_supported::holds)
+                {
+                    self.left_out(keycloak_auth_flows::CONFIG_FIELD);
+                }
+                self.contents.authentication_flows = imported;
+            }
+            Err(errs) => {
+                for err in errs {
+                    self.refused.invalid("authenticationFlows", &err);
+                }
+            }
+        }
+    }
+
+    fn default_groups(&mut self) {
+        let raw = self.names("realm", self.body, "defaultGroups");
+        if raw.is_empty() {
+            return;
+        }
+        let mut out = Vec::new();
+        for given in raw {
+            if given.is_empty() {
+                self.refused
+                    .invalid("defaultGroups", "group path must not be empty");
+                continue;
+            }
+            let path = format!("/{}", given.trim_start_matches('/'));
+            if !self.groups.contains(&path) {
+                self.refused
+                    .invalid("defaultGroups", "no such group in the representation");
+                continue;
+            }
+            if !out.contains(&path) {
+                if out.len() >= MAX_DEFAULT_GROUPS {
+                    self.refused.invalid(
+                        "defaultGroups",
+                        &format!("at most {MAX_DEFAULT_GROUPS} default groups per realm"),
+                    );
+                    break;
+                }
+                out.push(path);
+            }
+        }
+        self.contents.default_groups = out;
+    }
+
+    fn default_role(&mut self) {
+        let Some(raw) = self.body.get("defaultRole").filter(|v| !v.is_null()) else {
+            return;
+        };
+        let Some(obj) = raw.as_object() else {
+            self.refused.invalid("defaultRole", "an object");
+            return;
+        };
+        let Some(composites) = obj.get("composites").filter(|v| !v.is_null()) else {
+            self.left_out("defaultRole");
+            return;
+        };
+        let Some(comp_obj) = composites.as_object() else {
+            self.refused
+                .invalid("defaultRole", "composites must be an object");
+            return;
+        };
+        let default_name = format!("default-roles-{}", self.rules.realm.to_lowercase());
+        if let Some(realm_roles) = comp_obj.get("realm").filter(|v| !v.is_null()) {
+            let Some(arr) = realm_roles.as_array() else {
+                self.refused
+                    .invalid("defaultRole", "composites.realm must be a list of names");
+                return;
+            };
+            for val in arr {
+                let Some(name) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    self.refused
+                        .invalid("defaultRole", "composites.realm must be a list of names");
+                    continue;
+                };
+                if name == OFFLINE_ACCESS
+                    || name == UMA_AUTHORIZATION
+                    || name.eq_ignore_ascii_case(&default_name)
+                {
+                    continue;
+                }
+                let key = (None, name.to_string());
+                if !self.roles.contains_key(&key) && !self.known_roles.contains(&key) {
+                    self.refused.invalid(
+                        "defaultRole",
+                        &format!("no realm role {name} in the representation"),
+                    );
+                    continue;
+                }
+                if !self
+                    .contents
+                    .default_role_composites
+                    .realm
+                    .iter()
+                    .any(|r| r == name)
+                {
+                    self.contents
+                        .default_role_composites
+                        .realm
+                        .push(name.to_string());
+                }
+            }
+        }
+        if let Some(client_map) = comp_obj.get("client").filter(|v| !v.is_null()) {
+            let Some(map) = client_map.as_object() else {
+                self.refused
+                    .invalid("defaultRole", "composites.client must be an object");
+                return;
+            };
+            for (cid, roles_val) in map {
+                let Some(arr) = roles_val.as_array() else {
+                    self.refused.invalid(
+                        "defaultRole",
+                        &format!("composites.client.{cid} must be a list of names"),
+                    );
+                    continue;
+                };
+                if cid == "account" {
+                    continue;
+                }
+                if cid == REALM_MANAGEMENT {
+                    if !arr.is_empty() {
+                        self.refused.invalid(
+                            "defaultRole",
+                            "realm-management roles cannot be added to defaultRole composites",
+                        );
+                    }
+                    continue;
+                }
+                let mut valid = Vec::new();
+                for val in arr {
+                    let Some(name) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        self.refused.invalid(
+                            "defaultRole",
+                            &format!("composites.client.{cid} must be a list of names"),
+                        );
+                        continue;
+                    };
+                    let key = (Some(cid.clone()), name.to_string());
+                    if !self.roles.contains_key(&key) && !self.known_roles.contains(&key) {
+                        self.refused.invalid(
+                            "defaultRole",
+                            &format!("no role {name} of client {cid} in the representation"),
+                        );
+                        continue;
+                    }
+                    if !valid.iter().any(|r| r == name) {
+                        valid.push(name.to_string());
+                    }
+                }
+                if !valid.is_empty() {
+                    self.contents
+                        .default_role_composites
+                        .client
+                        .insert(cid.clone(), valid);
+                }
+            }
+        }
+        if self.contents.default_role_composites.is_empty() {
+            self.left_out("defaultRole");
         }
     }
 
@@ -787,6 +1000,7 @@ impl Reader<'_> {
             ScopeNames { default, optional }
         });
         self.clients.insert(id.to_string());
+        self.oidc_clients.insert(id.to_string());
         if users::has_service_account(&parts) {
             self.accounts.insert(id.to_string());
         }

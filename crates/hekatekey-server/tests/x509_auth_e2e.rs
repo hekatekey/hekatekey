@@ -2486,3 +2486,409 @@ async fn x509_passkey_subflow_alternative_shadowing_and_conditional_hardening() 
 
     realm.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x509_required_multi_factor_subflows_fail_closed_across_write_bind_import_and_runtime() {
+    let ca = TestCa::new("Multi-Factor X509 CA", "Acme");
+    let Some(realm) = X509Realm::new("x509_mf_subflows", "mf", mtls_settings(&ca, true)).await
+    else {
+        return;
+    };
+
+    realm.create_user("hank@mf.test", "hank", Value::Null).await;
+    let secret = "test-mf-x509-secret";
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "mf-app",
+                "secret": secret,
+                "publicClient": false,
+                "standardFlowEnabled": true,
+                "directAccessGrantsEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    let mut hank_spec = CertSpec::standard("Hank");
+    hank_spec.subject_email = Some("hank@mf.test");
+    let hank_cert = ca.issue(hank_spec);
+    let org_id = uuid::Uuid::parse_str(&realm.owner.org).unwrap();
+    let auth_req = Authorize::new("mf-app", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/mf"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+
+    // ── Case 1: X.509 REQUIRED + subflow REQUIRED [password ALTERNATIVE, passkey ALTERNATIVE]
+    // (1a) Write-time Admin API rejection
+    let create_root = realm
+        .admin(
+            "POST",
+            "/authentication/flows",
+            json!({ "alias": "mf-case1", "providerId": "basic-flow", "topLevel": true }),
+        )
+        .await;
+    assert_eq!(create_root.status, 201, "{}", create_root.text);
+    let add_x509 = realm
+        .admin(
+            "POST",
+            "/authentication/flows/mf-case1/executions/execution",
+            json!({ "provider": "auth-x509-client-username-form" }),
+        )
+        .await;
+    assert_eq!(add_x509.status, 201, "{}", add_x509.text);
+    let add_sub = realm
+        .admin(
+            "POST",
+            "/authentication/flows/mf-case1/executions/flow",
+            json!({ "alias": "mf-case1-sub", "type": "basic-flow", "provider": "basic-flow" }),
+        )
+        .await;
+    assert_eq!(add_sub.status, 201, "{}", add_sub.text);
+    let add_pwd = realm
+        .admin(
+            "POST",
+            "/authentication/flows/mf-case1-sub/executions/execution",
+            json!({ "provider": "auth-username-password-form" }),
+        )
+        .await;
+    assert_eq!(add_pwd.status, 201, "{}", add_pwd.text);
+    let add_pk = realm
+        .admin(
+            "POST",
+            "/authentication/flows/mf-case1-sub/executions/execution",
+            json!({ "provider": "webauthn-authenticator-passwordless" }),
+        )
+        .await;
+    assert_eq!(add_pk.status, 201, "{}", add_pk.text);
+
+    // Promote subflow executions to ALTERNATIVE (still safe while parent subflow is DISABLED).
+    let sub_execs = realm
+        .admin(
+            "GET",
+            "/authentication/flows/mf-case1-sub/executions",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(sub_execs.status, 200);
+    for exec in sub_execs.body.as_array().unwrap() {
+        let mut updated = exec.clone();
+        updated["requirement"] = json!("ALTERNATIVE");
+        let r = realm
+            .admin(
+                "PUT",
+                "/authentication/flows/mf-case1-sub/executions",
+                updated,
+            )
+            .await;
+        assert_eq!(r.status, 204, "{}", r.text);
+    }
+    // Promote X.509 to REQUIRED -> OK while subflow is still DISABLED.
+    let root_execs = realm
+        .admin(
+            "GET",
+            "/authentication/flows/mf-case1/executions",
+            Value::Null,
+        )
+        .await;
+    let x509_exec = root_execs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["providerId"] == "auth-x509-client-username-form")
+        .unwrap()
+        .clone();
+    let mut x509_req = x509_exec;
+    x509_req["requirement"] = json!("REQUIRED");
+    let r = realm
+        .admin("PUT", "/authentication/flows/mf-case1/executions", x509_req)
+        .await;
+    assert_eq!(r.status, 204, "{}", r.text);
+    // Promoting subflow to REQUIRED MUST fail with 400!
+    let sub_ref = root_execs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["displayName"] == "mf-case1-sub")
+        .unwrap()
+        .clone();
+    let mut sub_req = sub_ref;
+    sub_req["requirement"] = json!("REQUIRED");
+    let reject_write1 = realm
+        .admin("PUT", "/authentication/flows/mf-case1/executions", sub_req)
+        .await;
+    assert_eq!(reject_write1.status, 400, "{}", reject_write1.text);
+
+    // (1b) Realm import rejection
+    let import_case1 = realm
+        .admin_root(
+            "POST",
+            "/admin/realms",
+            json!({
+                "realm": "mf-import-case1",
+                "enabled": true,
+                "browserFlow": "mf-case1",
+                "authenticationFlows": [
+                    {
+                        "alias": "mf-case1",
+                        "providerId": "basic-flow",
+                        "topLevel": true,
+                        "authenticationExecutions": [
+                            { "authenticator": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "authenticatorFlow": true, "flowAlias": "mf-case1-sub", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "alias": "mf-case1-sub",
+                        "providerId": "basic-flow",
+                        "topLevel": false,
+                        "authenticationExecutions": [
+                            { "authenticator": "auth-username-password-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "authenticator": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(import_case1.status, 400, "{}", import_case1.text);
+
+    // (1c) Bind & runtime browser rejection (even if injected directly into storage)
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "mf1-root",
+                        "alias": "mf1-stored",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "s1", "authenticatorFlow": true, "flowId": "mf1-sub", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "id": "mf1-sub",
+                        "alias": "mf1-sub",
+                        "topLevel": false,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "p1", "providerId": "auth-username-password-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "id": "pk1", "providerId": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("mf1-stored"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let bind1 = realm
+        .admin("PUT", "", json!({ "browserFlow": "mf1-stored" }))
+        .await;
+    assert_eq!(bind1.status, 400, "{}", bind1.text);
+    let rt1 = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&hank_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(rt1.param("code").is_none());
+    assert_eq!(rt1.page().status, 400);
+
+    // ── Case 2: Direct grant X.509 REQUIRED + subflow REQUIRED [password ALTERNATIVE, direct-grant-validate-otp ALTERNATIVE]
+    let import_case2 = realm
+        .admin_root(
+            "POST",
+            "/admin/realms",
+            json!({
+                "realm": "mf-import-case2",
+                "enabled": true,
+                "directGrantFlow": "mf-case2",
+                "authenticationFlows": [
+                    {
+                        "alias": "mf-case2",
+                        "providerId": "basic-flow",
+                        "topLevel": true,
+                        "authenticationExecutions": [
+                            { "authenticator": "direct-grant-auth-x509-username", "requirement": "REQUIRED", "priority": 10 },
+                            { "authenticatorFlow": true, "flowAlias": "mf-case2-sub", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "alias": "mf-case2-sub",
+                        "providerId": "basic-flow",
+                        "topLevel": false,
+                        "authenticationExecutions": [
+                            { "authenticator": "direct-grant-validate-password", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "authenticator": "direct-grant-validate-otp", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(import_case2.status, 400, "{}", import_case2.text);
+
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "mf2-root",
+                        "alias": "mf2-stored",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "x1", "providerId": "direct-grant-auth-x509-username", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "s1", "authenticatorFlow": true, "flowId": "mf2-sub", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "id": "mf2-sub",
+                        "alias": "mf2-sub",
+                        "topLevel": false,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "p1", "providerId": "direct-grant-validate-password", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "id": "o1", "providerId": "direct-grant-validate-otp", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("browser"));
+            obj.insert("directGrantFlow".into(), json!("mf2-stored"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let bind2 = realm
+        .admin("PUT", "", json!({ "directGrantFlow": "mf2-stored" }))
+        .await;
+    assert_eq!(bind2.status, 400, "{}", bind2.text);
+    let dg2 = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "mf-app"),
+                ("client_secret", secret),
+            ],
+            Some(&hank_cert),
+        )
+        .await;
+    assert_eq!(dg2.status, 400, "{}", dg2.text);
+
+    // ── Case 3: password REQUIRED + subflow REQUIRED [X.509 ALTERNATIVE, passkey ALTERNATIVE]
+    let import_case3 = realm
+        .admin_root(
+            "POST",
+            "/admin/realms",
+            json!({
+                "realm": "mf-import-case3",
+                "enabled": true,
+                "browserFlow": "mf-case3",
+                "authenticationFlows": [
+                    {
+                        "alias": "mf-case3",
+                        "providerId": "basic-flow",
+                        "topLevel": true,
+                        "authenticationExecutions": [
+                            { "authenticator": "auth-username-password-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "authenticatorFlow": true, "flowAlias": "mf-case3-sub", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "alias": "mf-case3-sub",
+                        "providerId": "basic-flow",
+                        "topLevel": false,
+                        "authenticationExecutions": [
+                            { "authenticator": "auth-x509-client-username-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "authenticator": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(import_case3.status, 400, "{}", import_case3.text);
+
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "mf3-root",
+                        "alias": "mf3-stored",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "p1", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "s1", "authenticatorFlow": true, "flowId": "mf3-sub", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "id": "mf3-sub",
+                        "alias": "mf3-sub",
+                        "topLevel": false,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "id": "pk1", "providerId": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("mf3-stored"));
+            obj.insert("directGrantFlow".into(), json!("direct grant"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let bind3 = realm
+        .admin("PUT", "", json!({ "browserFlow": "mf3-stored" }))
+        .await;
+    assert_eq!(bind3.status, 400, "{}", bind3.text);
+    let rt3 = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&hank_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(rt3.param("code").is_none());
+    assert_eq!(rt3.page().status, 400);
+
+    realm.done().await;
+}

@@ -667,6 +667,81 @@ pub fn client_lifetimes(attributes: &Map<String, Value>) -> (ClientLifetimes, Ve
     (own, problems)
 }
 
+/// Structural and size validation for `RealmRepresentation.localizationTexts`
+/// shared across realm import paths.
+pub fn validate_localization_texts_structure(value: &Value) -> Result<(), String> {
+    const MAX_LOCALE_LEN: usize = 35;
+    const MAX_KEY_LEN: usize = 256;
+    const MAX_VALUE_LEN: usize = 8192;
+    const MAX_LOCALES_PER_REALM: usize = 64;
+    const MAX_KEYS_PER_LOCALE: usize = 2000;
+    const MAX_REALM_LOCALIZATION_BYTES: usize = 512 * 1024;
+    const RESERVED_KEYS: [&str; 3] = ["__proto__", "constructor", "prototype"];
+
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(locales) = value.as_object() else {
+        return Err(
+            "localizationTexts must be a JSON object mapping locales to key-value maps".to_string(),
+        );
+    };
+    if locales.len() > MAX_LOCALES_PER_REALM {
+        return Err(format!(
+            "a realm may hold at most {MAX_LOCALES_PER_REALM} localization locales"
+        ));
+    }
+    let mut total = 0usize;
+    for (locale, entries_val) in locales {
+        if locale != locale.trim()
+            || locale.is_empty()
+            || locale.len() > MAX_LOCALE_LEN
+            || RESERVED_KEYS.contains(&locale.as_str())
+            || !locale
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !locale
+                .split(['-', '_'])
+                .all(|sub| !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(format!("localizationTexts.{locale}: invalid locale tag"));
+        }
+        let Some(entries) = entries_val.as_object() else {
+            return Err(format!("localizationTexts.{locale} must be a JSON object"));
+        };
+        if entries.len() > MAX_KEYS_PER_LOCALE {
+            return Err(format!(
+                "a locale may hold at most {MAX_KEYS_PER_LOCALE} localization keys"
+            ));
+        }
+        total = total.saturating_add(locale.len());
+        for (k, v) in entries {
+            if k.is_empty()
+                || k.len() > MAX_KEY_LEN
+                || RESERVED_KEYS.contains(&k.as_str())
+                || k.chars().any(char::is_control)
+            {
+                return Err(format!("localizationTexts.{locale}: invalid key"));
+            }
+            let Some(text) = v.as_str() else {
+                return Err(format!("localizationTexts.{locale}.{k} must be a string"));
+            };
+            if text.len() > MAX_VALUE_LEN || text.contains('\0') {
+                return Err(format!(
+                    "localizationTexts.{locale}.{k}: invalid localization value"
+                ));
+            }
+            total = total.saturating_add(k.len()).saturating_add(text.len());
+            if total > MAX_REALM_LOCALIZATION_BYTES {
+                return Err(format!(
+                    "realm localization texts exceed the {MAX_REALM_LOCALIZATION_BYTES}-byte limit"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

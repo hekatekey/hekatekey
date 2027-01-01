@@ -48,7 +48,6 @@ fn document(value: &Value) -> bool {
 
 const LEGACY: &str = "a form older releases of Keycloak wrote: export the realm again";
 
-const FLOW: &str = "an authentication flow other than Keycloak's own";
 const OTP: &str = "one-time codes other than TOTP, SHA-1, 6 digits, 30 s, one step of delay";
 
 /// The field, whether it asks for something, and why it is refused.
@@ -75,43 +74,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
                 .is_some_and(|mode| mode.eq_ignore_ascii_case("all"))
         },
         "HTTPS asked of private addresses too",
-    ),
-    (Of::Realm, "browserFlow", |flow| flow != "browser", FLOW),
-    (
-        Of::Realm,
-        "registrationFlow",
-        |flow| flow != "registration",
-        FLOW,
-    ),
-    (
-        Of::Realm,
-        "directGrantFlow",
-        |flow| flow != "direct grant",
-        FLOW,
-    ),
-    (
-        Of::Realm,
-        "resetCredentialsFlow",
-        |flow| flow != "reset credentials",
-        FLOW,
-    ),
-    (
-        Of::Realm,
-        "clientAuthenticationFlow",
-        |flow| flow != "clients",
-        FLOW,
-    ),
-    (
-        Of::Realm,
-        "dockerAuthenticationFlow",
-        |flow| flow != "docker auth",
-        FLOW,
-    ),
-    (
-        Of::Realm,
-        "firstBrokerLoginFlow",
-        |flow| flow != "first broker login",
-        FLOW,
     ),
     (
         Of::Realm,
@@ -226,7 +188,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         "client policies",
     ),
     // Collections.
-    (Of::Realm, "defaultGroups", holds, "groups every user joins"),
     (Of::Realm, "federatedUsers", holds, "federated storage"),
     (
         Of::Realm,
@@ -234,7 +195,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         holds,
         "fine-grained admin permissions",
     ),
-    (Of::User, "clientConsents", holds, "consents given before"),
     (
         Of::User,
         "federationLink",
@@ -303,12 +263,7 @@ pub(super) fn is_listed(of: Of, field: &str) -> bool {
 
 /// Collections taken only as every realm has them, and the member their
 /// items are named by.
-const STOCK_ONLY: &[(&str, &str)] = &[
-    ("authenticationFlows", "alias"),
-    ("authenticatorConfig", "alias"),
-    ("requiredActions", "alias"),
-    ("defaultRole", "name"),
-];
+const STOCK_ONLY: &[(&str, &str)] = &[("requiredActions", "alias")];
 
 /// Kinds of components, in the same way.
 const STOCK_ONLY_COMPONENTS: &[&str] = &[
