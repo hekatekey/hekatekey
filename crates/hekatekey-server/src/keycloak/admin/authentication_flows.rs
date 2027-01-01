@@ -2184,6 +2184,9 @@ pub(super) async fn check_flow_bindings(
 const COMBINED_X509_PASSWORD_ERR: &str =
     "Combining REQUIRED X.509 authentication with REQUIRED password authentication in the same flow or subflow is not supported";
 
+const INVALID_FLOW_GRAPH_ERR: &str =
+    "Authentication flow contains a missing, cyclic, or excessively nested active subflow";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlowAuthSummary {
     has_active_x509: bool,
@@ -2193,6 +2196,7 @@ struct FlowAuthSummary {
     allows_x509_without_password: bool,
     allows_password_without_x509: bool,
     has_combined_required: bool,
+    has_invalid_subflow: bool,
 }
 
 fn is_password_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
@@ -2214,13 +2218,22 @@ fn summarize_x509_flow_rec(
     visiting: &mut HashSet<String>,
 ) -> FlowAuthSummary {
     if depth > MAX_FLOW_DEPTH {
-        return FlowAuthSummary::default();
+        return FlowAuthSummary {
+            has_invalid_subflow: true,
+            ..FlowAuthSummary::default()
+        };
     }
     let Some(flow_id) = current_flow.get("id").and_then(Value::as_str) else {
-        return FlowAuthSummary::default();
+        return FlowAuthSummary {
+            has_invalid_subflow: true,
+            ..FlowAuthSummary::default()
+        };
     };
     if !visiting.insert(flow_id.to_string()) {
-        return FlowAuthSummary::default();
+        return FlowAuthSummary {
+            has_invalid_subflow: true,
+            ..FlowAuthSummary::default()
+        };
     }
 
     let mut execs = current_flow
@@ -2250,16 +2263,23 @@ fn summarize_x509_flow_rec(
             || exec.get("flowId").and_then(Value::as_str).is_some();
 
         let child = if is_subflow {
-            let Some(sub_id) = exec.get("flowId").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(sub) = flows
-                .iter()
-                .find(|f| f.get("id").and_then(Value::as_str) == Some(sub_id))
-            else {
-                continue;
-            };
-            summarize_x509_flow_rec(flows, sub, x509_provider, depth + 1, visiting)
+            let sub = exec
+                .get("flowId")
+                .and_then(Value::as_str)
+                .and_then(|sub_id| {
+                    flows
+                        .iter()
+                        .find(|f| f.get("id").and_then(Value::as_str) == Some(sub_id))
+                });
+            match sub {
+                Some(sub) => {
+                    summarize_x509_flow_rec(flows, sub, x509_provider, depth + 1, visiting)
+                }
+                None => FlowAuthSummary {
+                    has_invalid_subflow: true,
+                    ..FlowAuthSummary::default()
+                },
+            }
         } else {
             let Some(provider) = exec
                 .get("providerId")
@@ -2279,6 +2299,7 @@ fn summarize_x509_flow_rec(
                 allows_x509_without_password: is_x509,
                 allows_password_without_x509: is_pwd,
                 has_combined_required: false,
+                has_invalid_subflow: false,
             }
         };
 
@@ -2299,6 +2320,7 @@ fn summarize_x509_flow_rec(
     let has_active_x509 = all_children.clone().any(|c| c.has_active_x509);
     let has_active_password = all_children.clone().any(|c| c.has_active_password);
     let child_combined = all_children.clone().any(|c| c.has_combined_required);
+    let has_invalid_subflow = all_children.clone().any(|c| c.has_invalid_subflow);
 
     let req_x509 = required_children.iter().any(|c| c.requires_x509)
         || (!alternative_children.is_empty()
@@ -2308,7 +2330,7 @@ fn summarize_x509_flow_rec(
             && alternative_children.iter().all(|c| c.requires_password));
     let has_combined_required = child_combined || (req_x509 && req_pwd);
 
-    let allows_password_without_x509 = if req_x509 || has_combined_required {
+    let allows_password_without_x509 = if req_x509 || has_combined_required || has_invalid_subflow {
         false
     } else {
         required_children
@@ -2318,7 +2340,7 @@ fn summarize_x509_flow_rec(
                 .iter()
                 .any(|c| c.allows_password_without_x509)
     };
-    let allows_x509_without_password = if req_pwd || has_combined_required {
+    let allows_x509_without_password = if req_pwd || has_combined_required || has_invalid_subflow {
         false
     } else {
         required_children
@@ -2337,6 +2359,7 @@ fn summarize_x509_flow_rec(
         allows_x509_without_password,
         allows_password_without_x509,
         has_combined_required,
+        has_invalid_subflow,
     }
 }
 
@@ -2364,6 +2387,9 @@ fn validate_x509_flow_combination(
     x509_provider: &str,
 ) -> Result<(), String> {
     if let Some(summary) = summarize_x509_flow(flows, root_alias, x509_provider) {
+        if summary.has_invalid_subflow {
+            return Err(INVALID_FLOW_GRAPH_ERR.to_string());
+        }
         if summary.has_combined_required {
             return Err(COMBINED_X509_PASSWORD_ERR.to_string());
         }
@@ -2547,6 +2573,12 @@ async fn resolve_x509_flow(
     let Some(summary) = summarize_x509_flow(&all, binding, provider_id) else {
         return Ok(None);
     };
+    if summary.has_invalid_subflow {
+        return Err(crate::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            INVALID_FLOW_GRAPH_ERR,
+        ));
+    }
     if summary.has_combined_required {
         return Err(crate::ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -2590,6 +2622,12 @@ pub(crate) async fn browser_login_methods(
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
     if let Some(summary) = summarize_x509_flow(&all, binding, "auth-x509-client-username-form") {
+        if summary.has_invalid_subflow {
+            return Err(crate::ApiError::new(
+                StatusCode::BAD_REQUEST,
+                INVALID_FLOW_GRAPH_ERR,
+            ));
+        }
         if summary.has_combined_required {
             return Err(crate::ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -3154,8 +3192,103 @@ mod tests {
         ];
         let s = summarize_x509_flow(&split_alts, "split-alts", browser_provider).unwrap();
         assert!(!s.has_combined_required);
+        assert!(!s.has_invalid_subflow);
         assert!(!s.requires_x509);
         assert!(s.allows_x509_without_password);
         assert!(s.allows_password_without_x509);
+
+        // 6. Missing active subflow -> fails closed (has_invalid_subflow = true).
+        let missing_sub = vec![json!({
+            "id": "root",
+            "alias": "missing-sub",
+            "topLevel": true,
+            "authenticationExecutions": [
+                { "id": "e1", "authenticatorFlow": true, "flowId": "does-not-exist", "requirement": "REQUIRED", "priority": 10 }
+            ]
+        })];
+        let s = summarize_x509_flow(&missing_sub, "missing-sub", browser_provider).unwrap();
+        assert!(s.has_invalid_subflow);
+        assert!(!s.allows_password_without_x509);
+        assert!(!s.allows_x509_without_password);
+        assert!(
+            validate_x509_flow_combination(&missing_sub, "missing-sub", browser_provider).is_err()
+        );
+
+        // 7. DISABLED missing subflow is ignored cleanly.
+        let disabled_missing = vec![json!({
+            "id": "root",
+            "alias": "disabled-missing",
+            "topLevel": true,
+            "authenticationExecutions": [
+                { "id": "e1", "authenticatorFlow": true, "flowId": "does-not-exist", "requirement": "DISABLED", "priority": 10 },
+                { "id": "e2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+            ]
+        })];
+        let s =
+            summarize_x509_flow(&disabled_missing, "disabled-missing", browser_provider).unwrap();
+        assert!(!s.has_invalid_subflow);
+        assert!(validate_x509_flow_combination(
+            &disabled_missing,
+            "disabled-missing",
+            browser_provider
+        )
+        .is_ok());
+
+        // 8. Cyclic subflow reference -> fails closed (has_invalid_subflow = true).
+        let cyclic = vec![
+            json!({
+                "id": "root",
+                "alias": "cyclic-flow",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "id": "e1", "authenticatorFlow": true, "flowId": "sub-a", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+            json!({
+                "id": "sub-a",
+                "alias": "sub-a",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e2", "authenticatorFlow": true, "flowId": "root", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+        ];
+        let s = summarize_x509_flow(&cyclic, "cyclic-flow", dg_provider).unwrap();
+        assert!(s.has_invalid_subflow);
+        assert!(!s.allows_password_without_x509);
+        assert!(validate_x509_flow_combination(&cyclic, "cyclic-flow", dg_provider).is_err());
+
+        // 9. Depth overflow (> MAX_FLOW_DEPTH = 8) -> fails closed (has_invalid_subflow = true).
+        let mut deep_flows = Vec::new();
+        for i in 0..=(MAX_FLOW_DEPTH + 1) {
+            let id = format!("lvl-{i}");
+            let next_id = format!("lvl-{}", i + 1);
+            let execs = if i <= MAX_FLOW_DEPTH {
+                vec![json!({
+                    "id": format!("e-{i}"),
+                    "authenticatorFlow": true,
+                    "flowId": next_id,
+                    "requirement": "REQUIRED",
+                    "priority": 10
+                })]
+            } else {
+                vec![json!({
+                    "id": format!("e-{i}"),
+                    "providerId": dg_provider,
+                    "requirement": "REQUIRED",
+                    "priority": 10
+                })]
+            };
+            deep_flows.push(json!({
+                "id": id,
+                "alias": if i == 0 { "deep-flow".to_string() } else { format!("deep-{i}") },
+                "topLevel": i == 0,
+                "authenticationExecutions": execs,
+            }));
+        }
+        let s = summarize_x509_flow(&deep_flows, "deep-flow", dg_provider).unwrap();
+        assert!(s.has_invalid_subflow);
+        assert!(!s.allows_password_without_x509);
+        assert!(validate_x509_flow_combination(&deep_flows, "deep-flow", dg_provider).is_err());
     }
 }

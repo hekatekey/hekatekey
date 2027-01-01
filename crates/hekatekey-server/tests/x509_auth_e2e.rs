@@ -1866,3 +1866,214 @@ async fn x509_combined_required_password_fails_closed_across_all_scopes() {
 
     realm.done().await;
 }
+
+// ── 7. Missing, cyclic, and over-depth active subflows fail closed ───────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x509_invalid_subflow_graph_fails_closed() {
+    let ca = TestCa::new("Graph Guard CA", "Acme");
+    let Some(realm) = X509Realm::new(
+        "x509_invalid_subflow_graph",
+        "graph",
+        mtls_settings(&ca, true),
+    )
+    .await
+    else {
+        return;
+    };
+
+    realm
+        .create_user("frank@graph.test", "frank", Value::Null)
+        .await;
+    let secret = "x509-graph-guard-test-fixture-value-0000";
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "graph-app",
+                "publicClient": false,
+                "secret": secret,
+                "standardFlowEnabled": true,
+                "directAccessGrantsEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    // Admin API create refuses a flow with an active missing subflow reference.
+    let bad_create = realm
+        .admin(
+            "POST",
+            "/authentication/flows",
+            json!({
+                "alias": "bad-missing-sub",
+                "providerId": "basic-flow",
+                "topLevel": true,
+                "builtIn": false,
+                "authenticationExecutions": [
+                    { "authenticatorFlow": true, "flowId": "no-such-subflow", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(bad_create.status, 400, "{}", bad_create.text);
+
+    // Build an over-depth (> 8) subflow chain for runtime fail-closed verification.
+    let mut deep_chain = Vec::new();
+    for i in 0..=10usize {
+        let id = format!("deep-{i}");
+        let next_id = format!("deep-{}", i + 1);
+        let execs = if i < 10 {
+            vec![json!({
+                "id": format!("de-{i}"),
+                "authenticatorFlow": true,
+                "flowId": next_id,
+                "requirement": "REQUIRED",
+                "priority": 10,
+            })]
+        } else {
+            vec![json!({
+                "id": "de-leaf",
+                "providerId": "direct-grant-auth-x509-username",
+                "requirement": "REQUIRED",
+                "priority": 10,
+            })]
+        };
+        deep_chain.push(json!({
+            "id": id,
+            "alias": if i == 0 { "broken-flow".to_string() } else { format!("deep-sub-{i}") },
+            "topLevel": i == 0,
+            "builtIn": false,
+            "authenticationExecutions": execs,
+        }));
+    }
+
+    let broken_graphs: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "missing-required-subflow",
+            vec![json!({
+                "id": "bf-missing",
+                "alias": "broken-flow",
+                "topLevel": true,
+                "builtIn": false,
+                "authenticationExecutions": [
+                    { "id": "e1", "authenticatorFlow": true, "flowId": "nonexistent-sub", "requirement": "REQUIRED", "priority": 10 },
+                    { "id": "e2", "providerId": "direct-grant-validate-password", "requirement": "ALTERNATIVE", "priority": 20 }
+                ]
+            })],
+        ),
+        (
+            "cyclic-subflow",
+            vec![
+                json!({
+                    "id": "bf-cyc-a",
+                    "alias": "broken-flow",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "e1", "authenticatorFlow": true, "flowId": "bf-cyc-b", "requirement": "REQUIRED", "priority": 10 }
+                    ]
+                }),
+                json!({
+                    "id": "bf-cyc-b",
+                    "alias": "bf-cyc-b",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "e2", "authenticatorFlow": true, "flowId": "bf-cyc-a", "requirement": "REQUIRED", "priority": 10 }
+                    ]
+                }),
+            ],
+        ),
+        ("depth-overflow", deep_chain),
+    ];
+
+    let frank_cert = ca.issue(CertSpec::standard("frank@graph.test"));
+    let org_id = uuid::Uuid::parse_str(&realm.owner.org).unwrap();
+    let auth_req = Authorize::new("graph-app", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/graph"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+
+    for (label, flows) in broken_graphs {
+        realm
+            .app
+            .state
+            .storage()
+            .keycloak
+            .as_deref()
+            .unwrap()
+            .update_realm_document(org_id, &|doc| {
+                let obj = doc.as_object_mut().unwrap();
+                obj.insert("authenticationFlows".into(), Value::Array(flows.clone()));
+                obj.insert("browserFlow".into(), json!("broken-flow"));
+                obj.insert("directGrantFlow".into(), json!("broken-flow"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Binding via Admin API must also reject broken graphs with 400.
+        let bind_br = realm
+            .admin("PUT", "", json!({ "browserFlow": "broken-flow" }))
+            .await;
+        assert_eq!(bind_br.status, 400, "{label} browserFlow bind");
+        let bind_dg = realm
+            .admin("PUT", "", json!({ "directGrantFlow": "broken-flow" }))
+            .await;
+        assert_eq!(bind_dg.status, 400, "{label} directGrantFlow bind");
+
+        // Browser login MUST fail closed with 400 (never fall back to password!).
+        let br = browser_with_cert(&realm.app, Arc::new(reqwest::cookie::Jar::default()), None)
+            .open(&auth_url)
+            .await;
+        assert!(
+            br.param("code").is_none(),
+            "{label} browser must not issue code"
+        );
+        assert_eq!(
+            br.page().status,
+            400,
+            "{label} browser must fail closed with 400"
+        );
+
+        // Direct grant MUST fail closed with 400 for both password-only and cert.
+        let dg_pwd = realm
+            .token_endpoint(
+                &[
+                    ("grant_type", "password"),
+                    ("client_id", "graph-app"),
+                    ("client_secret", secret),
+                    ("username", "frank@graph.test"),
+                    ("password", PASSWORD),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(
+            dg_pwd.status, 400,
+            "{label} direct grant password-only must fail closed with 400: {}",
+            dg_pwd.text
+        );
+
+        let dg_cert = realm
+            .token_endpoint(
+                &[
+                    ("grant_type", "password"),
+                    ("client_id", "graph-app"),
+                    ("client_secret", secret),
+                ],
+                Some(&frank_cert),
+            )
+            .await;
+        assert_eq!(
+            dg_cert.status, 400,
+            "{label} direct grant with cert must fail closed with 400: {}",
+            dg_cert.text
+        );
+    }
+
+    realm.done().await;
+}
