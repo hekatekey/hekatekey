@@ -1390,6 +1390,63 @@ pub(super) async fn update(
         Some(raw) => Some(validate_user_attributes(&state, &realm, Some(user_id), raw).await?),
         None => None,
     };
+    if let Some(profile_cfg) = state.keycloak().user_profile_config(org_id).await? {
+        use hekatekey_identity::keycloak_representation::profile::{self, RootUserFields};
+        let document = current.provisioned.as_ref().map(|p| &p.document);
+        let before_root = RootUserFields {
+            username: Some(current.user_name()),
+            email: self::email(&current),
+            first_name: document
+                .and_then(|d| text(d, &["name", "givenName"]))
+                .map(str::to_string),
+            last_name: document
+                .and_then(|d| text(d, &["name", "familyName"]))
+                .map(str::to_string),
+        };
+        let next_username = if settings.registration_email_as_username {
+            match &email {
+                Some(Some(e)) => Some(e.clone()),
+                _ => before_root.username.clone(),
+            }
+        } else {
+            string(&body, "username")
+                .map(|u| u.trim().to_lowercase())
+                .filter(|u| !u.is_empty())
+                .or_else(|| before_root.username.clone())
+        };
+        let next_email = match &email {
+            Some(Some(e)) => Some(e.clone()),
+            Some(None) => None,
+            None => before_root.email.clone(),
+        };
+        let next_first = match string(&body, "firstName") {
+            Some(f) => (!f.is_empty()).then(|| f.to_string()),
+            None => before_root.first_name.clone(),
+        };
+        let next_last = match string(&body, "lastName") {
+            Some(l) => (!l.is_empty()).then(|| l.to_string()),
+            None => before_root.last_name.clone(),
+        };
+        let after_root = RootUserFields {
+            username: next_username,
+            email: next_email,
+            first_name: next_first,
+            last_name: next_last,
+        };
+        let before_custom = extras.attributes.get(&user_id);
+        let after_custom = validated_attributes
+            .as_ref()
+            .and_then(Value::as_object)
+            .or(before_custom);
+        profile::validate_admin_update(
+            &profile_cfg,
+            &before_root,
+            &after_root,
+            before_custom,
+            after_custom,
+        )
+        .map_err(KcError::profile_validation)?;
+    }
     // Demanded before the password changes, lifted after everything else.
     let added = required_actions::demand(&state, &admin, org_id, user_id, &wanted, &[]).await?;
     if let Err(e) = patch(&ctx, user_id, operations, account_email).await {

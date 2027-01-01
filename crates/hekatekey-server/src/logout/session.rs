@@ -269,7 +269,15 @@ pub async fn check_session_origins(
         Ok(org_id) => org_id,
         Err(e) => return e.into_response(),
     };
-    let client = if is_metadata_document_client_id(&query.client_id) {
+    let resolved_id = crate::keycloak::client_ids::resolve(&query.client_id)
+        .await
+        .ok()
+        .flatten();
+    let client = if let Some(resolved) = resolved_id {
+        crate::clients::lookup_client(&state, &resolved, org_id)
+            .await
+            .ok()
+    } else if is_metadata_document_client_id(&query.client_id) {
         let settings = match org_id {
             Some(org) => state.org_settings(org).await,
             None => state.global_settings().await,

@@ -559,6 +559,18 @@ impl GlobalSettings {
 
 impl OrganizationSettings {
     pub fn validate(&self) -> Result<(), SettingsErrors> {
+        self.validate_against(None)
+    }
+
+    /// Validate organization settings, allowing an unchanged legacy
+    /// `passwordPolicy` string persisted by an earlier release to pass via
+    /// [`PasswordRules::parse_stored`] so administrators can update unrelated
+    /// realm fields without hitting a 400. Any new or modified `passwordPolicy`
+    /// is still strictly validated with [`PasswordRules::parse`].
+    pub fn validate_against(
+        &self,
+        previous: Option<&OrganizationSettings>,
+    ) -> Result<(), SettingsErrors> {
         let mut errors = SettingsErrors::default();
         for (field, message) in self.sessions.iter().flat_map(|own| own.problems()) {
             errors.push(&format!("sessions.{field}"), message);
@@ -572,8 +584,18 @@ impl OrganizationSettings {
         for (field, message) in self.languages.iter().flat_map(|own| own.problems()) {
             errors.push(&format!("languages.{field}"), message);
         }
-        if let Some(Err(problem)) = self.password_policy.as_deref().map(PasswordRules::parse) {
-            errors.push("passwordPolicy", problem);
+        if let Some(policy) = self.password_policy.as_deref() {
+            let unchanged = previous
+                .and_then(|p| p.password_policy.as_deref())
+                .is_some_and(|prev| prev.trim() == policy.trim());
+            let parsed = if unchanged {
+                PasswordRules::parse_stored(policy)
+            } else {
+                PasswordRules::parse(policy)
+            };
+            if let Err(problem) = parsed {
+                errors.push("passwordPolicy", problem);
+            }
         }
         let code = self.authorization_code_ttl_seconds;
         for (field, value, min, max) in [

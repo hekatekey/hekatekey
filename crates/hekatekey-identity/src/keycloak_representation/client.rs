@@ -595,11 +595,58 @@ pub fn authorization_services(
     Ok(AuthorizationServices { enabled, settings })
 }
 
+/// Validate a Keycloak `clientId`.
+///
+/// Accepts traditional identifiers, URNs (`urn:example:client`), and safe
+/// `http`/`https` URL client identifiers (`https://app.example.com/auth`) up to
+/// 255 bytes while failing closed on whitespace, control characters, query
+/// strings (`?`), fragments (`#`), percent-encoding (`%`), userinfo (`@`),
+/// leading slashes, consecutive slashes outside `scheme://`, non-http(s) URL
+/// schemes, and dot-segment path traversal (`.` / `..`).
 pub fn is_valid_client_id(raw: &str) -> bool {
-    (1..=255).contains(&raw.len())
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._~:".contains(c))
+    if !(1..=255).contains(&raw.len()) {
+        return false;
+    }
+    if raw.starts_with('/') {
+        return false;
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~:/".contains(c))
+    {
+        return false;
+    }
+    if raw.contains("..") {
+        return false;
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+            return false;
+        }
+        if rest.is_empty() || rest.contains("//") {
+            return false;
+        }
+        if rest.split('/').any(|seg| seg == "." || seg == "..") {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(raw) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return false;
+        }
+        return true;
+    }
+    if raw.contains("//") {
+        return false;
+    }
+    !raw.split('/').any(|seg| seg == "." || seg == "..")
 }
 
 #[cfg(test)]
@@ -728,6 +775,48 @@ mod tests {
             let refused = asked(body.clone(), ClientParts::new(false)).unwrap_err();
             let invalid = matches!(refused, Refusal::Invalid(_));
             assert_eq!(invalid, supported, "{body}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn client_id_accepts_safe_urls_and_rejects_traversal_and_unsafe_chars() {
+        for good in [
+            "web",
+            "acme-web_1.0~dev",
+            "urn:example:client:v1",
+            "https://app.example.com",
+            "https://app.example.com/auth",
+            "https://app.example.com:8443/clients/web",
+            "http://localhost:3000/callback",
+            "org/sub-client",
+        ] {
+            assert!(is_valid_client_id(good), "expected valid: {good}");
+        }
+        let too_long = "a".repeat(256);
+        for bad in [
+            "",
+            " ",
+            "has space",
+            "ctrl\nchar",
+            "/leading-slash",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "https://app.example.com/../admin",
+            "https://app.example.com/./auth",
+            "https://app.example.com//auth",
+            "https://app.example.com/auth?x=1",
+            "https://app.example.com/auth#frag",
+            "https://app.example.com/%2e%2e/admin",
+            "https://user:pass@app.example.com/auth",
+            "javascript://alert(1)",
+            "file:///etc/passwd",
+            "https://",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_client_id(bad), "expected invalid: {bad}");
         }
     }
 }

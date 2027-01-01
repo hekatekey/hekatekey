@@ -1736,4 +1736,41 @@ mod tests {
         }
         assert_eq!(builds, 2);
     }
+
+    #[test]
+    fn verify_email_places_primary_submit_first_in_dom_while_keeping_terms_and_delete_safe() {
+        let env = environment(&[]).unwrap();
+
+        let mut verify_ctx = fixture_context(Page::RequiredAction);
+        verify_ctx["action"]["alias"] = json!("VERIFY_EMAIL");
+        verify_ctx["action"]["initiated"] = json!(true);
+        verify_ctx["verify"] = json!({ "address": "ada@fixture.example" });
+        let verify_html = render(&env, Page::RequiredAction, &verify_ctx).unwrap();
+        let submit_pos = verify_html.find("id=\"kc-submit\"").unwrap();
+        let cancel_pos = verify_html.find("id=\"cancel-aia\"").unwrap();
+        let resend_pos = verify_html.find("id=\"email-resend\"").unwrap();
+        assert!(
+            submit_pos < cancel_pos && submit_pos < resend_pos,
+            "VERIFY_EMAIL must place #kc-submit before #cancel-aia and #email-resend in DOM"
+        );
+
+        let mut terms_ctx = fixture_context(Page::RequiredAction);
+        terms_ctx["action"]["alias"] = json!("TERMS_AND_CONDITIONS");
+        let terms_html = render(&env, Page::RequiredAction, &terms_ctx).unwrap();
+        assert!(
+            terms_html.find("id=\"kc-decline\"").unwrap()
+                < terms_html.find("id=\"kc-accept\"").unwrap(),
+            "TERMS_AND_CONDITIONS must keep #kc-decline before #kc-accept"
+        );
+
+        let mut delete_ctx = fixture_context(Page::RequiredAction);
+        delete_ctx["action"]["alias"] = json!("delete_account");
+        delete_ctx["action"]["initiated"] = json!(true);
+        let delete_html = render(&env, Page::RequiredAction, &delete_ctx).unwrap();
+        assert!(
+            delete_html.find("id=\"cancel-aia\"").unwrap()
+                < delete_html.find("id=\"kc-submit\"").unwrap(),
+            "delete_account must keep #cancel-aia before #kc-submit"
+        );
+    }
 }

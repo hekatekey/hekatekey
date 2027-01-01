@@ -286,6 +286,37 @@ pub async fn what_a_realm_links_is_all_its_own(stores: &Stores) {
         let set = store.set_keycloak_client_id(other.org, named, &other.client);
         assert!(set.await.unwrap());
     }
+    // Renaming a client releases the old alias and claims the new one atomically.
+    let renamed = "https://portal.example.test/app";
+    assert!(store
+        .set_keycloak_client_id(other.org, renamed, &other.client)
+        .await
+        .unwrap());
+    assert_eq!(
+        store.hekatekey_client_id(other.org, named).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .hekatekey_client_id(other.org, renamed)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(other.client.as_str())
+    );
+    assert_eq!(
+        store
+            .keycloak_client_id(other.org, &other.client)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(renamed)
+    );
+    // Restore original alias for subsequent assertions.
+    assert!(store
+        .set_keycloak_client_id(other.org, named, &other.client)
+        .await
+        .unwrap());
     let third = org(stores, "third").await;
     for id in [realm_management_client_id(third), broker_client_id(third)] {
         client_with_id(stores, other.org, id).await;

@@ -960,6 +960,8 @@ impl Routes {
 pub(crate) struct KcError {
     status: StatusCode,
     message: String,
+    /// Optional attribute/field name matching Keycloak's `ErrorRepresentation.field`.
+    field: Option<String>,
     /// Optional human-readable description accompanying a Keycloak message key.
     error_description: Option<String>,
     /// Optional positional parameters matching Keycloak's `ErrorRepresentation.params`.
@@ -976,6 +978,7 @@ impl KcError {
         KcError {
             status,
             message: message.into(),
+            field: None,
             error_description: None,
             params: None,
             raw: None,
@@ -993,8 +996,25 @@ impl KcError {
         KcError {
             status,
             message: key.to_string(),
+            field: None,
             error_description: Some(description),
             params: Some(params),
+            raw: None,
+        }
+    }
+
+    /// 400 Bad Request carrying a Keycloak declarative User Profile
+    /// `ErrorRepresentation` (`field`, `errorMessage`, `params`,
+    /// `error_description`).
+    pub fn profile_validation(
+        err: hekatekey_identity::keycloak_representation::profile::ProfileValidationError,
+    ) -> Self {
+        KcError {
+            status: StatusCode::BAD_REQUEST,
+            message: err.message_key,
+            field: Some(err.field),
+            error_description: Some(err.description),
+            params: Some(err.params),
             raw: None,
         }
     }
@@ -1010,6 +1030,7 @@ impl KcError {
         KcError {
             status: response.status(),
             message: String::new(),
+            field: None,
             error_description: None,
             params: None,
             raw: Some(Box::new(response)),
@@ -1056,6 +1077,9 @@ impl IntoResponse for KcError {
             return *raw;
         }
         let mut body = json!({ "error": self.message, "errorMessage": self.message });
+        if let Some(field) = self.field {
+            body["field"] = Value::String(field);
+        }
         if let Some(description) = self.error_description {
             body["error_description"] = Value::String(description);
         }

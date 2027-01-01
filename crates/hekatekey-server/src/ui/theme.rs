@@ -293,7 +293,7 @@ pub fn theme_css(theme: &ThemeSettings) -> String {
             })
             .collect()
     };
-    let mut root = declarations(&theme.colors);
+    let mut root = String::new();
     if let Some(radius) = theme.border_radius.filter(|radius| *radius <= 32) {
         root.push_str(&format!("--ws-radius:{radius}px;"));
     }
@@ -315,6 +315,12 @@ pub fn theme_css(theme: &ThemeSettings) -> String {
     }
     if !root.is_empty() {
         css.push_str(&format!(":root{{{root}}}\n"));
+    }
+    let light = declarations(&theme.colors);
+    if !light.is_empty() {
+        css.push_str(&format!(
+            "@media (prefers-color-scheme: light){{:root{{{light}}}}}\n"
+        ));
     }
     let dark = declarations(&theme.dark_colors);
     if !dark.is_empty() {
@@ -428,14 +434,25 @@ mod tests {
         theme.dark_colors.primary = Some("#fb7185".into());
         theme.colors.accent = Some("url(x)".into());
         let css = theme_css(&theme);
-        assert!(css.contains("--ws-primary:#e11d48;"));
-        assert!(css.contains("--ws-radius:12px;"));
-        assert!(css.contains("--ws-font:Avenir"));
+        assert!(css.contains(":root{--ws-radius:12px;--ws-font:Avenir"));
+        assert!(css.contains("@media (prefers-color-scheme: light){:root{--ws-primary:#e11d48;}}"));
         assert!(css.contains("@media (prefers-color-scheme: dark){:root{--ws-primary:#fb7185;}}"));
         assert!(
             !css.contains("url(x)"),
             "an invalid value never reaches CSS"
         );
+        // Light-only colors must only appear inside `@media (prefers-color-scheme: light)`
+        // and never inside the unscoped `:root` block so dark mode stays intact.
+        let light_only = acme();
+        let light_only_css = theme_css(&light_only);
+        assert!(light_only_css
+            .contains("@media (prefers-color-scheme: light){:root{--ws-primary:#e11d48;}}"));
+        let unscoped_root = light_only_css
+            .lines()
+            .find(|l| l.starts_with(":root{"))
+            .unwrap();
+        assert!(!unscoped_root.contains("--ws-primary"));
+        assert!(!light_only_css.contains("prefers-color-scheme: dark"));
         assert_eq!(theme_css(&ThemeSettings::default()), "");
     }
 }

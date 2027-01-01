@@ -533,7 +533,7 @@ impl SettingsSnapshot {
                 named.entry(host_name(domain)).or_default().push(*org_id);
             }
             let policy = overrides.password_policy.as_deref();
-            if let Some(Err(e)) = policy.map(PasswordRules::parse) {
+            if let Some(Err(e)) = policy.map(PasswordRules::parse_stored) {
                 tracing::error!(%org_id, error = %e, "the organization's password policy cannot be \
                      read: its members cannot set a password until an operator corrects it");
             }
