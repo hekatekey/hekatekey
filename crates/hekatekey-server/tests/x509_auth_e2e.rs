@@ -2077,3 +2077,412 @@ async fn x509_invalid_subflow_graph_fails_closed() {
 
     realm.done().await;
 }
+
+// ── 8. Passkey gating in ALTERNATIVE subflows, ALTERNATIVE X.509 shadowed
+//       by REQUIRED password, and CONDITIONAL subflow fail-closed ────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x509_passkey_subflow_alternative_shadowing_and_conditional_hardening() {
+    let ca = TestCa::new("Flow Composition CA", "Acme");
+    let Some(realm) = X509Realm::new(
+        "x509_flow_composition_hardening",
+        "comp",
+        mtls_settings(&ca, true),
+    )
+    .await
+    else {
+        return;
+    };
+
+    realm
+        .create_user("grace@comp.test", "grace", Value::Null)
+        .await;
+    let secret = "x509-flow-comp-test-fixture-value-00000";
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "comp-app",
+                "publicClient": false,
+                "secret": secret,
+                "standardFlowEnabled": true,
+                "directAccessGrantsEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    let grace_cert = ca.issue(CertSpec::standard("grace@comp.test"));
+    let org_id = uuid::Uuid::parse_str(&realm.owner.org).unwrap();
+    let auth_req = Authorize::new("comp-app", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/comp"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+
+    // (a) Top-level auth-cookie ALTERNATIVE + ALTERNATIVE subflow containing
+    //     REQUIRED X.509 + ALTERNATIVE passkey: passkey MUST NOT be offered
+    //     on /login and passkey POST without cert MUST be rejected.
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "br-pk-alt-root",
+                        "alias": "x509-sub-alt-pk",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "c1", "providerId": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "id": "s1", "authenticatorFlow": true, "flowId": "br-pk-alt-sub", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "id": "br-pk-alt-sub",
+                        "alias": "forms",
+                        "topLevel": false,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "p1", "providerId": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("x509-sub-alt-pk"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let no_cert_browser =
+        browser_with_cert(&realm.app, Arc::new(reqwest::cookie::Jar::default()), None);
+    let login_page = no_cert_browser.open(&auth_url).await.page();
+    assert_eq!(login_page.status, 200, "{}", login_page.body);
+    assert!(
+        !login_page.has("#passkey-login-form"),
+        "passkey must NOT be offered when subflow requires X.509 alongside auth-cookie: {}",
+        login_page.body
+    );
+    assert!(
+        !login_page.has("input#password"),
+        "password must NOT be offered either: {}",
+        login_page.body
+    );
+    // Direct passkey POST without a client cert must also fail.
+    let interaction_id = login_page
+        .url
+        .split("interaction=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("interaction query")
+        .to_string();
+    let pk_post = no_cert_browser
+        .post_form(
+            "/login",
+            &[
+                ("interaction".into(), interaction_id),
+                ("csrf".into(), "unused".into()),
+                ("method".into(), "webauthn".into()),
+            ],
+        )
+        .await;
+    assert!(pk_post.location().is_none_or(|l| !l.contains("code=")));
+
+    // (b) Top-level auth-cookie ALTERNATIVE + ALTERNATIVE subflow containing
+    //     REQUIRED X.509 + REQUIRED passkey -> rejected with 400 on bind AND runtime!
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "br-pk-req-root",
+                        "alias": "x509-sub-req-pk",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "c1", "providerId": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "id": "s1", "authenticatorFlow": true, "flowId": "br-pk-req-sub", "requirement": "ALTERNATIVE", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "id": "br-pk-req-sub",
+                        "alias": "forms",
+                        "topLevel": false,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "p1", "providerId": "webauthn-authenticator-passwordless", "requirement": "REQUIRED", "priority": 20 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("x509-sub-req-pk"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let bind_req_pk = realm
+        .admin("PUT", "", json!({ "browserFlow": "x509-sub-req-pk" }))
+        .await;
+    assert_eq!(bind_req_pk.status, 400, "{}", bind_req_pk.text);
+    let runtime_req_pk = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&grace_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(runtime_req_pk.param("code").is_none());
+    assert_eq!(runtime_req_pk.page().status, 400);
+
+    // (c) ALTERNATIVE X.509 shadowed by sibling REQUIRED password at top-level,
+    //     ALTERNATIVE subflow, and REQUIRED subflow: cert-only browser login
+    //     MUST NOT authenticate (password form is shown instead!).
+    let browser_shadowed_cases: &[(&str, Value)] = &[
+        (
+            "top-level",
+            json!([
+                {
+                    "id": "sh-top",
+                    "alias": "shadowed-br",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "c1", "providerId": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "ALTERNATIVE", "priority": 20 },
+                        { "id": "p1", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 30 }
+                    ]
+                }
+            ]),
+        ),
+        (
+            "alternative-subflow",
+            json!([
+                {
+                    "id": "sh-alt-root",
+                    "alias": "shadowed-br",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "c1", "providerId": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "id": "s1", "authenticatorFlow": true, "flowId": "sh-alt-sub", "requirement": "ALTERNATIVE", "priority": 20 }
+                    ]
+                },
+                {
+                    "id": "sh-alt-sub",
+                    "alias": "forms",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "id": "p1", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+        ),
+        (
+            "required-subflow",
+            json!([
+                {
+                    "id": "sh-req-root",
+                    "alias": "shadowed-br",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "s1", "authenticatorFlow": true, "flowId": "sh-req-sub", "requirement": "REQUIRED", "priority": 10 }
+                    ]
+                },
+                {
+                    "id": "sh-req-sub",
+                    "alias": "sub",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "id": "p1", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+        ),
+    ];
+
+    for (label, flows) in browser_shadowed_cases {
+        realm
+            .app
+            .state
+            .storage()
+            .keycloak
+            .as_deref()
+            .unwrap()
+            .update_realm_document(org_id, &|doc| {
+                let obj = doc.as_object_mut().unwrap();
+                obj.insert("authenticationFlows".into(), flows.clone());
+                obj.insert("browserFlow".into(), json!("shadowed-br"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let br = browser_with_cert(
+            &realm.app,
+            Arc::new(reqwest::cookie::Jar::default()),
+            Some(&grace_cert),
+        )
+        .open(&auth_url)
+        .await;
+        assert!(
+            br.param("code").is_none(),
+            "{label}: ALTERNATIVE X.509 shadowed by REQUIRED password must NOT sign in with cert alone"
+        );
+        let page = br.page();
+        assert!(
+            !page.has("form#x509-confirm-form"),
+            "{label}: shadowed X.509 must not open confirmation page"
+        );
+        assert!(
+            page.has("input#password"),
+            "{label}: REQUIRED password form must be presented"
+        );
+    }
+
+    // (d) Direct grant: validate-username ALTERNATIVE + x509 ALTERNATIVE +
+    //     validate-password REQUIRED -> cert-only direct grant MUST be refused,
+    //     while valid username+password succeeds!
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "dg-shadowed",
+                        "alias": "dg-shadowed",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "u1", "providerId": "direct-grant-validate-username", "requirement": "ALTERNATIVE", "priority": 10 },
+                            { "id": "x1", "providerId": "direct-grant-auth-x509-username", "requirement": "ALTERNATIVE", "priority": 20 },
+                            { "id": "p1", "providerId": "direct-grant-validate-password", "requirement": "REQUIRED", "priority": 30 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("browser"));
+            obj.insert("directGrantFlow".into(), json!("dg-shadowed"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let dg_cert_only = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "comp-app"),
+                ("client_secret", secret),
+            ],
+            Some(&grace_cert),
+        )
+        .await;
+    assert_ne!(
+        dg_cert_only.status, 200,
+        "ALTERNATIVE X.509 shadowed by REQUIRED password must refuse cert-only direct grant: {}",
+        dg_cert_only.text
+    );
+
+    let dg_pwd = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "comp-app"),
+                ("client_secret", secret),
+                ("username", "grace@comp.test"),
+                ("password", PASSWORD),
+            ],
+            Some(&grace_cert),
+        )
+        .await;
+    assert_eq!(dg_pwd.status, 200, "{}", dg_pwd.text);
+
+    // (e) CONDITIONAL subflow containing X.509 or password/passkey alongside X.509
+    //     MUST fail closed with 400 at bind time and runtime.
+    realm
+        .app
+        .state
+        .storage()
+        .keycloak
+        .as_deref()
+        .unwrap()
+        .update_realm_document(org_id, &|doc| {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert(
+                "authenticationFlows".into(),
+                json!([
+                    {
+                        "id": "cond-root",
+                        "alias": "cond-x509-flow",
+                        "topLevel": true,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "p1", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 10 },
+                            { "id": "c1", "authenticatorFlow": true, "flowId": "cond-sub", "requirement": "CONDITIONAL", "priority": 20 }
+                        ]
+                    },
+                    {
+                        "id": "cond-sub",
+                        "alias": "cond-sub",
+                        "topLevel": false,
+                        "builtIn": false,
+                        "authenticationExecutions": [
+                            { "id": "x1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 }
+                        ]
+                    }
+                ]),
+            );
+            obj.insert("browserFlow".into(), json!("cond-x509-flow"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let bind_cond = realm
+        .admin("PUT", "", json!({ "browserFlow": "cond-x509-flow" }))
+        .await;
+    assert_eq!(bind_cond.status, 400, "{}", bind_cond.text);
+    let runtime_cond = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&grace_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(runtime_cond.param("code").is_none());
+    assert_eq!(runtime_cond.page().status, 400);
+
+    realm.done().await;
+}
