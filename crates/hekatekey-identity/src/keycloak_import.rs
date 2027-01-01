@@ -52,6 +52,10 @@ use crate::keycloak_representation::scope;
 use crate::keycloak_representation::scope_mapping::{
     by_owner, RoleScope, ScopeMapping, ScopeOwner,
 };
+use crate::keycloak_second_factors::{
+    passkey_from_keycloak, recovery_codes_from_keycloak, ImportedPasskey, MAX_IMPORTED_PASSKEYS,
+    RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
+};
 use crate::keycloak_storage::RealmMailServer;
 use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
@@ -112,6 +116,9 @@ pub struct ImportSummary {
     /// Passwords left alone because they changed since the last import.
     pub passwords_kept: usize,
     pub totp_imported: usize,
+    pub passkeys_imported: usize,
+    /// Users who kept the recovery codes they had not used.
+    pub recovery_codes_imported: usize,
     pub service_accounts: usize,
     pub directories_created: usize,
     pub client_scopes: usize,
@@ -425,6 +432,7 @@ pub struct CredentialExport {
     pub kind: String,
     pub secret_data: Option<String>,
     pub credential_data: Option<String>,
+    pub user_label: Option<String>,
     pub priority: Option<i64>,
     pub temporary: Option<bool>,
 }
@@ -718,6 +726,10 @@ pub struct PlannedUser {
     pub password_hash: Option<String>,
     /// The TOTP secret, base32 (Hekatekey's `hekatekey_mfa` form).
     pub totp_secret_base32: Option<Zeroizing<String>>,
+    pub passkeys: Vec<ImportedPasskey>,
+    /// The unused recovery codes, as [`crate::mfa::verify_backup_code_hash`]
+    /// checks them. Only with a TOTP secret or a passkey.
+    pub recovery_code_hashes: Vec<String>,
     /// The directory entry the user comes from.
     pub directory: Option<PlannedLink>,
     /// What the user must do before signing in, when the import makes them a
@@ -734,6 +746,8 @@ impl std::fmt::Debug for PlannedUser {
             .field("email", &self.email)
             .field("has_password", &self.password_hash.is_some())
             .field("has_totp", &self.totp_secret_base32.is_some())
+            .field("passkeys", &self.passkeys.len())
+            .field("recovery_codes", &self.recovery_code_hashes.len())
             .finish_non_exhaustive()
     }
 }
@@ -2670,6 +2684,8 @@ fn plan_users(
             required_actions(user, &subject, actions, email.as_deref(), from, report);
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
+        let mut passkeys: Vec<ImportedPasskey> = Vec::new();
+        let mut recovery_code_hashes = Vec::new();
         if federated.is_some() && link.is_none() {
             report.push(
                 Severity::Skipped,
@@ -2725,16 +2741,57 @@ fn plan_users(
                     );
                 }
             }
-            for other in user
-                .credentials
-                .iter()
-                .filter(|c| c.kind != "password" && c.kind != "otp")
-            {
-                report.push(
+            for other in &user.credentials {
+                match other.kind.as_str() {
+                    "password" | "otp" | RECOVERY_CODES => {}
+                    WEBAUTHN | WEBAUTHN_PASSWORDLESS => match passkey_from_keycloak(other) {
+                        Ok(passkey) => {
+                            let known = passkeys
+                                .iter()
+                                .any(|own| own.credential_id == passkey.credential_id);
+                            if passkeys.len() == MAX_IMPORTED_PASSKEYS {
+                                report.push(
+                                    Severity::Skipped,
+                                    subject.clone(),
+                                    format!(
+                                        "a passkey beyond the first {MAX_IMPORTED_PASSKEYS} is \
+                                         not imported"
+                                    ),
+                                );
+                            } else if !known {
+                                passkeys.push(passkey);
+                            }
+                        }
+                        Err(e) => report.push(
+                            Severity::Skipped,
+                            subject.clone(),
+                            format!("passkey not imported ({e}); the user registers it again"),
+                        ),
+                    },
+                    kind => report.push(
+                        Severity::Skipped,
+                        subject.clone(),
+                        format!("credential type `{kind}` is not imported"),
+                    ),
+                }
+            }
+            // Keycloak keeps one set.
+            let recovery = user.credentials.iter().find(|c| c.kind == RECOVERY_CODES);
+            match recovery.map(recovery_codes_from_keycloak) {
+                None => {}
+                Some(Ok(hashes)) if hashes.is_empty() => {}
+                Some(Ok(_)) if totp_secret_base32.is_none() && passkeys.is_empty() => report.push(
                     Severity::Skipped,
                     subject.clone(),
-                    format!("credential type `{}` is not imported", other.kind),
-                );
+                    "recovery codes not imported: here they stand in for an authenticator app or \
+                     a passkey, and the user has neither",
+                ),
+                Some(Ok(hashes)) => recovery_code_hashes = hashes,
+                Some(Err(e)) => report.push(
+                    Severity::Skipped,
+                    subject.clone(),
+                    format!("recovery codes not imported ({e}); the user makes new ones"),
+                ),
             }
         }
         let mut role = Role::Member;
@@ -2779,6 +2836,8 @@ fn plan_users(
             role,
             password_hash,
             totp_secret_base32,
+            passkeys,
+            recovery_code_hashes,
             directory: link,
             required_actions,
             federated_identities,
@@ -2910,11 +2969,13 @@ struct OtpCredentialData {
     digits: Option<i64>,
     period: Option<i64>,
     algorithm: Option<String>,
+    secret_encoding: Option<String>,
 }
 
 /// A Keycloak `otp` credential's secret as base32. Keycloak keys the HMAC
-/// with the secret string's bytes (its QR code shows their base32), so the
-/// same authenticator app keeps working.
+/// with the secret string's bytes (its QR code shows their base32), or with
+/// what the string decodes to when `secretEncoding` is `BASE32`, so the same
+/// authenticator app keeps working.
 pub fn totp_secret_from_keycloak(
     credential: &CredentialExport,
 ) -> Result<Zeroizing<String>, String> {
@@ -2932,7 +2993,14 @@ pub fn totp_secret_from_keycloak(
     {
         return Err("only SHA-1, 6 digits, 30 s".to_string());
     }
-    let bytes = secret.value.into_bytes();
+    let bytes = match data.secret_encoding.as_deref() {
+        None => secret.value.into_bytes(),
+        Some("BASE32") => totp_rs::Secret::try_from_base32(secret.value.trim_end_matches('='))
+            .map_err(|_| "the secret is not base32".to_string())?
+            .as_bytes()
+            .to_vec(),
+        Some(_) => return Err("the encoding of the secret is not supported".to_string()),
+    };
     if bytes.len() < 16 {
         return Err("the secret is shorter than 128 bits".to_string());
     }
@@ -2952,6 +3020,7 @@ mod tests {
             credential_data: Some(data.to_string()),
             priority: None,
             temporary: None,
+            user_label: None,
         }
     }
 
@@ -3087,6 +3156,21 @@ mod tests {
         assert!(argon2(65_536, 4, 4) && argon2(7168, 10, 1));
         assert!(!argon2(65_537, 1, 1) && !argon2(7168, 11, 1) && !argon2(7168, 1, 5));
         assert!(!argon2(65_536, 5, 1));
+    }
+
+    #[test]
+    fn a_totp_secret_in_base32_is_not_encoded_again() {
+        let own = |encoding: &str, value: &str| {
+            totp_secret_from_keycloak(&credential(
+                "otp",
+                json!({ "value": value }),
+                json!({ "subType": "totp", "secretEncoding": encoding }),
+            ))
+        };
+        let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        assert_eq!(own("BASE32", secret).unwrap().as_str(), secret);
+        assert!(own("BASE32", "not base32 at all, but long enough").is_err());
+        assert!(own("HEX", secret).is_err());
     }
 
     #[test]

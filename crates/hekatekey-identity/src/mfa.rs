@@ -75,13 +75,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use totp_rs::{Builder, Secret, Totp};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::secret_hash;
+use crate::{recovery_codes, secret_hash};
 
 /// Fixed issuer label embedded in every generated `otpauth://` URI (the
 /// text an authenticator app shows above the account name). A host running
@@ -222,14 +221,13 @@ pub fn otpauth_url_for(
         .map_err(|e| Error::Internal(format!("failed to build otpauth:// URL: {e}")))
 }
 
-/// How many backup codes a host generates per set — the usual ten.
-pub const DEFAULT_BACKUP_CODE_COUNT: u8 = 10;
+/// How many backup codes a host generates per set: as many as Keycloak.
+pub const DEFAULT_BACKUP_CODE_COUNT: u8 = recovery_codes::RECOVERY_CODE_COUNT;
 
 /// Which kind of second factor a user typed, from its shape alone: six
 /// digits is a TOTP code, anything else is tried as a backup code. Both are
-/// normalized (surrounding and inner whitespace dropped; backup codes
-/// uppercased, since [`generate_backup_code_plaintext`] emits uppercase hex
-/// and a person may well type it in lowercase).
+/// normalized (surrounding and inner whitespace dropped; a backup code to the
+/// form it was shown in, see [`recovery_codes::canonical`]).
 #[derive(Clone, PartialEq, Eq)]
 pub enum SecondFactorCode {
     Totp(String),
@@ -261,7 +259,7 @@ impl SecondFactorCode {
         if compact.len() == 6 && compact.chars().all(|c| c.is_ascii_digit()) {
             SecondFactorCode::Totp(compact)
         } else {
-            SecondFactorCode::Backup(compact.to_ascii_uppercase())
+            SecondFactorCode::Backup(recovery_codes::canonical(&compact))
         }
     }
 
@@ -286,29 +284,24 @@ pub fn hash_backup_code(plaintext_code: &str) -> Result<String, Error> {
 }
 
 /// Compare a plaintext backup code against a previously-[`hash_backup_code`]ed
-/// string.
+/// string, or against the hash of a code imported from Keycloak (see
+/// [`crate::recovery_codes`]).
 pub fn verify_backup_code_hash(plaintext_code: &str, code_hash: &str) -> bool {
-    secret_hash::verify(plaintext_code, code_hash)
+    recovery_codes::verify_keycloak_hash(plaintext_code, code_hash)
+        .unwrap_or_else(|| secret_hash::verify(plaintext_code, code_hash))
 }
 
-/// Generate one fresh, single-use backup code: `XXXXX-XXXXX`, 10 uppercase
-/// hex digits (40 bits of CSPRNG entropy from the OS RNG) split by a dash
-/// for readability — human-typeable, and hex has none of the `0`/`O`
-/// ambiguity a less careful alphabet would need to special-case. Zero I/O;
-/// the caller ([`MfaStore::generate_backup_codes`]'s implementation) hashes
-/// each returned code via [`hash_backup_code`] before persisting it — this
-/// function itself never touches storage and never sees (or returns) a
-/// hash.
+/// Generate one fresh, single-use backup code, `XXXX-XXXX-XXXX`: see
+/// [`recovery_codes::generate_recovery_code`]. Zero I/O; the caller
+/// ([`MfaStore::generate_backup_codes`]'s implementation) hashes each
+/// returned code via [`hash_backup_code`] before persisting it.
 ///
 /// This exact format is a reference-implementation choice, not part of the
 /// [`MfaStore`] trait contract — a host free to pick its own format calls
 /// [`hash_backup_code`]/[`verify_backup_code_hash`] directly on whatever
 /// plaintext it generates instead.
 pub fn generate_backup_code_plaintext() -> String {
-    let mut bytes = [0u8; 5];
-    OsRng.fill_bytes(&mut bytes);
-    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
-    format!("{}-{}", &hex[0..5], &hex[5..10])
+    recovery_codes::generate_recovery_code()
 }
 
 /// What a host needs to implement to back TOTP MFA (secret + backup codes)
@@ -462,6 +455,28 @@ pub trait MfaStore: Send + Sync {
     /// user with none. A count only: which codes remain is exactly as
     /// secret as the codes, so no method returns them.
     async fn count_unused_backup_codes(&self, user_id: Uuid) -> Result<u32, Error>;
+
+    /// Give `user_id`, who has no enrollment, the second factor they had on
+    /// another server: the TOTP secret `totp_secret_base32`, confirmed there,
+    /// and backup codes as [`verify_backup_code_hash`] checks them. Codes
+    /// without a TOTP secret are for a user whose second factor is a passkey:
+    /// they work, [`is_totp_enabled`](Self::is_totp_enabled) stays `false`,
+    /// and enrolling an authenticator app keeps them. All or nothing.
+    ///
+    /// `Ok(false)`, with nothing changed, when the user has an enrollment,
+    /// confirmed or not: it is never replaced, and used codes never return.
+    async fn import_second_factor(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        totp_secret_base32: Option<&str>,
+        backup_code_hashes: &[String],
+    ) -> Result<bool, Error>;
+
+    /// Delete the backup codes of `user_id` and leave TOTP as it is. Returns
+    /// whether there were unused ones; if so, the user's sign-ins in progress
+    /// end in the same step ([`crate::session::SessionStore::end_sign_ins`]).
+    async fn delete_backup_codes(&self, user_id: Uuid) -> Result<bool, Error>;
 }
 
 #[cfg(test)]
@@ -548,22 +563,6 @@ mod tests {
         assert_ne!(a, b);
         assert!(verify_backup_code_hash("ABCDE-12345", &a));
         assert!(verify_backup_code_hash("ABCDE-12345", &b));
-    }
-
-    #[test]
-    fn generate_backup_code_plaintext_has_the_expected_shape_and_is_never_repeated() {
-        let a = generate_backup_code_plaintext();
-        let b = generate_backup_code_plaintext();
-        assert_eq!(a.len(), 11, "XXXXX-XXXXX is 11 characters");
-        assert_eq!(a.chars().nth(5), Some('-'));
-        assert!(
-            a.chars()
-                .enumerate()
-                .filter(|(i, _)| *i != 5)
-                .all(|(_, c)| c.is_ascii_hexdigit() && (c.is_ascii_digit() || c.is_uppercase())),
-            "every non-dash character must be uppercase hex: {a}"
-        );
-        assert_ne!(a, b, "two generated codes must not collide in a test run");
     }
 
     #[test]

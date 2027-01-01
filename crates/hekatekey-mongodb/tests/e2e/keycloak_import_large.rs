@@ -583,6 +583,7 @@ async fn a_replaced_user_keeps_nothing_of_the_old_one() {
         sign_count: 0,
         transports: Vec::new(),
         label: String::new(),
+        passwordless: true,
         backup_eligible: false,
         backup_state: false,
     };

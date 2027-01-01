@@ -42,6 +42,7 @@ async fn passkeys_and_challenges_end_with_the_account_and_the_organization() {
         sign_count: 0,
         transports: Vec::new(),
         label: String::new(),
+        passwordless: true,
         backup_eligible: false,
         backup_state: false,
     };
@@ -103,6 +104,7 @@ async fn passkeys_are_read_linearizable() {
             sign_count: 0,
             transports: Vec::new(),
             label: "Key".into(),
+            passwordless: true,
             backup_eligible: false,
             backup_state: false,
         })
@@ -176,6 +178,7 @@ async fn zero_sign_count_update_conflicts_with_advancing_counter() {
             sign_count: 0,
             transports: Vec::new(),
             label: "Key".into(),
+            passwordless: true,
             backup_eligible: false,
             backup_state: false,
         })

@@ -14911,7 +14911,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What `POST /auth/mfa/verify` accepts: `totp`, `backup_code`."
+            "description": "What `POST /auth/mfa/verify` accepts: `totp`, `backup_code`, `webauthn`."
           },
           "mfaRequired": {
             "type": "boolean",
@@ -15001,7 +15001,7 @@
           "backupCodesRemaining": {
             "type": "integer",
             "format": "int32",
-            "description": "Unused backup codes left (zero when MFA is off).",
+            "description": "Unused backup codes left. With MFA off, those imported beside a passkey.",
             "minimum": 0
           },
           "enabled": {

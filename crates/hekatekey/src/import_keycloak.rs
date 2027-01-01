@@ -121,7 +121,10 @@ fn print_summary(summary: &ImportSummary) {
         "  passwords: {} imported (rehashed to Argon2id at first sign-in), {} kept (changed since the last import)",
         summary.passwords_imported, summary.passwords_kept
     );
-    println!("  TOTP: {} imported", summary.totp_imported);
+    println!(
+        "  second factors: {} TOTP devices, {} passkeys, recovery codes of {} users",
+        summary.totp_imported, summary.passkeys_imported, summary.recovery_codes_imported
+    );
     println!("  service accounts: {}", summary.service_accounts);
     println!("  client scopes: {}", summary.client_scopes);
     println!("  directories: {} created", summary.directories_created);

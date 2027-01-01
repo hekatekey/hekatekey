@@ -1188,6 +1188,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
               WHERE profile->>'phone_number_verified' = 'true' \
                 AND profile->>'phone_number' IS NOT NULL",
     },
+    Migration {
+        version: "0041_webauthn_passwordless",
+        description: "Which passkeys sign in without a password",
+        sql: crate::webauthn_store::PASSWORDLESS_MIGRATION,
+    },
 ];
 
 const VERIFIED_PHONE_UNIQUE_VERSION: &str = "0040_verified_phone_unique";

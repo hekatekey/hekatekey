@@ -6,6 +6,7 @@ use bson::{doc, Bson, Document};
 use chrono::Utc;
 use futures_util::future::try_join;
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_second_factors::mfa_to_store;
 use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
@@ -64,6 +65,34 @@ fn codes(enrollment: &Document) -> Result<Vec<String>, Error> {
             .collect()
     })?;
     Ok(codes.unwrap_or_default())
+}
+
+/// Whether `user_id` has an enrollment, confirmed or not.
+pub(super) async fn is_enrolled(tx: &mut Tx, user_id: Uuid) -> Result<bool, TxError> {
+    Ok(tx.find(MFA, doc! { "_id": uuid(user_id) }).await?.is_some())
+}
+
+/// Store the second factor `user_id` had on another server, whose secret is
+/// `stored` as this one keeps it. Returns whether they had none here.
+pub(super) async fn insert_imported(
+    tx: &mut Tx,
+    (org_id, user_id): (Uuid, Uuid),
+    (stored, confirmed): (&str, bool),
+    backup_code_hashes: &[String],
+) -> Result<bool, TxError> {
+    if is_enrolled(tx, user_id).await? {
+        return Ok(false);
+    }
+    let own = doc! {
+        "_id": uuid(user_id),
+        "org_id": uuid(org_id),
+        "secret_base32": stored,
+        "confirmed_at": confirmed.then(|| micros(now())),
+        "last_accepted_counter": confirmed.then_some(-1_i64),
+        "backup_codes": backup_code_hashes,
+    };
+    tx.insert_missing(MFA, own).await?;
+    Ok(true)
 }
 
 /// Run `work`, which hashes with Argon2id and is slow on purpose, off the async
@@ -217,6 +246,8 @@ impl MfaStore for FirestoreMfaStore {
                     )
                     .into());
                 }
+                // Those of a passkey, from an import: they stay.
+                pending.insert("backup_codes", codes(&found)?);
                 tx.delete(MFA, doc! { "_id": uuid(user_id) }).await?;
             }
             tx.insert_missing(MFA, pending.clone()).await
@@ -369,5 +400,48 @@ impl MfaStore for FirestoreMfaStore {
         let unused = self.current(user_id).await?;
         let unused = unused.as_ref().map(codes).transpose()?.unwrap_or_default();
         Ok(u32::try_from(unused.len()).unwrap_or(u32::MAX))
+    }
+
+    #[tracing::instrument(skip(self, totp_secret_base32, backup_code_hashes), fields(%org_id, %user_id))]
+    async fn import_second_factor(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        totp_secret_base32: Option<&str>,
+        backup_code_hashes: &[String],
+    ) -> Result<bool, Error> {
+        let own = mfa_to_store(totp_secret_base32, !backup_code_hashes.is_empty())?;
+        let Some(own) = own else {
+            return Ok(false);
+        };
+        let sealed = self.seeds.seal(user_id, &own.secret_base32)?;
+        let secret = (sealed.as_str(), own.confirmed);
+        transaction!(&self.db, |tx| {
+            // One made while either is being deleted goes with the second pass
+            // of that deletion.
+            let org = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) });
+            if org.await?.is_none() {
+                return Err(no_org(org_id).into());
+            }
+            if !tx.touch(USERS, uuid(user_id)).await? {
+                return Err(no_user(user_id).into());
+            }
+            insert_imported(tx, (org_id, user_id), secret, backup_code_hashes).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn delete_backup_codes(&self, user_id: Uuid) -> Result<bool, Error> {
+        transaction!(&self.db, |tx| {
+            let found = tx.find(MFA, doc! { "_id": uuid(user_id) }).await?;
+            let unused = found.as_ref().map(codes).transpose()?.unwrap_or_default();
+            if unused.is_empty() {
+                return Ok(false);
+            }
+            let none = doc! { "$set": { "backup_codes": [] } };
+            tx.update(MFA, uuid(user_id), none).await?;
+            end_sign_ins(tx, user_id).await?;
+            Ok(true)
+        })
     }
 }

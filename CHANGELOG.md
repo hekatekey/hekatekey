@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Import of Keycloak Passkeys, Security Keys and Recovery Codes**: `webauthn`, `webauthn-passwordless` and `recovery-authn-codes` credentials come with their user through `hekatekey import-keycloak`, `POST /admin/realms`, `partialImport` and `POST /admin/realms/{realm}/users` (which now takes `otp` too), on all four storage backends. `GET` and `DELETE /users/{id}/credentials` list and remove them, and a user whose second factor is a passkey can sign in with an imported recovery code instead. A `webauthn` credential stays a second factor: only `webauthn-passwordless` ones sign in without a password.
+
+### Changed
+- Backup codes have the format of Keycloak's recovery codes: 12 codes, `XXXX-XXXX-XXXX`, about 61 bits each (they were 10 codes of 40 bits). Codes made before keep working, and dashes are optional when typing one.
+- Importing a realm again no longer gives a TOTP device to an account that was there before: the user may have turned it off. The import reports it instead.
+
+### Fixed
+- A Keycloak TOTP secret with `secretEncoding: BASE32` was imported as if it were plain text, so the codes of the user's authenticator app were refused.
+- The import of a realm on DynamoDB left out the TOTP devices of its users without saying so.
+
 ## [0.7.0](https://github.com/hekatekey/hekatekey/compare/v0.6.0...v0.7.0) - 2026-12-31
 
 ### Added

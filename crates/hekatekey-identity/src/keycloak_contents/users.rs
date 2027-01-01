@@ -6,6 +6,10 @@ use crate::keycloak_import::{
     PlannedFederatedIdentity,
 };
 use crate::keycloak_representation::user;
+use crate::keycloak_second_factors::{
+    passkey_from_keycloak, recovery_codes_from_keycloak, ImportedPasskey, MAX_IMPORTED_PASSKEYS,
+    RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
+};
 use crate::oauth_client::GRANT_CLIENT_CREDENTIALS;
 use crate::required_actions::{RealmActions, RequiredAction};
 use crate::role::Role;
@@ -23,6 +27,8 @@ struct Credentials {
     password_hash: Option<String>,
     temporary_password: bool,
     totp_secret_base32: Option<Zeroizing<String>>,
+    passkeys: Vec<ImportedPasskey>,
+    recovery_code_hashes: Option<Vec<String>>,
 }
 
 const KNOWN: [&str; 21] = [
@@ -158,6 +164,8 @@ impl Reader<'_> {
             role: Role::Member,
             password_hash: credentials.password_hash,
             totp_secret_base32: credentials.totp_secret_base32,
+            passkeys: credentials.passkeys,
+            recovery_code_hashes: credentials.recovery_code_hashes.unwrap_or_default(),
             directory: None,
             required_actions,
             federated_identities,
@@ -323,9 +331,10 @@ impl Reader<'_> {
     }
 
     fn credentials(&mut self, subject: &str, body: &Map<String, Value>) -> Credentials {
-        const KNOWN: [&str; 8] = [
+        const KNOWN: [&str; 9] = [
             "id",
             "type",
+            "userLabel",
             "createdDate",
             "secretData",
             "credentialData",
@@ -334,7 +343,7 @@ impl Reader<'_> {
             "temporary",
         ];
         // Fields of the form `hashedSaltedValue` belongs to.
-        const DROPPED: [&str; 10] = [
+        const DROPPED: [&str; 9] = [
             "device",
             "salt",
             "hashIterations",
@@ -344,7 +353,6 @@ impl Reader<'_> {
             "period",
             "config",
             "federationLink",
-            "userLabel",
         ];
         let mut own = Credentials::default();
         let mut given: Vec<_> = self.list(body, "credentials");
@@ -361,6 +369,7 @@ impl Reader<'_> {
                 kind: kind.to_string(),
                 secret_data: text("secretData").map(str::to_string),
                 credential_data: text("credentialData").map(str::to_string),
+                user_label: text("userLabel").map(str::to_string),
                 priority: None,
                 temporary: Some(temporary),
             };
@@ -394,13 +403,55 @@ impl Reader<'_> {
                         self.refused.unsupported(subject, message);
                     }
                 },
+                WEBAUTHN | WEBAUTHN_PASSWORDLESS => match passkey_from_keycloak(&hashed()) {
+                    Ok(passkey) => self.passkey(subject, passkey, &mut own.passkeys),
+                    Err(_) => {
+                        let message = "a passkey that cannot be verified here";
+                        self.refused.unsupported(subject, message);
+                    }
+                },
+                RECOVERY_CODES if own.recovery_code_hashes.is_some() => {
+                    let message = "more than one set of recovery codes";
+                    self.refused.invalid(subject, message);
+                }
+                RECOVERY_CODES => match recovery_codes_from_keycloak(&hashed()) {
+                    Ok(hashes) => own.recovery_code_hashes = Some(hashes),
+                    Err(_) => {
+                        let message = "recovery codes that cannot be verified here";
+                        self.refused.unsupported(subject, message);
+                    }
+                },
                 _ => {
-                    let message = "credentials other than password and otp";
+                    let message =
+                        "credentials other than password, otp, passkeys and recovery codes";
                     self.refused.unsupported(subject, message);
                 }
             }
         }
+        let alone = own.totp_secret_base32.is_none() && own.passkeys.is_empty();
+        if alone
+            && own
+                .recovery_code_hashes
+                .as_ref()
+                .is_some_and(|codes| !codes.is_empty())
+        {
+            let message = "recovery codes without an OTP device or a passkey";
+            self.refused.unsupported(subject, message);
+        }
         own
+    }
+
+    /// Add `passkey` to a user's `own`: it is one user's, and once.
+    fn passkey(&mut self, subject: &str, passkey: ImportedPasskey, own: &mut Vec<ImportedPasskey>) {
+        if own.len() == MAX_IMPORTED_PASSKEYS {
+            let message = format!("more than {MAX_IMPORTED_PASSKEYS} passkeys");
+            self.refused.invalid(subject, &message);
+        } else if self.passkeys.insert(passkey.credential_id.clone()) {
+            own.push(passkey);
+        } else {
+            self.refused
+                .conflict(subject, "a passkey is in the representation twice");
+        }
     }
 
     fn service_account(

@@ -279,6 +279,8 @@ async fn open_keycloak_import() -> Option<(ImportStores, Guard)> {
     let stores = ImportStores {
         importer: Arc::new(MongoKeycloakImporter::new(test.db.clone())),
         keycloak: Arc::new(MongoKeycloakStore::new(test.db.clone())),
+        mfa: Arc::new(MongoMfaStore::new(test.db.clone())),
+        webauthn: Arc::new(MongoWebAuthnStore::new(test.db.clone())),
     };
     Some((stores, Guard(test)))
 }

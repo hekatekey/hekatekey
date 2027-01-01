@@ -11,11 +11,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_second_factors::{ImportedPasskey, PasskeysImported};
 use hekatekey_identity::webauthn::{
     hash_challenge, CoseAlgorithm, NewWebAuthnCredential, WebAuthnChallenge, WebAuthnChallengeKind,
     WebAuthnCredential, WebAuthnStore,
 };
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// Schema for WebAuthn / Passkeys credentials and single-use challenges.
@@ -55,6 +56,10 @@ CREATE INDEX IF NOT EXISTS hekatekey_webauthn_challenges_expires_at_idx
     ON hekatekey_webauthn_challenges (expires_at);
 "#;
 
+/// Whether a passkey signs in without a password; those there already do.
+pub const PASSWORDLESS_MIGRATION: &str = "ALTER TABLE hekatekey_webauthn_credentials \
+    ADD COLUMN IF NOT EXISTS passwordless BOOLEAN NOT NULL DEFAULT TRUE";
+
 pub struct PgWebAuthnStore {
     pool: PgPool,
 }
@@ -70,7 +75,8 @@ fn db_err(e: sqlx::Error) -> Error {
 }
 
 const CREDENTIAL_COLUMNS: &str = "id, account_id, credential_id, public_key_cose, algorithm, \
-    sign_count, transports, label, backup_eligible, backup_state, created_at, last_used_at";
+    sign_count, transports, label, passwordless, backup_eligible, backup_state, created_at, \
+    last_used_at";
 
 const CHALLENGE_COLUMNS: &str = "id, challenge, kind, account_id, org_id, \
     require_user_verification, created_at, expires_at, consumed_at";
@@ -97,6 +103,7 @@ fn credential_from_row(row: &sqlx::postgres::PgRow) -> Result<WebAuthnCredential
         sign_count,
         transports: row.try_get("transports").map_err(db_err)?,
         label: row.try_get("label").map_err(db_err)?,
+        passwordless: row.try_get("passwordless").map_err(db_err)?,
         backup_eligible: row.try_get("backup_eligible").map_err(db_err)?,
         backup_state: row.try_get("backup_state").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,
@@ -122,6 +129,55 @@ fn challenge_from_row(row: &sqlx::postgres::PgRow) -> Result<WebAuthnChallenge, 
         expires_at: row.try_get("expires_at").map_err(db_err)?,
         consumed_at: row.try_get("consumed_at").map_err(db_err)?,
     })
+}
+
+/// Give `user_id` the passkeys they had on another server, if the import
+/// `created` the account: one that was there may have removed them.
+pub(crate) async fn insert_imported(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    created: bool,
+    passkeys: &[ImportedPasskey],
+) -> Result<PasskeysImported, sqlx::Error> {
+    let mut done = PasskeysImported::default();
+    if passkeys.is_empty() {
+        return Ok(done);
+    }
+    if !created {
+        let own: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT credential_id FROM hekatekey_webauthn_credentials WHERE account_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let others = passkeys.iter().filter(|p| !own.contains(&p.credential_id));
+        done.left_out = others.count();
+        return Ok(done);
+    }
+    for passkey in passkeys {
+        let inserted = sqlx::query(
+            "INSERT INTO hekatekey_webauthn_credentials \
+                (id, account_id, credential_id, public_key_cose, algorithm, sign_count, \
+                 transports, label, passwordless) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (credential_id) DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(user_id)
+        .bind(&passkey.credential_id)
+        .bind(&passkey.public_key_cose)
+        .bind(passkey.algorithm.cose_id() as i32)
+        .bind(i64::from(passkey.sign_count))
+        .bind(&passkey.transports)
+        .bind(&passkey.label)
+        .bind(passkey.passwordless)
+        .execute(&mut *conn)
+        .await?;
+        match inserted.rows_affected() {
+            0 => done.elsewhere += 1,
+            _ => done.imported += 1,
+        }
+    }
+    Ok(done)
 }
 
 #[async_trait]
@@ -221,8 +277,9 @@ impl WebAuthnStore for PgWebAuthnStore {
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_webauthn_credentials \
                 (id, account_id, credential_id, public_key_cose, algorithm, \
-                 sign_count, transports, label, backup_eligible, backup_state) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 sign_count, transports, label, backup_eligible, backup_state, \
+                 passwordless) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              RETURNING {CREDENTIAL_COLUMNS}"
         ))
         .bind(Uuid::now_v7())
@@ -235,6 +292,7 @@ impl WebAuthnStore for PgWebAuthnStore {
         .bind(&credential.label)
         .bind(credential.backup_eligible)
         .bind(credential.backup_state)
+        .bind(credential.passwordless)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| match &e {

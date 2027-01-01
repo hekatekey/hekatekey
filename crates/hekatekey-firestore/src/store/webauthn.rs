@@ -5,10 +5,11 @@
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use bson::{doc, Document};
+use bson::{doc, Bson, Document};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_second_factors::{ImportedPasskey, PasskeysImported};
 use hekatekey_identity::webauthn::{
     hash_challenge, CoseAlgorithm, NewWebAuthnCredential, WebAuthnChallenge, WebAuthnChallengeKind,
     WebAuthnCredential, WebAuthnStore,
@@ -51,6 +52,8 @@ fn credential_from(document: &Document) -> Result<WebAuthnCredential, Error> {
         sign_count: document.count("sign_count")?,
         transports: document.texts("transports")?,
         label: document.text("label")?,
+        // Absent: registered here, before there was another kind.
+        passwordless: document.opt("passwordless", Bson::as_bool)?.unwrap_or(true),
         backup_eligible: document.flag("backup_eligible")?,
         backup_state: document.flag("backup_state")?,
         created_at: document.at("created_at")?,
@@ -165,6 +168,67 @@ fn revision(user: Option<Document>) -> Result<Option<Option<Uuid>>, Error> {
     user.map(|user| user.opt_uuid("passkeys_rev")).transpose()
 }
 
+fn passkey_document(id: Uuid, credential: &NewWebAuthnCredential) -> Document {
+    doc! {
+        "_id": uuid(id),
+        "user_id": uuid(credential.account_id),
+        "credential_id": bytes(&credential.credential_id),
+        "public_key_cose": bytes(&credential.public_key_cose),
+        "algorithm": credential.algorithm.cose_id(),
+        "sign_count": i64::from(credential.sign_count),
+        "transports": &credential.transports,
+        "label": &credential.label,
+        "passwordless": credential.passwordless,
+        "backup_eligible": credential.backup_eligible,
+        "backup_state": credential.backup_state,
+        "created_at": micros(now()),
+        "last_used_at": null,
+    }
+}
+
+/// Give `user_id` the passkeys they had on another server, if the import
+/// `created` the account: one that was there may have removed them.
+pub(super) async fn insert_imported(
+    tx: &mut Tx,
+    user_id: Uuid,
+    created: bool,
+    passkeys: &[ImportedPasskey],
+) -> Result<PasskeysImported, TxError> {
+    let mut done = PasskeysImported::default();
+    if passkeys.is_empty() {
+        return Ok(done);
+    }
+    if !created {
+        let of_user = doc! { "user_id": uuid(user_id) };
+        let mut own = Vec::new();
+        for passkey in tx.list(WEBAUTHN_CREDENTIALS, of_user).await? {
+            own.push(passkey.bytes("credential_id")?);
+        }
+        let others = passkeys.iter().filter(|p| !own.contains(&p.credential_id));
+        done.left_out = others.count();
+        return Ok(done);
+    }
+    for passkey in passkeys {
+        let name = URL_SAFE_NO_PAD.encode(&passkey.credential_id);
+        let name = [name.as_str()];
+        let value = passkey_value(&name);
+        if value.owner_in(tx).await?.is_some() {
+            done.elsewhere += 1;
+            continue;
+        }
+        let id = Uuid::now_v7();
+        let taken = || Error::invalid("credential_id", "this passkey is already registered");
+        value.claim(tx, &id.to_string(), taken).await?;
+        let document = passkey_document(id, &passkey.for_account(user_id));
+        tx.insert_missing(WEBAUTHN_CREDENTIALS, document).await?;
+        done.imported += 1;
+    }
+    if done.imported > 0 {
+        passkeys_changed(tx, user_id, Uuid::new_v4()).await?;
+    }
+    Ok(done)
+}
+
 #[async_trait]
 impl WebAuthnStore for FirestoreWebAuthnStore {
     #[tracing::instrument(skip(self, challenge))]
@@ -241,20 +305,7 @@ impl WebAuthnStore for FirestoreWebAuthnStore {
         credential: NewWebAuthnCredential,
     ) -> Result<WebAuthnCredential, Error> {
         let (id, rev, user_id) = (Uuid::now_v7(), Uuid::new_v4(), credential.account_id);
-        let document = doc! {
-            "_id": uuid(id),
-            "user_id": uuid(user_id),
-            "credential_id": bytes(&credential.credential_id),
-            "public_key_cose": bytes(&credential.public_key_cose),
-            "algorithm": credential.algorithm.cose_id(),
-            "sign_count": i64::from(credential.sign_count),
-            "transports": &credential.transports,
-            "label": &credential.label,
-            "backup_eligible": credential.backup_eligible,
-            "backup_state": credential.backup_state,
-            "created_at": micros(now()),
-            "last_used_at": null,
-        };
+        let document = passkey_document(id, &credential);
         let created = credential_from(&document)?;
         let name = URL_SAFE_NO_PAD.encode(&credential.credential_id);
         let taken = || Error::invalid("credential_id", "this passkey is already registered");

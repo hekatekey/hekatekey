@@ -552,6 +552,7 @@ pub fn fixture_context(page: Page) -> Value {
                 "override_link": false,
                 "email_verification_available": true,
                 "requires_totp": false,
+                "accepts_code": false,
                 "webauthn": null,
             },
         }),

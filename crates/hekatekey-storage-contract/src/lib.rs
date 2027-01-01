@@ -37,6 +37,7 @@ use hekatekey_identity::storage::{
     JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, OidcStore, Provisioner,
     RefreshTokenStorage, Storage, SubjectSaltStore, TokenBindingStore,
 };
+use hekatekey_identity::webauthn::WebAuthnStore;
 use uuid::Uuid;
 
 pub mod administration;
@@ -230,6 +231,8 @@ macro_rules! identity_contract {
             login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
             login_hardening::audit_events_are_recorded_sanitized_filtered_and_paginated,
             login_hardening::unused_backup_codes_are_counted,
+            login_hardening::a_second_factor_of_another_server_is_stored_once,
+            login_hardening::recovery_codes_without_totp_outlive_enrolling_one,
             password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
             password_reset::a_new_reset_supersedes_the_previous_pending_one,
             password_reset::an_expired_reset_cannot_be_redeemed,
@@ -335,6 +338,8 @@ macro_rules! ssf_stream_contract {
 pub struct ImportStores {
     pub importer: Arc<dyn KeycloakImporter>,
     pub keycloak: Arc<dyn KeycloakStore>,
+    pub mfa: Arc<dyn MfaStore>,
+    pub webauthn: Arc<dyn WebAuthnStore>,
 }
 
 /// [`identity_contract!`] for a backend that has a `KeycloakImporter`; `$open`
@@ -347,6 +352,8 @@ macro_rules! keycloak_import_contract {
             keycloak_import::a_client_imported_again_has_only_what_the_export_gives,
             keycloak_import::a_new_realm_has_its_own_scopes_only,
             keycloak_import::a_client_put_in_a_realm_is_restricted_as_it_was,
+            keycloak_import::second_factors_come_with_their_user,
+            keycloak_import::second_factors_do_not_come_back,
         }
     };
 }

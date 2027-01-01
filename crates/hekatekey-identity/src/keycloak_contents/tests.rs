@@ -1,3 +1,7 @@
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use sha2::{Digest, Sha512};
+
 use super::*;
 use crate::keycloak_import::PlannedScopeMapping;
 use crate::keycloak_realm::REALM_COLLECTIONS;
@@ -113,6 +117,43 @@ fn every_collection_is_read_or_refused() {
     }
 }
 
+/// The `secretData` of one unused recovery code.
+fn recovery_codes() -> String {
+    let hash = STANDARD.encode(Sha512::digest(b"ABCDEFGH1234"));
+    json!({ "codes": [{ "number": 1, "encodedHashedValue": hash }] }).to_string()
+}
+
+#[test]
+fn passkeys_and_recovery_codes_are_kept() {
+    use crate::webauthn::{encode_cose_public_key, CosePublicKey};
+    let key = encode_cose_public_key(&CosePublicKey::Es256 {
+        x: [1; 32],
+        y: [2; 32],
+    });
+    let passkey = |id: &[u8], kind: &str| {
+        json!({ "type": kind, "userLabel": "Phone", "secretData": "{}",
+            "credentialData": json!({ "credentialId": STANDARD.encode(id), "counter": 3,
+                "credentialPublicKey": URL_SAFE_NO_PAD.encode(&key) }).to_string() })
+    };
+    let codes = json!({ "type": "recovery-authn-codes", "secretData": recovery_codes(),
+        "credentialData": json!({ "algorithm": "SHA-512", "total": 12 }).to_string() });
+    let ada = json!({ "username": "ada", "credentials": [
+        passkey(b"one", "webauthn"), passkey(b"two", "webauthn-passwordless"), codes ] });
+    let read = read_body(json!({ "users": [ada] })).expect("read");
+    let user = &read.users[0].user;
+    assert_eq!(user.passkeys.len(), 2);
+    assert_eq!(
+        (user.passkeys[0].label.as_str(), user.passkeys[0].sign_count),
+        ("Phone", 3)
+    );
+    assert_eq!(user.recovery_code_hashes.len(), 1);
+
+    let one =
+        |name: &str| json!({ "username": name, "credentials": [passkey(b"one", "webauthn")] });
+    let twice = refused(json!({ "users": [one("ada"), one("bob")] }));
+    assert_eq!(twice.conflicts.len(), 1, "{twice:?}");
+}
+
 #[test]
 fn each_unsupported_part_is_named_without_its_value() {
     let user = |part: Value| {
@@ -159,8 +200,22 @@ fn each_unsupported_part_is_named_without_its_value() {
             "clientConsents",
         ),
         (
-            user(json!({ "credentials": [{ "type": "webauthn", "secretData": "hidden" }] })),
+            user(json!({ "credentials": [{ "type": "hidden", "secretData": "hidden" }] })),
             "credentials other than",
+        ),
+        (
+            user(json!({ "credentials": [{ "type": "webauthn", "credentialData": "hidden" }] })),
+            "a passkey that cannot be verified",
+        ),
+        (
+            user(json!({ "credentials": [{ "type": "recovery-authn-codes",
+                "secretData": "hidden" }] })),
+            "recovery codes that cannot be verified",
+        ),
+        (
+            user(json!({ "credentials": [{ "type": "recovery-authn-codes",
+                "secretData": recovery_codes(), "credentialData": "{}" }] })),
+            "recovery codes without",
         ),
         (
             user(json!({ "credentials": [{ "type": "password", "secretData": "hidden" }] })),

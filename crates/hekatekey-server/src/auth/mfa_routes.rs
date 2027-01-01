@@ -65,7 +65,7 @@ pub struct MfaChallengeResponse {
     /// password until it expires.
     pub challenge_token: String,
     pub expires_at: DateTime<Utc>,
-    /// What `POST /auth/mfa/verify` accepts: `totp`, `backup_code`.
+    /// What `POST /auth/mfa/verify` accepts: `totp`, `backup_code`, `webauthn`.
     pub methods: Vec<String>,
 }
 
@@ -104,7 +104,7 @@ pub struct MfaChallengeToken {
 pub struct MfaStatus {
     /// Whether sign-in asks for a second factor.
     pub enabled: bool,
-    /// Unused backup codes left (zero when MFA is off).
+    /// Unused backup codes left. With MFA off, those imported beside a passkey.
     pub backup_codes_remaining: u32,
 }
 
@@ -192,6 +192,29 @@ pub(crate) async fn check_second_factor(
     }
     .map_err(|e| mfa_error(auth, "checking a second factor", e))?;
     Ok(ok.then(|| code.method()))
+}
+
+/// Whether the second step of a sign-in takes a code: with TOTP on, or from a
+/// user who `has_passkeys` and recovery codes left (which an import brought).
+/// Codes alone are not a second factor: nobody is asked for one then.
+pub(crate) async fn accepts_code(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    has_passkeys: bool,
+) -> Result<bool, ApiError> {
+    let mfa = &auth.hardening.mfa;
+    let totp = mfa
+        .is_totp_enabled(user_id)
+        .await
+        .map_err(|e| internal_error("reading MFA status", e))?;
+    if totp || !has_passkeys {
+        return Ok(totp);
+    }
+    let unused = mfa
+        .count_unused_backup_codes(user_id)
+        .await
+        .map_err(|e| internal_error("counting backup codes", e))?;
+    Ok(unused > 0)
 }
 
 /// Proof beyond the session cookie for a sensitive MFA change — see the
@@ -340,6 +363,8 @@ pub(crate) async fn begin_mfa_challenge(
     let mut methods = Vec::new();
     if totp {
         methods.extend(["totp".to_string(), "backup_code".to_string()]);
+    } else if accepts_code(auth, user_id, !passkeys.is_empty()).await? {
+        methods.push("backup_code".to_string());
     }
     if allow_webauthn && !passkeys.is_empty() {
         methods.push("webauthn".to_string());
@@ -705,13 +730,10 @@ pub async fn mfa_status(
         .is_totp_enabled(user.user_id)
         .await
         .map_err(|e| internal_error("reading MFA status", e))?;
-    let backup_codes_remaining = if enabled {
-        mfa.count_unused_backup_codes(user.user_id)
-            .await
-            .map_err(|e| internal_error("counting backup codes", e))?
-    } else {
-        0
-    };
+    let backup_codes_remaining = mfa
+        .count_unused_backup_codes(user.user_id)
+        .await
+        .map_err(|e| internal_error("counting backup codes", e))?;
     Ok(Json(MfaStatus {
         enabled,
         backup_codes_remaining,

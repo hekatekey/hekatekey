@@ -779,7 +779,8 @@ async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
     assert_eq!(seeds.open(user, &sealed).unwrap().as_str(), seed);
 
     sqlx::raw_sql(
-        "DELETE FROM hekatekey_mfa; \
+        // Its account goes too: only a new one gets a second factor.
+        "DELETE FROM hekatekey_organizations; DELETE FROM hekatekey_users; \
          ALTER TABLE hekatekey_mfa ADD CHECK (starts_with(secret_base32, 'v1.'))",
     )
     .execute(&pool)

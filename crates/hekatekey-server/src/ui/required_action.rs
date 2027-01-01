@@ -1257,6 +1257,7 @@ async fn register_webauthn(
             sign_count: verified.sign_count,
             transports: verified.transports.clone(),
             label,
+            passwordless: true,
             backup_eligible: verified.backup_eligible,
             backup_state: verified.backup_state,
         })

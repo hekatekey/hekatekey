@@ -1,9 +1,16 @@
 //! A UserRepresentation.
 
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 use super::Refusal;
-use crate::keycloak_import::{password_hash_from_keycloak, CredentialExport};
+use crate::keycloak_import::{
+    password_hash_from_keycloak, totp_secret_from_keycloak, CredentialExport,
+};
+use crate::keycloak_second_factors::{
+    passkey_from_keycloak, recovery_codes_from_keycloak, ImportedPasskey, MAX_IMPORTED_PASSKEYS,
+    RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
+};
 use crate::org_store::usable_email;
 use crate::required_actions::{RealmActions, RequiredAction};
 
@@ -31,7 +38,7 @@ pub struct PasswordCredential {
 
 /// The password among a representation's `credentials` (plaintext only).
 pub fn password(body: &Map<String, Value>) -> Result<Option<Password>, Refusal> {
-    match password_credential(body)? {
+    match password_among(body, &[])? {
         None => Ok(None),
         Some(PasswordCredential {
             secret: PasswordSecret::Plain(value),
@@ -46,28 +53,62 @@ pub fn password(body: &Map<String, Value>) -> Result<Option<Password>, Refusal> 
     }
 }
 
-/// The password credential among a representation's `credentials`, accepting
+/// The credentials a new user may have besides a password.
+const SECOND_FACTORS: [&str; 4] = ["otp", WEBAUTHN, WEBAUTHN_PASSWORDLESS, RECOVERY_CODES];
+
+/// The password credential among a new user's `credentials`, accepting
 /// either plaintext `value` or Keycloak's `secretData`/`credentialData` hashes.
+/// Its other credentials are [`second_factors`].
 pub fn password_credential(
     body: &Map<String, Value>,
 ) -> Result<Option<PasswordCredential>, Refusal> {
-    let Some(credentials) = body.get("credentials").and_then(Value::as_array) else {
-        return Ok(None);
+    password_among(body, &SECOND_FACTORS)
+}
+
+fn credentials(body: &Map<String, Value>) -> impl Iterator<Item = (&str, &Value)> {
+    let credentials = body.get("credentials").and_then(Value::as_array);
+    credentials.into_iter().flatten().map(|credential| {
+        let kind = credential.get("type").and_then(Value::as_str);
+        (kind.unwrap_or("password"), credential)
+    })
+}
+
+/// A credential as Keycloak stores it. Empty fields are absent.
+fn stored(kind: &str, credential: &Value) -> CredentialExport {
+    let text = |name: &str| {
+        let value = credential.get(name).and_then(Value::as_str);
+        value.filter(|s| !s.is_empty()).map(str::to_string)
     };
-    for credential in credentials {
-        let kind = credential
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("password");
+    CredentialExport {
+        kind: kind.to_string(),
+        secret_data: text("secretData"),
+        credential_data: text("credentialData"),
+        user_label: text("userLabel"),
+        priority: None,
+        temporary: credential.get("temporary").and_then(Value::as_bool),
+    }
+}
+
+/// The password among the `credentials`, where those of the kinds `others`
+/// are somebody else's to read.
+fn password_among(
+    body: &Map<String, Value>,
+    others: &[&str],
+) -> Result<Option<PasswordCredential>, Refusal> {
+    for (kind, credential) in credentials(body) {
+        if others.contains(&kind) {
+            continue;
+        }
         if kind != "password" {
+            let supported = ["password"].iter().chain(others);
+            let supported: Vec<&str> = supported.copied().collect();
             return Err(Refusal::unsupported(format!(
-                "credentials of type {kind:?} are not supported: only password"
+                "credentials of type {kind:?} are not supported: only {}",
+                supported.join(", ")
             )));
         }
-        let temporary = credential
-            .get("temporary")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let export = stored(kind, credential);
+        let temporary = export.temporary.unwrap_or(false);
         if let Some(value) = credential
             .get("value")
             .and_then(Value::as_str)
@@ -78,24 +119,7 @@ pub fn password_credential(
                 temporary,
             }));
         }
-        let secret_data = credential
-            .get("secretData")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let credential_data = credential
-            .get("credentialData")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if secret_data.is_some() || credential_data.is_some() {
-            let export = CredentialExport {
-                kind: "password".to_string(),
-                secret_data,
-                credential_data,
-                priority: None,
-                temporary: Some(temporary),
-            };
+        if export.secret_data.is_some() || export.credential_data.is_some() {
             let hash = password_hash_from_keycloak(&export)
                 .map_err(|_| Refusal::invalid("invalid or unsupported password hash credential"))?;
             return Ok(Some(PasswordCredential {
@@ -105,6 +129,68 @@ pub fn password_credential(
         }
     }
     Ok(None)
+}
+
+/// What a new user has besides a password, as Keycloak stored it.
+#[derive(Default)]
+pub struct SecondFactors {
+    pub totp_secret_base32: Option<Zeroizing<String>>,
+    pub passkeys: Vec<ImportedPasskey>,
+    /// As [`crate::mfa::verify_backup_code_hash`] checks them.
+    pub recovery_code_hashes: Vec<String>,
+}
+
+impl SecondFactors {
+    pub fn is_empty(&self) -> bool {
+        self.totp_secret_base32.is_none()
+            && self.passkeys.is_empty()
+            && self.recovery_code_hashes.is_empty()
+    }
+}
+
+/// The TOTP device, passkeys and recovery codes among a new user's
+/// `credentials`. Errors never quote them.
+pub fn second_factors(body: &Map<String, Value>) -> Result<SecondFactors, Refusal> {
+    let mut own = SecondFactors::default();
+    let mut recovery = None;
+    for (kind, credential) in credentials(body) {
+        let export = stored(kind, credential);
+        let refused = |e: String| Refusal::invalid(format!("credential of type {kind}: {e}"));
+        match kind {
+            "otp" if own.totp_secret_base32.is_some() => {
+                return Err(Refusal::unsupported("more than one otp credential"));
+            }
+            "otp" => {
+                own.totp_secret_base32 = Some(totp_secret_from_keycloak(&export).map_err(refused)?);
+            }
+            WEBAUTHN | WEBAUTHN_PASSWORDLESS => {
+                let passkey = passkey_from_keycloak(&export).map_err(refused)?;
+                let mut known = own.passkeys.iter();
+                if known.any(|other| other.credential_id == passkey.credential_id) {
+                    return Err(refused("the same passkey twice".to_string()));
+                }
+                if own.passkeys.len() == MAX_IMPORTED_PASSKEYS {
+                    return Err(refused(format!("more than {MAX_IMPORTED_PASSKEYS}")));
+                }
+                own.passkeys.push(passkey);
+            }
+            RECOVERY_CODES if recovery.is_some() => {
+                return Err(refused("more than one set".to_string()));
+            }
+            RECOVERY_CODES => {
+                recovery = Some(recovery_codes_from_keycloak(&export).map_err(refused)?);
+            }
+            _ => {}
+        }
+    }
+    own.recovery_code_hashes = recovery.unwrap_or_default();
+    let alone = own.totp_secret_base32.is_none() && own.passkeys.is_empty();
+    if alone && !own.recovery_code_hashes.is_empty() {
+        return Err(Refusal::unsupported(
+            "recovery codes need an otp or a webauthn credential beside them",
+        ));
+    }
+    Ok(own)
 }
 
 /// Maximum number of attribute keys on a user or group representation.
