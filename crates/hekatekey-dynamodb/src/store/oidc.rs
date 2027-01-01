@@ -52,7 +52,7 @@ pub(crate) fn phone_sentinel<'a>(phone: &'a [&'a str]) -> Unique<'a> {
     }
 }
 
-fn origin_key(origin_lower: &str, client_id: &str) -> Key {
+pub(crate) fn origin_key(origin_lower: &str, client_id: &str) -> Key {
     Key::new(
         format!("ORIGIN#{}", hashed(&[origin_lower])),
         format!("CLIENT#{}", hashed(&[client_id])),

@@ -159,6 +159,25 @@ impl DynamoScimStore {
             revision,
         })
     }
+
+    /// Undo a SCIM link on a pre-existing member during import rollback without
+    /// deleting their membership or account.
+    pub(crate) async fn unlink_scim_user(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        user_name_key: &str,
+    ) -> Result<(), Error> {
+        let org_str = org_id.to_string();
+        let owner = user_id.to_string();
+        let mut tx = Tx::new();
+        tx.delete(&self.table, scim_user_key(org_id, user_id), None);
+        scim_username_sentinel(&[&org_str, user_name_key]).release(&self.table, &mut tx, &owner);
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("unlink scim user"))
+    }
 }
 
 #[async_trait]

@@ -45,6 +45,23 @@ pub fn client_uuid(client_id: &str) -> Uuid {
     Uuid::new_v5(&CLIENT_NAMESPACE, client_id.as_bytes())
 }
 
+/// Canonical origin (`scheme://host[:port]`) of a redirect URI, if valid.
+fn redirect_origin_of(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let origin = match parsed.port() {
+        Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
+        _ => format!("{scheme}://{host}"),
+    }
+    .to_ascii_lowercase();
+    is_origin(&origin).then_some(origin)
+}
+
 /// The origins `webOrigins` names besides the redirect URIs' own (`+`),
 /// which are always allowed.
 fn origins(value: &Value) -> Result<Vec<String>, String> {
@@ -144,10 +161,28 @@ pub fn representation(
             .unwrap_or_else(|| Value::Array(vec![]))
     };
     let attributes = attributes(&metadata, extras, policy);
-    // As written (with `+`) while it still says what is in force.
+    // As written (with `+` or explicit redirect-URI origins kept by realm
+    // import) while it still matches the extra origins in force on the policy.
+    let redirect_origins: Vec<String> = metadata
+        .get("redirect_uris")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(redirect_origin_of)
+        .collect();
     let web_origins = extras
         .get("webOrigins")
-        .filter(|raw| origins(raw).is_ok_and(|o| o == policy.web_origins))
+        .filter(|raw| {
+            origins(raw).is_ok_and(|o| {
+                o == policy.web_origins
+                    || o.iter()
+                        .filter(|origin| !redirect_origins.contains(origin))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        == policy.web_origins
+            })
+        })
         .cloned()
         .unwrap_or_else(|| json!(policy.web_origins));
     let mut value = json!({
