@@ -63,12 +63,16 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     let name = realm_name(org.org_id, org.slug.clone());
     let mut realm = realm_json(&id, &name, &org.name, is_master || !org.suspended);
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
+        let projected_flows = super::authentication_flows::project_realm_flows(&stored);
         // One kept before it had a place of its own is not in force.
         let kept = stored
             .into_iter()
             .filter(|(key, _)| !is_setting(key) && !key.starts_with("_hk"));
         for (key, value) in kept {
             realm[key] = value;
+        }
+        if let Some(flows) = projected_flows {
+            realm["authenticationFlows"] = flows;
         }
     }
     if let Some(server) = state.keycloak().realm_mail_server(org.org_id).await? {

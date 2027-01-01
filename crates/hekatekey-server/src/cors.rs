@@ -542,6 +542,8 @@ mod tests {
         assert!(matches!(kind("/oauth/userinfo"), Some(Kind::Token { .. })));
         for path in [
             "/admin/serverinfo",
+            "/admin/master/console/whoami",
+            "/admin/acme/console/whoami",
             "/admin/realms",
             "/admin/realms/a/users/",
         ] {
@@ -549,6 +551,7 @@ mod tests {
         }
         for path in [
             "/admin/organizations",
+            "/admin/a/b/console/whoami",
             "/admin/realms-of-another-kind",
             "/oauth/authorize",
             "/oauth/logout",

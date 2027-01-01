@@ -112,7 +112,16 @@ pub(crate) async fn realm_named(
 /// Whether `path` is the Keycloak Admin API's.
 pub(crate) fn is_admin_api(path: &str) -> bool {
     let path = path.trim_end_matches('/');
-    path == "/admin/serverinfo" || path == "/admin/realms" || path.starts_with("/admin/realms/")
+    if path == "/admin/serverinfo" || path == "/admin/realms" || path.starts_with("/admin/realms/")
+    {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/admin/") {
+        if let Some(realm) = rest.strip_suffix("/console/whoami") {
+            return !realm.is_empty() && !realm.contains('/');
+        }
+    }
+    false
 }
 
 /// The realm that says it issued `token`, when `path` is the Keycloak Admin

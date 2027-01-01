@@ -76,6 +76,7 @@ mod sessions;
 pub mod settings;
 mod token;
 pub(super) mod users;
+mod whoami;
 
 use axum::extract::{FromRequestParts, MatchedPath};
 use axum::http::request::Parts;
@@ -127,6 +128,7 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             post(token::token),
         )
         .at("/admin/serverinfo", get(server_info))
+        .at("/admin/{realm}/console/whoami", get(whoami::get))
         .at("/admin/realms", get(realms::list).post(realms::create))
         .at(
             r,
