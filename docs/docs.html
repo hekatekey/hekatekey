@@ -17,9 +17,9 @@
 <script src="site-state.js"></script>
 <style>
 html { scroll-behavior: smooth; scroll-padding-top: 84px; overflow-x: clip; }
-@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
-@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
-@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/hekatekey-display-500.woff2') format('woff2'); }
+@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/hekatekey-display-600.woff2') format('woff2'); }
+@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/hekatekey-display-700.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
@@ -37,6 +37,7 @@ html { scroll-behavior: smooth; scroll-padding-top: 84px; overflow-x: clip; }
   --ty-line: rgb(28 26 23 / 0.13); --ty-line-strong: rgb(28 26 23 / 0.30);
   --syn-kw: #1f3f8f; --syn-str: #15623b; --syn-num: #985a0b; --syn-key: #3a2373; --syn-cmt: #6c655b;
   --ty-shadow: 0 12px 32px rgb(28 26 23 / 0.12);
+  --ty-font-display: 'HekateKey Display', 'Inter', system-ui, sans-serif;
   --ty-font-sans: 'Inter', system-ui, -apple-system, sans-serif;
   --ty-font-mono: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
 }
@@ -69,7 +70,7 @@ code { font-family: var(--ty-font-mono); font-size: 0.87em; background: var(--ty
 .topbar { position: sticky; top: 0; z-index: 40; height: 64px; background: color-mix(in srgb, var(--ty-bg) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--ty-line); }
 .topbar-inner { max-width: 1360px; margin: 0 auto; height: 100%; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .top-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ty-ink); font-weight: 700; font-size: 17px; letter-spacing: -0.02em; flex: none; }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ty-ink); font-family: var(--ty-font-display); font-weight: 700; font-size: 18px; letter-spacing: -0.02em; flex: none; }
 .brand:hover { text-decoration: none; color: var(--ty-ink); }
 .brand img { width: 28px; height: 28px; border-radius: 6px; }
 .brand-sub { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-brand); background: var(--ty-brand-soft); padding: 2px 7px; border-radius: 999px; font-weight: 600; }
@@ -132,7 +133,7 @@ code { font-family: var(--ty-font-mono); font-size: 0.87em; background: var(--ty
 .doc-section { padding-bottom: 52px; margin-bottom: 52px; border-bottom: 1px solid var(--ty-line); }
 .doc-section:last-child { border-bottom: 0; }
 .doc-kicker { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-brand); margin-bottom: 6px; }
-.doc-section h1, .doc-section h2 { margin: 0 0 14px; font-weight: 700; letter-spacing: -0.02em; color: var(--ty-ink); line-height: 1.18; }
+.doc-section h1, .doc-section h2 { margin: 0 0 14px; font-family: var(--ty-font-display); font-weight: 700; letter-spacing: -0.02em; color: var(--ty-ink); line-height: 1.18; }
 .doc-section h1 { font-size: clamp(26px, 3vw, 34px); }
 .doc-section h2 { font-size: clamp(22px, 2.5vw, 26px); }
 .doc-section h3 { margin: 26px 0 10px; font-size: 18px; font-weight: 700; color: var(--ty-ink); }
@@ -215,7 +216,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       </button>
       <a class="brand" href="index.html">
         <img src="logo-mark.svg" alt="HekateKey mark" width="28" height="28">
-        <span>hekatekey</span>
+        <span>HekateKey</span>
         <span class="brand-sub">docs · v0.8.0+</span>
       </a>
     </div>

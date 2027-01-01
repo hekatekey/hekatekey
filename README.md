@@ -373,6 +373,17 @@ key rotation answer `503` until unsealed via `--unseal-passphrase-file <path>`
 | [`hekatekey`](https://crates.io/crates/hekatekey) | Standalone `hekatekey` CLI binary (`init`, `serve`, `import-keycloak`, `openapi`, `mcp`). |
 | [`hekatekey-lambda`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-lambda) | Native ARM64 AWS Lambda Web Functions binary (`bootstrap`) wrapping `hekatekey-server` directly over Function URLs, API Gateway, and ALB. |
 
+## Why Hekate
+
+Hekate is a Greek goddess of keys, doorways and crossroads. The Orphic Hymn
+calls her *kleidouchos*, the one who holds the key. Ovid gives her three faces,
+to watch the place where three roads meet. Hesiod says she gives a great catch
+easily, and as easily takes it away.
+
+HekateKey is our reading of that story: it keeps the keys, stands where a person,
+an AI agent and a service meet, and can take access back. Read the
+[full story and its sources](https://hekatekey.dev/brand.html#hekate).
+
 ## Development
 
 ```sh

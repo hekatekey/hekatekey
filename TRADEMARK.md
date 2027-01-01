@@ -12,6 +12,8 @@ The following marks are proprietary assets of HekateKey (**All Rights Reserved**
 - The HekateKey architectural threshold-gate & three-ward key emblem (`docs/logo-mark.svg`, `docs/brand/hekatekey-mark.svg`, `docs/brand/hekatekey-icon-1024.png`)
 - The HekateKey horizontal wordmark lockup (`docs/brand/hekatekey-lockup.svg`)
 
+The **HekateKey Display** font files (`docs/fonts/hekatekey-display-*.woff2`) are licensed separately, under the [SIL Open Font License 1.1](docs/fonts/OFL-HekateKeyDisplay.txt). That license covers the font software only; it grants no right to the marks above.
+
 ## Permitted Uses (No Prior Permission Needed)
 
 You may use the official, unmodified HekateKey name and press-kit logos to:
