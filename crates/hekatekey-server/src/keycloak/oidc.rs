@@ -79,6 +79,17 @@ fn no_realm() -> Response {
     )
 }
 
+/// Decode one path segment without treating a literal plus as a space.
+fn decode_realm_name(raw: &str) -> Option<String> {
+    let encoded = format!("realm={}", raw.replace('+', "%2B"));
+    let mut fields = form_urlencoded::parse(encoded.as_bytes());
+    let (_, name) = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(name.into_owned())
+}
+
 /// The realm `name` and its issuer, when an organization has that slug, to
 /// the letter, and tokens are configured. In another case it would be a
 /// second issuer for the same realm.
@@ -126,13 +137,16 @@ pub(crate) async fn issuing_realm(
         .get("iss")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some((_, name)) = issuer.rsplit_once("/realms/") else {
+    let Some((_, raw_name)) = issuer.rsplit_once("/realms/") else {
         return Ok(None);
     };
-    if !hekatekey_identity::slug::is_valid_slug(name) {
+    let Some(name) = decode_realm_name(raw_name) else {
+        return Ok(None);
+    };
+    if !hekatekey_identity::slug::is_valid_slug(&name) {
         return Ok(None);
     }
-    Ok(realm_named(state, name)
+    Ok(realm_named(state, &name)
         .await?
         .filter(|(_, realm_issuer)| realm_issuer == issuer)
         .map(|(realm, _)| realm))
@@ -168,10 +182,13 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
         }
         response
     };
-    if !hekatekey_identity::slug::is_valid_slug(name) {
+    let Some(name) = decode_realm_name(name) else {
+        return refused(no_realm());
+    };
+    if !hekatekey_identity::slug::is_valid_slug(&name) {
         return refused(no_realm());
     }
-    let (realm, issuer) = match realm_named(&realms.state, name).await {
+    let (realm, issuer) = match realm_named(&realms.state, &name).await {
         Ok(Some(found)) => found,
         Ok(None) => return refused(no_realm()),
         Err(e) => return refused(e.into_response()),
@@ -300,7 +317,10 @@ async fn serve(
                     } else {
                         "login"
                     };
-                    let route = format!("/auth/broker/{}/{alias}/{mapped_action}", realm.name);
+                    let route = format!(
+                        "/auth/broker/{}/{alias}/{mapped_action}",
+                        super::realm_path_segment(&realm.name)
+                    );
                     return handle(&state, api, &realm, &issuer, &route, request).await;
                 }
                 if !alias.is_empty() && action == "token" {
@@ -887,6 +907,25 @@ async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realm_names_have_one_canonical_path_segment() {
+        assert_eq!(super::super::realm_path_segment("My Realm"), "My%20Realm");
+        assert_eq!(
+            super::super::realm_path_segment("Two  Spaces"),
+            "Two%20%20Spaces"
+        );
+        for (encoded, expected) in [
+            ("My%20Realm", Some("My Realm")),
+            ("My+Realm", Some("My+Realm")),
+            ("My%2520Realm", Some("My%20Realm")),
+            ("%2e%2e", Some("..")),
+            ("My%2FRealm", Some("My/Realm")),
+            ("My%20Realm&other=x", None),
+        ] {
+            assert_eq!(decode_realm_name(encoded).as_deref(), expected, "{encoded}");
+        }
+    }
 
     #[tokio::test]
     async fn introspection_adds_a_refresh_tokens_claims_only_when_active() {

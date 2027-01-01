@@ -37,7 +37,7 @@ await step("auth: password grant as admin-cli", () =>
   kc.auth({ username, password, grantType: "password", clientId: "admin-cli" }),
 );
 
-await step("realms.create", () => kc.realms.create({ realm, displayName: "Interop Realm", enabled: true }));
+await step("realms.create", () => kc.realms.create({ realm, displayName: "Interop Realm", enabled: true, organizationsEnabled: true }));
 await step("realms.create duplicate is 409", async () => {
   try {
     await kc.realms.create({ realm, enabled: true });
@@ -131,6 +131,35 @@ await step("clients.generateNewClientSecret", async () => {
 await step("clients.getServiceAccountUser", async () => {
   const u = await kc.clients.getServiceAccountUser({ id: appId });
   must(u.username === `service-account-${realm}-app`, `username ${u.username}`);
+});
+const builtInNames = ["account", "account-console", "admin-cli", "broker", "realm-management", "security-admin-console"];
+const builtInIds = {};
+await step("clients.find lists all six built-in clients", async () => {
+  const all = await kc.clients.find();
+  for (const name of builtInNames) must(all.some((c) => c.clientId === name), `${name} missing`);
+});
+for (const name of builtInNames) {
+  await step(`clients.find built-in ${name}`, async () => {
+    const found = await kc.clients.find({ clientId: name });
+    must(found.length === 1 && found[0].clientId === name, JSON.stringify(found.map((c) => c.clientId)));
+    must(found[0].publicClient === ["account", "account-console", "admin-cli", "security-admin-console"].includes(name), `${name} publicClient`);
+    if (["broker", "realm-management"].includes(name)) must(found[0].bearerOnly === true, `${name} bearerOnly`);
+    if (name === "admin-cli") must(found[0].directAccessGrantsEnabled === true, "admin-cli directAccessGrantsEnabled");
+    builtInIds[name] = found[0].id;
+  });
+}
+await step("clients.listRoles has the eight account roles", async () => {
+  const roles = await kc.clients.listRoles({ id: builtInIds.account });
+  for (const name of ["manage-account", "manage-account-links", "manage-consent", "view-consent", "view-applications", "view-profile", "delete-account", "view-groups"]) {
+    must(roles.some((r) => r.name === name), `${name} missing`);
+  }
+  must(roles.find((r) => r.name === "manage-account")?.composite === true, "manage-account is not composite");
+  must(roles.find((r) => r.name === "manage-consent")?.composite === true, "manage-consent is not composite");
+});
+await step("clients.findRole broker read-token and realm-management realm-admin", async () => {
+  const broker = await kc.clients.findRole({ id: builtInIds.broker, roleName: "read-token" });
+  const admin = await kc.clients.findRole({ id: builtInIds["realm-management"], roleName: "realm-admin" });
+  must(broker.name === "read-token" && admin.name === "realm-admin", "built-in role missing");
 });
 
 // roles
@@ -384,6 +413,57 @@ await step("realms.findEvents / findAdminEvents", async () => {
 });
 await step("realms.logoutAll", () => kc.realms.logoutAll({ realm }));
 await step("realms.pushRevocation", () => kc.realms.pushRevocation({ realm }));
+
+// authentication flows and organizations
+await step("authenticationManagement.getFlows", async () => {
+  const flows = await kc.authenticationManagement.getFlows();
+  must(flows.some((f) => f.alias === "browser" && f.builtIn === true), "built-in browser flow missing");
+});
+await step("authenticationManagement.copyFlow / getFlows / deleteFlow", async () => {
+  await kc.authenticationManagement.copyFlow({ flow: "browser", newName: "interop-browser-copy" });
+  const flows = await kc.authenticationManagement.getFlows();
+  const copied = flows.find((f) => f.alias === "interop-browser-copy");
+  must(copied && copied.builtIn === false, JSON.stringify(copied));
+  readBack.flow = { alias: copied.alias, providerId: copied.providerId, topLevel: copied.topLevel, builtIn: copied.builtIn };
+  await kc.authenticationManagement.deleteFlow({ flowId: copied.id });
+});
+const organization = await step("organizations.create", () =>
+  kc.organizations.create({
+    name: "interop-studio",
+    alias: "interop-studio",
+    description: "Photos",
+    enabled: true,
+    redirectUrl: "https://studio.example.test",
+    attributes: { color: ["blue"] },
+    domains: [{ name: "studio.example.test", verified: false }],
+  }),
+);
+readBack.organization = await step("organizations.findOne / find / count", async () => {
+  const one = await kc.organizations.findOne({ id: organization?.id });
+  must(one?.name === "interop-studio" && one?.description === "Photos", JSON.stringify(one));
+  const found = await kc.organizations.find({ search: "interop-studio", exact: true, briefRepresentation: false });
+  must(found.length === 1 && found[0].id === organization?.id, JSON.stringify(found));
+  must(await kc.organizations.count({ search: "interop-studio", exact: true }) === 1, "organization count");
+  return { name: one.name, alias: one.alias, description: one.description, enabled: one.enabled, redirectUrl: one.redirectUrl, attributes: one.attributes, domains: one.domains };
+});
+await step("organizations.updateById", async () => {
+  const one = await kc.organizations.findOne({ id: organization?.id });
+  await kc.organizations.updateById({ id: organization?.id }, { ...one, description: "Films" });
+  const updated = await kc.organizations.findOne({ id: organization?.id });
+  must(updated?.description === "Films", JSON.stringify(updated));
+  readBack.organization.description = updated.description;
+});
+await step("organizations.addMember / listMembers / getMember / memberOrganizations", async () => {
+  await kc.organizations.addMember({ orgId: organization?.id, userId: alice?.id });
+  const members = await kc.organizations.listMembers({ orgId: organization?.id });
+  must(members.some((u) => u.id === alice?.id && u.username === "alice"), JSON.stringify(members));
+  const member = await kc.organizations.getMember({ orgId: organization?.id, userId: alice?.id });
+  must(member.id === alice?.id, JSON.stringify(member));
+  const memberships = await kc.organizations.memberOrganizations({ userId: alice?.id });
+  must(memberships.some((o) => o.id === organization?.id), JSON.stringify(memberships));
+});
+await step("organizations.delMember", () => kc.organizations.delMember({ orgId: organization?.id, userId: alice?.id }));
+await step("organizations.delById", () => kc.organizations.delById({ id: organization?.id }));
 
 // cleanup
 await step("roles.delByName", () => kc.roles.delByName({ name: "reader" }));

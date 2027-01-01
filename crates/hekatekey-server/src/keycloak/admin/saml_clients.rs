@@ -105,9 +105,12 @@ async fn check_free(
     wanted: &UpdateSamlServiceProvider,
     current: Option<Uuid>,
 ) -> KcResult<()> {
-    // The built-in client is there before its name can be taken.
-    org_clients(state, realm).await?;
+    // The built-in clients are reserved before any name can be taken.
     let id = &wanted.entity_id;
+    if hekatekey_identity::keycloak_import::BUILT_IN_CLIENTS.contains(&id.as_str()) {
+        return Err(KcError::conflict(format!("Client {id} already exists")));
+    }
+    org_clients(state, realm).await?;
     let keycloak = state.keycloak();
     let oauth = keycloak.hekatekey_client_id(realm.org_id, id).await?;
     let store = &state.saml.store;

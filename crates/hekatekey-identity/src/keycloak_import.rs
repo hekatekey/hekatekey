@@ -3632,12 +3632,16 @@ mod tests {
     }
 
     #[test]
-    fn a_realm_name_that_is_not_a_slug_needs_one() {
-        let e = export(serde_json::json!({"realm": "My Realm"}));
-        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+    fn a_realm_name_can_be_kept_or_given_another_slug() {
+        let spaced = export(serde_json::json!({"realm": "My Realm"}));
+        let plan = plan_import(&spaced, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(!plan.is_blocked());
+        assert_eq!(plan.slug, "My Realm");
+        let invalid = export(serde_json::json!({"realm": "My/Realm"}));
+        let plan = plan_import(&invalid, &ImportOptions::default(), &mut || "x".to_string());
         assert!(plan.is_blocked());
         let plan = plan_import(
-            &e,
+            &invalid,
             &ImportOptions {
                 slug: Some("my-realm".to_string()),
                 ..ImportOptions::default()
@@ -3647,7 +3651,7 @@ mod tests {
         assert!(!plan.is_blocked());
         assert_eq!(
             (plan.realm.as_str(), plan.slug.as_str()),
-            ("My Realm", "my-realm")
+            ("My/Realm", "my-realm")
         );
         let e = export(serde_json::json!({"realm": "My_Realm.v2"}));
         let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());

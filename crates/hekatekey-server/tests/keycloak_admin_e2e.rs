@@ -180,7 +180,7 @@ async fn an_operator_manages_a_realm_end_to_end() {
         &app,
         &api,
         "/admin/realms",
-        json!({ "realm": "Not A Slug" }),
+        json!({ "realm": "not/a/slug!" }),
     )
     .await;
     assert_eq!(bad.status, 400, "{}", bad.text);

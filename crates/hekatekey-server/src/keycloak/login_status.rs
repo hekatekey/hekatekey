@@ -61,10 +61,11 @@ pub fn session_cookie(
     lasting: Option<chrono::Duration>,
 ) -> Option<HeaderValue> {
     let realm = crate::keycloak::current()?;
+    let encoded = crate::keycloak::realm_path_segment(&realm.name);
     HeaderValue::from_str(&format!(
         "{KEYCLOAK_SESSION_COOKIE}={}; Path=/realms/{}{}{}",
         session_cookie_value(&sid(session_id)),
-        realm.name,
+        encoded,
         crate::auth::max_age(lasting),
         attributes(config)
     ))
@@ -74,9 +75,10 @@ pub fn session_cookie(
 /// `Set-Cookie` removing it (signed out) on the current realm path (if any) or `/`.
 pub fn clear_session_cookie(config: &AuthConfig) -> HeaderValue {
     if let Some(realm) = crate::keycloak::current() {
+        let encoded = crate::keycloak::realm_path_segment(&realm.name);
         if let Ok(value) = HeaderValue::from_str(&format!(
             "{KEYCLOAK_SESSION_COOKIE}=; Path=/realms/{}; Max-Age=0{}",
-            realm.name,
+            encoded,
             attributes(config)
         )) {
             return value;
@@ -112,8 +114,9 @@ pub(crate) async fn clear_session_cookies(
         },
     };
     if let Some(name) = realm_name {
+        let encoded = crate::keycloak::realm_path_segment(&name);
         if let Ok(value) = HeaderValue::from_str(&format!(
-            "{KEYCLOAK_SESSION_COOKIE}=; Path=/realms/{name}; Max-Age=0{}",
+            "{KEYCLOAK_SESSION_COOKIE}=; Path=/realms/{encoded}; Max-Age=0{}",
             attributes(config)
         )) {
             cookies.push(value);

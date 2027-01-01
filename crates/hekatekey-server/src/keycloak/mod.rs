@@ -90,6 +90,15 @@ pub struct Realm {
     pub(crate) storage: Arc<Storage>,
 }
 
+/// The realm name as one canonical URL path segment.
+pub(crate) fn realm_path_segment(name: &str) -> String {
+    let mut url = url::Url::parse("https://realm.invalid/").expect("the URL base is valid");
+    url.path_segments_mut()
+        .expect("the URL base accepts path segments")
+        .push(name);
+    url.path().trim_start_matches('/').to_string()
+}
+
 impl Realm {
     pub(crate) fn keycloak(&self) -> &dyn KeycloakStore {
         stores(&self.storage)
@@ -124,7 +133,11 @@ impl Realm {
 
     /// The realm's issuer under the deployment's `issuer`.
     pub fn issuer_under(&self, issuer: &str) -> String {
-        format!("{}/realms/{}", issuer.trim_end_matches('/'), self.name)
+        format!(
+            "{}/realms/{}",
+            issuer.trim_end_matches('/'),
+            realm_path_segment(&self.name)
+        )
     }
 }
 

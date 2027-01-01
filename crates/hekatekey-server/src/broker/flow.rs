@@ -92,7 +92,7 @@ async fn callback_url(
     if let Some(realm) = crate::keycloak::current() {
         Ok(format!(
             "{base}/realms/{}/broker/{alias}/endpoint",
-            realm.name
+            crate::keycloak::realm_path_segment(&realm.name)
         ))
     } else {
         Ok(format!("{base}/auth/broker/{org_segment}/{alias}/callback"))
