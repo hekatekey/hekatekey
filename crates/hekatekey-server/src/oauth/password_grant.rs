@@ -70,7 +70,13 @@ pub(crate) async fn password_grant(
     let x509_flow =
         crate::keycloak::admin::authentication_flows::x509_direct_grant_config(state, org_id)
             .await
-            .map_err(failed)?;
+            .map_err(|e| {
+                if e.status == StatusCode::BAD_REQUEST {
+                    OAuthError::invalid_grant(e.message())
+                } else {
+                    failed(e)
+                }
+            })?;
     if let Some(x509) = x509_flow {
         let password_empty = request.password.as_deref().is_none_or(str::is_empty);
         if x509.required

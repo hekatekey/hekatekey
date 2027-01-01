@@ -1474,3 +1474,395 @@ async fn x509_hardening_regressions() {
 
     realm.done().await;
 }
+
+// ── 6. Combined REQUIRED X.509 + REQUIRED password fails closed ──────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x509_combined_required_password_fails_closed_across_all_scopes() {
+    let ca = TestCa::new("Combined Scope CA", "Acme");
+    let Some(realm) = X509Realm::new(
+        "x509_combined_required_scopes",
+        "combo",
+        mtls_settings(&ca, true),
+    )
+    .await
+    else {
+        return;
+    };
+
+    realm
+        .create_user("eve@combo.test", "eve", Value::Null)
+        .await;
+    let secret = "x509-combo-scope-test-fixture-value-0000";
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "combo-app",
+                "publicClient": false,
+                "secret": secret,
+                "standardFlowEnabled": true,
+                "directAccessGrantsEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    // (a) Admin API rejects creating or updating a flow combining REQUIRED X.509
+    //     and REQUIRED password in top-level, REQUIRED subflow, and ALTERNATIVE subflow.
+    let bad_top = realm
+        .admin(
+            "POST",
+            "/authentication/flows",
+            json!({
+                "alias": "bad-top-combo",
+                "providerId": "basic-flow",
+                "topLevel": true,
+                "builtIn": false,
+                "authenticationExecutions": [
+                    { "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                    { "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(bad_top.status, 400, "{}", bad_top.text);
+
+    // Also test PUT /authentication/flows/{alias}/executions rejecting transition to combined REQUIRED.
+    let c_dg = realm
+        .admin(
+            "POST",
+            "/authentication/flows",
+            json!({
+                "alias": "dg-step-by-step",
+                "providerId": "basic-flow",
+                "topLevel": true,
+                "builtIn": false,
+            }),
+        )
+        .await;
+    assert_eq!(c_dg.status, 201, "{}", c_dg.text);
+    for provider in [
+        "direct-grant-auth-x509-username",
+        "direct-grant-validate-password",
+    ] {
+        let r = realm
+            .admin(
+                "POST",
+                "/authentication/flows/dg-step-by-step/executions/execution",
+                json!({ "provider": provider }),
+            )
+            .await;
+        assert_eq!(r.status, 201, "{}", r.text);
+    }
+    let execs = realm
+        .admin(
+            "GET",
+            "/authentication/flows/dg-step-by-step/executions",
+            Value::Null,
+        )
+        .await;
+    let x509_exec_id = execs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["providerId"] == "direct-grant-auth-x509-username")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pwd_exec_id = execs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["providerId"] == "direct-grant-validate-password")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        realm
+            .admin(
+                "PUT",
+                "/authentication/flows/dg-step-by-step/executions",
+                json!({ "id": x509_exec_id, "requirement": "REQUIRED" }),
+            )
+            .await
+            .status,
+        204
+    );
+    let combined_put = realm
+        .admin(
+            "PUT",
+            "/authentication/flows/dg-step-by-step/executions",
+            json!({ "id": pwd_exec_id, "requirement": "REQUIRED" }),
+        )
+        .await;
+    assert_eq!(
+        combined_put.status, 400,
+        "combining REQUIRED X.509 + REQUIRED password via PUT /executions must return 400: {}",
+        combined_put.text
+    );
+
+    // (b) Runtime fail-closed verification across ALL THREE persisted topologies
+    //     (top-level, REQUIRED subflow, and ALTERNATIVE `forms` subflow) for BOTH
+    //     browser AND direct-grant (testing password-only, cert-only, and cert+wrong-password).
+    let eve_cert = ca.issue(CertSpec::standard("eve@combo.test"));
+    let org_id = uuid::Uuid::parse_str(&realm.owner.org).unwrap();
+    let auth_req = Authorize::new("combo-app", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/combo"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+
+    let scenarios: &[(&str, Value, Value)] = &[
+        (
+            "top-level",
+            json!([
+                {
+                    "id": "br-top",
+                    "alias": "persisted-br",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "b1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "b2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+            json!([
+                {
+                    "id": "dg-top",
+                    "alias": "persisted-dg",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "d1", "providerId": "direct-grant-auth-x509-username", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "d2", "providerId": "direct-grant-validate-password", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+        ),
+        (
+            "required-subflow",
+            json!([
+                {
+                    "id": "br-req-root",
+                    "alias": "persisted-br",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "br-sub-ref", "authenticatorFlow": true, "flowId": "br-req-sub", "requirement": "REQUIRED", "priority": 10 }
+                    ]
+                },
+                {
+                    "id": "br-req-sub",
+                    "alias": "br-req-sub",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "b1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "b2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+            json!([
+                {
+                    "id": "dg-req-root",
+                    "alias": "persisted-dg",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "dg-sub-ref", "authenticatorFlow": true, "flowId": "dg-req-sub", "requirement": "REQUIRED", "priority": 10 }
+                    ]
+                },
+                {
+                    "id": "dg-req-sub",
+                    "alias": "dg-req-sub",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "d1", "providerId": "direct-grant-auth-x509-username", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "d2", "providerId": "direct-grant-validate-password", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+        ),
+        (
+            "alternative-forms-subflow",
+            json!([
+                {
+                    "id": "br-alt-root",
+                    "alias": "persisted-br",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "b-cookie", "providerId": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "id": "b-forms-ref", "authenticatorFlow": true, "flowId": "br-alt-forms", "requirement": "ALTERNATIVE", "priority": 20 }
+                    ]
+                },
+                {
+                    "id": "br-alt-forms",
+                    "alias": "forms",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "b1", "providerId": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "b2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+            json!([
+                {
+                    "id": "dg-alt-root",
+                    "alias": "persisted-dg",
+                    "topLevel": true,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "d-sub-ref", "authenticatorFlow": true, "flowId": "dg-alt-sub", "requirement": "ALTERNATIVE", "priority": 10 }
+                    ]
+                },
+                {
+                    "id": "dg-alt-sub",
+                    "alias": "dg-forms",
+                    "topLevel": false,
+                    "builtIn": false,
+                    "authenticationExecutions": [
+                        { "id": "d1", "providerId": "direct-grant-auth-x509-username", "requirement": "REQUIRED", "priority": 10 },
+                        { "id": "d2", "providerId": "direct-grant-validate-password", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }
+            ]),
+        ),
+    ];
+
+    for (label, br_flows, dg_flows) in scenarios {
+        let mut combined_flows = br_flows.as_array().unwrap().clone();
+        combined_flows.extend(dg_flows.as_array().unwrap().clone());
+        realm
+            .app
+            .state
+            .storage()
+            .keycloak
+            .as_deref()
+            .unwrap()
+            .update_realm_document(org_id, &|doc| {
+                let obj = doc.as_object_mut().unwrap();
+                obj.insert(
+                    "authenticationFlows".into(),
+                    Value::Array(combined_flows.clone()),
+                );
+                obj.insert("browserFlow".into(), json!("persisted-br"));
+                obj.insert("directGrantFlow".into(), json!("persisted-dg"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Bind check via Admin API must also refuse re-binding these flows.
+        let bind_br = realm
+            .admin("PUT", "", json!({ "browserFlow": "persisted-br" }))
+            .await;
+        assert_eq!(
+            bind_br.status, 400,
+            "{label} browserFlow bind must fail with 400"
+        );
+        let bind_dg = realm
+            .admin("PUT", "", json!({ "directGrantFlow": "persisted-dg" }))
+            .await;
+        assert_eq!(
+            bind_dg.status, 400,
+            "{label} directGrantFlow bind must fail with 400"
+        );
+
+        // Browser: BOTH cert-only AND password-only must fail closed (400, never code).
+        let br_cert = browser_with_cert(
+            &realm.app,
+            Arc::new(reqwest::cookie::Jar::default()),
+            Some(&eve_cert),
+        )
+        .open(&auth_url)
+        .await;
+        assert!(
+            br_cert.param("code").is_none(),
+            "{label}: cert-only browser login must fail closed"
+        );
+        assert_eq!(
+            br_cert.page().status,
+            400,
+            "{label} browser cert-only status"
+        );
+
+        let br_no_cert =
+            browser_with_cert(&realm.app, Arc::new(reqwest::cookie::Jar::default()), None)
+                .open(&auth_url)
+                .await;
+        assert!(
+            br_no_cert.param("code").is_none(),
+            "{label}: password-only browser login must fail closed"
+        );
+        assert_eq!(
+            br_no_cert.page().status,
+            400,
+            "{label} browser no-cert status"
+        );
+
+        // Direct grant: password-only, cert-only, AND cert+wrong-password must ALL return 400.
+        let dg_pwd_only = realm
+            .token_endpoint(
+                &[
+                    ("grant_type", "password"),
+                    ("client_id", "combo-app"),
+                    ("client_secret", secret),
+                    ("username", "eve@combo.test"),
+                    ("password", PASSWORD),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(
+            dg_pwd_only.status, 400,
+            "{label} dg password-only: {}",
+            dg_pwd_only.text
+        );
+
+        let dg_cert_only = realm
+            .token_endpoint(
+                &[
+                    ("grant_type", "password"),
+                    ("client_id", "combo-app"),
+                    ("client_secret", secret),
+                ],
+                Some(&eve_cert),
+            )
+            .await;
+        assert_eq!(
+            dg_cert_only.status, 400,
+            "{label} dg cert-only: {}",
+            dg_cert_only.text
+        );
+
+        let dg_cert_wrong_pwd = realm
+            .token_endpoint(
+                &[
+                    ("grant_type", "password"),
+                    ("client_id", "combo-app"),
+                    ("client_secret", secret),
+                    ("username", "eve@combo.test"),
+                    ("password", "definitely-wrong-password"),
+                ],
+                Some(&eve_cert),
+            )
+            .await;
+        assert_eq!(
+            dg_cert_wrong_pwd.status, 400,
+            "{label} dg cert+wrong-password: {}",
+            dg_cert_wrong_pwd.text
+        );
+    }
+
+    realm.done().await;
+}
