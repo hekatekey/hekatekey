@@ -318,8 +318,14 @@ async fn plan_import(
     let scopes = match &plan.scopes {
         Some(scopes) => {
             let ids = keycloak::write_realm_scopes_in_tx(tx, org_id, scopes).await?;
+            let oidc_ids = scopes
+                .iter()
+                .filter(|s| is_oidc_scope_repr(&s.representation))
+                .filter_map(|s| ids.get(&s.name).map(|id| (s.name.clone(), *id)))
+                .collect();
             RealmScopes {
                 ids,
+                oidc_ids,
                 defaults: None,
             }
         }
@@ -354,7 +360,8 @@ async fn plan_import(
         .await?
         {
             let of_client =
-                write_client_claims(tx, org_id, client, &id, &scopes.ids, &mut summary).await?;
+                write_client_claims(tx, org_id, client, &id, &scopes.oidc_ids, &mut summary)
+                    .await?;
             links.extend(of_client);
             let owner = ScopeOwner::Client(client.keycloak_client_id.clone());
             let (kept, _) = planned_mappings(plan, &owner, &before.clients, &before.roles);
@@ -987,10 +994,37 @@ async fn saml_client_id_in_tx(
     Ok((found.text("entity_id")? == entity_id).then_some(id))
 }
 
+fn is_oidc_scope_repr(repr: &Value) -> bool {
+    repr.get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or(hekatekey_identity::protocol_mapper::OPENID_CONNECT)
+        == hekatekey_identity::protocol_mapper::OPENID_CONNECT
+}
+
+pub(super) async fn oidc_scope_ids_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> Result<HashMap<String, Uuid>, TxError> {
+    let mut oidc_scopes = HashMap::new();
+    for scope in tx
+        .list(crate::store::CLIENT_SCOPES, doc! { "org_id": uuid(org_id) })
+        .await?
+    {
+        let repr: Value = scope.json("representation")?;
+        if is_oidc_scope_repr(&repr) {
+            oidc_scopes.insert(scope.text("name")?, scope.uuid("_id")?);
+        }
+    }
+    Ok(oidc_scopes)
+}
+
 /// The realm's client scopes while an import runs.
 struct RealmScopes {
     /// By name, with those the import is yet to create.
     ids: HashMap<String, Uuid>,
+    /// OpenID Connect scopes only, by name (never SAML scopes), with those the
+    /// import is yet to create.
+    oidc_ids: HashMap<String, Uuid>,
     /// The scopes of new clients, when the plan says.
     defaults: Option<ScopeLinks>,
 }
@@ -1007,8 +1041,14 @@ async fn prepare_client_scopes(
 ) -> Result<RealmScopes, TxError> {
     keycloak::seed_client_scopes_in_tx(tx, org_id, &client_scope::builtins()).await?;
     let mut ids = keycloak::scope_ids_in_tx(tx, org_id).await?;
+    let mut oidc_ids = oidc_scope_ids_in_tx(tx, org_id).await?;
     for scope in &plan.client_scopes {
-        ids.entry(scope.name.clone()).or_insert_with(Uuid::now_v7);
+        let id = *ids.entry(scope.name.clone()).or_insert_with(Uuid::now_v7);
+        if is_oidc_scope_repr(&scope.representation) {
+            oidc_ids.insert(scope.name.clone(), id);
+        } else {
+            oidc_ids.remove(&scope.name);
+        }
         if policy.known_scopes.contains(&scope.name) && !OPENID_SCOPES.contains(&&*scope.name) {
             finding(
                 summary,
@@ -1023,13 +1063,17 @@ async fn prepare_client_scopes(
     }
     let mut defaults = None;
     if let Some(names) = &plan.default_client_scopes {
-        let links = scope_links(names, &ids, "client-scopes", summary);
+        let links = scope_links(names, &oidc_ids, "client-scopes", summary);
         let links = ScopeLinks::of_realm(org_id, &links);
         tx.part();
         links.narrow(tx).await?;
         defaults = Some(links);
     }
-    Ok(RealmScopes { ids, defaults })
+    Ok(RealmScopes {
+        ids,
+        oidc_ids,
+        defaults,
+    })
 }
 
 /// The scopes `names`, each with whether it is optional: one named as both is
@@ -1064,15 +1108,15 @@ async fn write_client_claims(
     org_id: Uuid,
     client: &PlannedClient,
     client_id: &str,
-    scopes: &HashMap<String, Uuid>,
+    oidc_scopes: &HashMap<String, Uuid>,
     summary: &mut ImportSummary,
 ) -> Result<Option<ScopeLinks>, TxError> {
     let subject = format!("client:{}", client.keycloak_client_id);
     let mut links = None;
     if let Some(names) = &client.scopes {
-        let mut linked = scope_links(names, scopes, &subject, summary);
+        let mut linked = scope_links(names, oidc_scopes, &subject, summary);
         // What its own tokens say of the request comes from this scope.
-        if let Some(id) = scopes.get(SERVICE_ACCOUNT_SCOPE) {
+        if let Some(id) = oidc_scopes.get(SERVICE_ACCOUNT_SCOPE) {
             if uses_client_credentials(client) && !linked.iter().any(|(linked, _)| linked == id) {
                 linked.push((*id, false));
             }

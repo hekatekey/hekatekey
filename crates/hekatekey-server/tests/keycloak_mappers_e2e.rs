@@ -703,12 +703,14 @@ async fn client_scopes_decide_the_scope_and_its_claims() {
         assert_eq!(claims["email"], EMAIL);
     }
 
-    // Names the server answers for, and what has no effect, are refused.
+    // Names the server answers for, unknown protocols, and invalid parameterized
+    // scope configurations are refused.
     for body in [
         json!({ "name": "openid" }),
         json!({ "name": "organizations" }),
-        json!({ "name": "x", "protocol": "saml" }),
-        json!({ "name": "x", "attributes": { "is.parameterized.scope": "true" } }),
+        json!({ "name": "x", "protocol": "wsfed" }),
+        json!({ "name": "x", "protocol": "saml", "attributes": { "is.parameterized.scope": "true" } }),
+        json!({ "name": "x", "attributes": { "is.dynamic.scope": "true", "dynamic.scope.regexp": "[invalid" } }),
     ] {
         let answer = api.post("/client-scopes", body.clone()).await;
         assert_eq!(answer.status, 400, "{body}: {}", answer.text);
@@ -1605,7 +1607,7 @@ async fn an_export_brings_its_scopes_and_mappers() {
         )
         .await
         .unwrap();
-        assert_eq!(summary.client_scopes, 2);
+        assert_eq!(summary.client_scopes, 3);
         assert!(
             summary
                 .findings

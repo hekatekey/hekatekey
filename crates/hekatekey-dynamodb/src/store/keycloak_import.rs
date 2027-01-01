@@ -1,30 +1,41 @@
 //! Keycloak realm importer (`KeycloakImporter`) for DynamoDB, enabling
-//! `POST /admin/realms` realm creation and realm-level imports on DynamoDB and
-//! AWS Lambda.
+//! `hekatekey import-keycloak`, `POST /admin/realms`, and `partialImport`
+//! across DynamoDB and AWS Lambda without any `dynamodb:Scan`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::client::hash_client_secret;
+use hekatekey_identity::client_scope;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_import::{
     Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, KeycloakImporter, PlannedUser,
     Severity, TotpSeeds,
 };
+use hekatekey_identity::keycloak_representation::client::client_uuid;
+use hekatekey_identity::keycloak_representation::scope as scope_repr;
 use hekatekey_identity::keycloak_second_factors::{mfa_to_store, MfaToStore, PasskeysImported};
-use hekatekey_identity::keycloak_storage::KeycloakRole;
+use hekatekey_identity::keycloak_storage::{
+    ClientScopeRow, KeycloakRole, MapperContainer, RoleHolder,
+};
 use hekatekey_identity::oauth_client::{
     validate_metadata, ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
 };
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::protocol_mapper::OPENID_CONNECT;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules::MemberStanding;
+use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
+use hekatekey_identity::saml::models::NewSamlServiceProvider;
+use hekatekey_identity::saml::store::{SamlServiceProviderStore, SamlSigningKeyStore};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStore, ScimStoreError, UserWrite};
+use hekatekey_identity::signing_key::seal_private_key;
 use hekatekey_identity::storage::{OidcStore, SettingsScope, SettingsStore};
 use hekatekey_identity::webauthn::WebAuthnStore;
 use serde_json::{Map, Value};
@@ -40,6 +51,7 @@ use super::oauth_client::DynamoOAuthClientStore;
 use super::oidc::DynamoOidcStore;
 use super::org::{membership_from, DynamoOrganizationStore};
 use super::owners;
+use super::saml::DynamoSamlStore;
 use super::scim::DynamoScimStore;
 use super::settings::DynamoSettingsStore;
 use super::webauthn::DynamoWebAuthnStore;
@@ -63,6 +75,31 @@ fn refused_finding(subject: impl Into<String>, message: impl Into<String>) -> Im
     }
 }
 
+fn push_finding(
+    summary: &mut ImportSummary,
+    severity: Severity,
+    subject: impl Into<String>,
+    message: impl Into<String>,
+) {
+    summary.findings.push(Finding {
+        severity,
+        subject: subject.into(),
+        message: message.into(),
+    });
+}
+
+fn scim_err(err: ScimStoreError) -> Error {
+    match err {
+        ScimStoreError::Storage(e) => e,
+        ScimStoreError::NotFound => Error::not_found("User", "unknown"),
+        ScimStoreError::Uniqueness(msg) => Error::Conflict(msg),
+        ScimStoreError::InvalidValue(msg) | ScimStoreError::Mutability(msg) => {
+            Error::bad_request(msg)
+        }
+        other => Error::Conflict(other.to_string()),
+    }
+}
+
 /// What `user` has in the export besides a password and passkeys.
 fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
     let totp = user
@@ -73,26 +110,37 @@ fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
 }
 
 /// Snapshot of an existing organization member before SCIM linking, so a
-/// rollback restores both the SCIM link and the prior role / suspension state.
+/// rollback restores the SCIM link, prior role / suspension state, prior user
+/// attributes, and removes any role mappings or group memberships added by the
+/// failed import.
 struct LinkedUserUndo {
     user_id: Uuid,
     user_name_key: String,
     prior_role: Role,
     prior_suspended_at: Option<DateTime<Utc>>,
+    attributes_modified: bool,
+    prior_attributes: Option<Item>,
+    added_roles: Vec<Uuid>,
+    added_groups: Vec<Uuid>,
 }
 
-/// Tracks every item written during an import call so any mid-import failure
-/// or refusal can roll back completely instead of leaving partial state.
+/// Tracks every item written or replaced during an import call so any
+/// mid-import failure or refusal can roll back completely instead of leaving
+/// partial state or permanently deleted replaced records.
 struct ImportUndo {
     org_id: Uuid,
     created_org: bool,
+    created_scopes: Vec<Uuid>,
     created_roles: Vec<Uuid>,
     created_groups: Vec<Uuid>,
     created_clients: Vec<String>,
+    created_saml_clients: Vec<Uuid>,
+    created_saml_key: bool,
     created_users: Vec<Uuid>,
     linked_users: Vec<LinkedUserUndo>,
     created_webauthn: Vec<(Uuid, Uuid)>,
     created_mfa: Vec<Uuid>,
+    replaced_items: Vec<Item>,
 }
 
 impl ImportUndo {
@@ -100,13 +148,17 @@ impl ImportUndo {
         Self {
             org_id,
             created_org: false,
+            created_scopes: Vec::new(),
             created_roles: Vec::new(),
             created_groups: Vec::new(),
             created_clients: Vec::new(),
+            created_saml_clients: Vec::new(),
+            created_saml_key: false,
             created_users: Vec::new(),
             linked_users: Vec::new(),
             created_webauthn: Vec::new(),
             created_mfa: Vec::new(),
+            replaced_items: Vec::new(),
         }
     }
 
@@ -117,6 +169,7 @@ impl ImportUndo {
         let kc = DynamoKeycloakStore::new(table.clone());
         let groups = DynamoGroupStore::new(table.clone());
         let clients = DynamoOAuthClientStore::new(table.clone());
+        let saml = DynamoSamlStore::new(table.clone());
         let scim = DynamoScimStore::new(table.clone());
         let passkeys = DynamoWebAuthnStore::new(table.clone());
 
@@ -153,6 +206,37 @@ impl ImportUndo {
             record(res);
         }
         for linked in self.linked_users.into_iter().rev() {
+            for gid in linked.added_groups.into_iter().rev() {
+                let res = match groups
+                    .remove_group_member(self.org_id, gid, linked.user_id)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.is_not_found() => Ok(()),
+                    Err(err) => Err(err),
+                };
+                record(res);
+            }
+            for rid in linked.added_roles.into_iter().rev() {
+                record(
+                    kc.set_role_mapping(self.org_id, RoleHolder::User(linked.user_id), rid, false)
+                        .await,
+                );
+            }
+            if linked.attributes_modified {
+                let attr_res = match linked.prior_attributes {
+                    Some(prior_item) => table.put(prior_item, None).await.map(|_| ()),
+                    None => {
+                        table
+                            .delete_many(&[super::keycloak::user_attributes_key(
+                                self.org_id,
+                                linked.user_id,
+                            )])
+                            .await
+                    }
+                };
+                record(attr_res);
+            }
             record(
                 scim.unlink_scim_user(self.org_id, linked.user_id, &linked.user_name_key)
                     .await,
@@ -179,6 +263,16 @@ impl ImportUndo {
                     .map(|_| ()),
             );
         }
+        if self.created_saml_key {
+            record(saml.delete_realm_saml_key(self.org_id).await.map(|_| ()));
+        }
+        for sp_id in self.created_saml_clients.into_iter().rev() {
+            record(
+                saml.delete_service_provider(self.org_id, sp_id)
+                    .await
+                    .map(|_| ()),
+            );
+        }
         for client_id in self.created_clients.into_iter().rev() {
             record(clients.delete(&client_id).await.map(|_| ()));
         }
@@ -192,6 +286,13 @@ impl ImportUndo {
         }
         for role_id in self.created_roles.into_iter().rev() {
             record(kc.delete_role(self.org_id, role_id).await.map(|_| ()));
+        }
+        for scope_id in self.created_scopes.into_iter().rev() {
+            record(
+                kc.delete_client_scope(self.org_id, scope_id)
+                    .await
+                    .map(|_| ()),
+            );
         }
         if self.created_org {
             let slug_res = match oidc.set_organization_slug(self.org_id, None).await {
@@ -207,6 +308,11 @@ impl ImportUndo {
                 Err(err) => Err(err),
             };
             record(org_res);
+        }
+        // Restore every snapshotted `partial.replaced` item AFTER newly created
+        // items have been deleted so unique aliases and keys never collide.
+        for item in self.replaced_items.into_iter().rev() {
+            record(table.put(item, None).await.map(|_| ()));
         }
 
         match first_error {
@@ -281,6 +387,23 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 "import plan has blocking errors and cannot be applied",
             ));
         }
+        if let Some(partial) = &run.partial {
+            if partial.limited
+                && (!partial.replaced.providers.is_empty()
+                    || plan
+                        .identity_providers
+                        .iter()
+                        .any(|p| p.link_by_verified_email)
+                    || plan
+                        .saml_identity_providers
+                        .iter()
+                        .any(|p| p.settings.link_by_email))
+            {
+                return Err(Error::forbidden(
+                    "this would reach administration rights you do not hold",
+                ));
+            }
+        }
 
         let orgs = DynamoOrganizationStore::new(self.table.clone());
         let oidc = DynamoOidcStore::new(self.table.clone());
@@ -289,6 +412,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
         let kc = DynamoKeycloakStore::new(self.table.clone());
         let groups = DynamoGroupStore::new(self.table.clone());
         let clients = DynamoOAuthClientStore::new(self.table.clone());
+        let saml = DynamoSamlStore::new(self.table.clone());
         let scim = DynamoScimStore::new(self.table.clone());
         let credentials = DynamoCredentialStore::new(self.table.clone());
 
@@ -297,7 +421,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             ..ImportSummary::default()
         };
 
-        // ── Upfront pre-validation (before any write to DynamoDB) ────────────
+        // ── Phase 1: Upfront pre-validation (before any delete or write) ─────
 
         let existing_org_id = if run.new_realm.is_some() {
             if oidc.organization_by_slug(&plan.slug).await?.is_some() {
@@ -309,17 +433,86 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             None
         } else if let Some(partial) = &run.partial {
             orgs.get_organization(partial.org_id).await?;
-            let has_replaced = !partial.replaced.clients.is_empty()
-                || !partial.replaced.saml_clients.is_empty()
-                || !partial.replaced.roles.is_empty()
-                || !partial.replaced.groups.is_empty()
-                || !partial.replaced.users.is_empty()
-                || !partial.replaced.providers.is_empty();
-            if has_replaced {
+            if !partial.replaced.providers.is_empty() {
                 return Ok(refused_finding(
                     &plan.slug,
-                    "partial import OVERWRITE replacement is not supported by this importer yet",
+                    "partial import identity provider replacement is not supported on this backend",
                 ));
+            }
+            // Validate every declared replacement belongs to `partial.org_id`
+            // before any deletion or write occurs.
+            for client_id in &partial.replaced.clients {
+                let owned = clients
+                    .get(client_id)
+                    .await?
+                    .is_some_and(|c| c.org_id == Some(partial.org_id));
+                if !owned {
+                    return Ok(refused_finding(
+                        format!("client:{client_id}"),
+                        format!("replaced client `{client_id}` does not exist in this realm"),
+                    ));
+                }
+            }
+            for &sp_id in &partial.replaced.saml_clients {
+                if saml
+                    .get_service_provider(partial.org_id, sp_id)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(refused_finding(
+                        format!("client:saml:{sp_id}"),
+                        format!("replaced SAML client `{sp_id}` does not exist in this realm"),
+                    ));
+                }
+            }
+            if !partial.replaced.roles.is_empty() {
+                let existing_role_ids: HashSet<Uuid> = kc
+                    .all_roles(partial.org_id)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.role_id)
+                    .collect();
+                for &role_id in &partial.replaced.roles {
+                    if !existing_role_ids.contains(&role_id) {
+                        return Ok(refused_finding(
+                            format!("role:{role_id}"),
+                            format!("replaced role `{role_id}` does not exist in this realm"),
+                        ));
+                    }
+                }
+            }
+            if !partial.replaced.groups.is_empty() {
+                let existing_group_ids: HashSet<Uuid> = groups
+                    .list_groups_for_org(partial.org_id)
+                    .await?
+                    .into_iter()
+                    .map(|g| g.group_id)
+                    .collect();
+                for &group_id in &partial.replaced.groups {
+                    if !existing_group_ids.contains(&group_id) {
+                        return Ok(refused_finding(
+                            format!("group:{group_id}"),
+                            format!("replaced group `{group_id}` does not exist in this realm"),
+                        ));
+                    }
+                }
+            }
+            // Refuse replacing any Owner member (or non-existent member) in
+            // Phase 1 BEFORE deleting any replaced clients, roles, or groups.
+            for &user_id in &partial.replaced.users {
+                let Some(member_item) = self.table.get(member_key(partial.org_id, user_id)).await?
+                else {
+                    return Ok(refused_finding(
+                        format!("user:{user_id}"),
+                        format!("replaced user `{user_id}` does not exist in this realm"),
+                    ));
+                };
+                if membership_from(&member_item)?.role == Role::Owner {
+                    return Ok(refused_finding(
+                        format!("user:{user_id}"),
+                        "owners cannot be replaced or deleted through import",
+                    ));
+                }
             }
             Some(partial.org_id)
         } else {
@@ -328,10 +521,21 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 .map(|(id, _)| id)
         };
 
+        let strict = run.new_realm.is_some() || run.partial.is_some();
         let replaced_clients: HashSet<&str> = run
             .partial
             .as_ref()
             .map(|p| p.replaced.clients.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let replaced_saml: HashSet<Uuid> = run
+            .partial
+            .as_ref()
+            .map(|p| p.replaced.saml_clients.iter().copied().collect())
+            .unwrap_or_default();
+        let replaced_roles: HashSet<Uuid> = run
+            .partial
+            .as_ref()
+            .map(|p| p.replaced.roles.iter().copied().collect())
             .unwrap_or_default();
         let replaced_users: HashSet<Uuid> = run
             .partial
@@ -346,7 +550,27 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 }
             }
         }
-        if run.new_realm.is_some() {
+
+        // Verify realm SAML signing key KEK availability upfront for strict runs.
+        if let Some(key) = &plan.saml_key {
+            if strict && run.kek.is_none() {
+                let already_kept = match existing_org_id {
+                    Some(org_id) => saml
+                        .realm_saml_key(org_id)
+                        .await?
+                        .is_some_and(|(existing, _)| existing.kid == key.kid),
+                    None => false,
+                };
+                if !already_kept {
+                    return Ok(refused_finding(
+                        "realm.keys",
+                        "the key the realm signs SAML with cannot be sealed: unseal the server first",
+                    ));
+                }
+            }
+        }
+
+        if strict {
             let passkeys = DynamoWebAuthnStore::new(self.table.clone());
             let mut seen_passkeys: HashSet<&[u8]> = HashSet::new();
             for user in &plan.users {
@@ -372,8 +596,33 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             }
         }
 
-        // Pre-validate every client's metadata, intra-plan uniqueness, and
-        // conflicts against existing clients.
+        // Load existing OIDC/SAML clients in `existing_org_id` once (excluding replaced ones).
+        let existing_oidc_by_id = match existing_org_id {
+            Some(org_id) => kc.keycloak_client_ids(org_id).await?,
+            None => HashMap::new(),
+        };
+        let existing_saml_list = match existing_org_id {
+            Some(org_id) => saml.list_service_providers(org_id).await?,
+            None => Vec::new(),
+        };
+        let live_oidc_names: HashSet<&str> = existing_oidc_by_id
+            .iter()
+            .filter(|(cid, _)| !replaced_clients.contains(cid.as_str()))
+            .map(|(_, kc_id)| kc_id.as_str())
+            .collect();
+        let live_saml_names: HashSet<&str> = existing_saml_list
+            .iter()
+            .filter(|sp| !replaced_saml.contains(&sp.id))
+            .map(|sp| sp.entity_id.as_str())
+            .collect();
+        let live_url_names: HashSet<&str> = existing_saml_list
+            .iter()
+            .filter(|sp| !replaced_saml.contains(&sp.id))
+            .filter_map(|sp| sp.settings.idp_initiated_url_name.as_deref())
+            .collect();
+
+        // Pre-validate every OIDC client's metadata, unconditional intra-plan
+        // uniqueness (CLI + Admin API), and conflicts against existing clients.
         let mut validated_clients = Vec::with_capacity(plan.clients.len());
         let mut seen_client_ids: HashSet<&str> = HashSet::new();
         let mut seen_kc_client_ids: HashSet<&str> = HashSet::new();
@@ -399,33 +648,106 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 }
             };
             if !replaced_clients.contains(client.client_id.as_str()) {
-                if clients.get(&client.client_id).await?.is_some() {
-                    return Ok(refused_finding(
-                        &client.keycloak_client_id,
-                        format!("client `{}` already exists", client.keycloak_client_id),
-                    ));
-                }
-                if let Some(org_id) = existing_org_id {
-                    if kc
-                        .hekatekey_client_id(org_id, &client.keycloak_client_id)
-                        .await?
-                        .is_some()
-                    {
+                if let Some(existing) = clients.get(&client.client_id).await? {
+                    let same_org_update =
+                        !strict && existing_org_id.is_some() && existing_org_id == existing.org_id;
+                    if !same_org_update {
                         return Ok(refused_finding(
                             &client.keycloak_client_id,
-                            format!(
-                                "client `{}` already exists in this realm",
-                                client.keycloak_client_id
-                            ),
+                            format!("client `{}` already exists", client.keycloak_client_id),
                         ));
                     }
+                }
+                if strict
+                    && (live_oidc_names.contains(client.keycloak_client_id.as_str())
+                        || live_saml_names.contains(client.keycloak_client_id.as_str()))
+                {
+                    return Ok(refused_finding(
+                        &client.keycloak_client_id,
+                        format!(
+                            "client `{}` already exists in this realm",
+                            client.keycloak_client_id
+                        ),
+                    ));
                 }
             }
             validated_clients.push(validated);
         }
 
-        // Pre-validate every user's role, intra-plan username/email uniqueness,
-        // and conflicts against existing users/members.
+        // Pre-validate every SAML client's unconditional intra-plan uniqueness
+        // (including cross-protocol collisions) and existing conflicts.
+        let mut seen_url_names: HashSet<&str> = HashSet::new();
+        for client in &plan.saml_clients {
+            if !seen_kc_client_ids.insert(client.keycloak_client_id.as_str()) {
+                return Ok(refused_finding(
+                    &client.keycloak_client_id,
+                    format!(
+                        "duplicate or cross-protocol clientId `{}` in import plan",
+                        client.keycloak_client_id
+                    ),
+                ));
+            }
+            if strict
+                && (live_oidc_names.contains(client.keycloak_client_id.as_str())
+                    || live_saml_names.contains(client.keycloak_client_id.as_str()))
+            {
+                return Ok(refused_finding(
+                    &client.keycloak_client_id,
+                    format!(
+                        "client `{}` already exists in this realm",
+                        client.keycloak_client_id
+                    ),
+                ));
+            }
+            if let Some(url_name) = client.client.settings.idp_initiated_url_name.as_deref() {
+                if strict && (!seen_url_names.insert(url_name) || live_url_names.contains(url_name))
+                {
+                    return Ok(refused_finding(
+                        &client.keycloak_client_id,
+                        format!(
+                            "another client already has the IdP-initiated URL name {url_name:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Pre-validate non-replaced role collisions on `partialImport`.
+        if let Some(partial) = &run.partial {
+            let existing_roles = kc.all_roles(partial.org_id).await?;
+            let existing_kc_by_stored: HashMap<String, String> = existing_oidc_by_id
+                .iter()
+                .filter(|(cid, _)| !replaced_clients.contains(cid.as_str()))
+                .map(|(cid, kc_id)| (cid.clone(), kc_id.clone()))
+                .chain(
+                    existing_saml_list
+                        .iter()
+                        .filter(|sp| !replaced_saml.contains(&sp.id))
+                        .map(|sp| (format!("saml:{}", sp.id), sp.entity_id.clone())),
+                )
+                .collect();
+            let live_roles: HashSet<(Option<String>, String)> = existing_roles
+                .into_iter()
+                .filter(|r| !replaced_roles.contains(&r.role_id))
+                .filter_map(|r| match r.client_id {
+                    None => Some((None, r.name)),
+                    Some(cid) => existing_kc_by_stored
+                        .get(&cid)
+                        .map(|kc_name| (Some(kc_name.clone()), r.name)),
+                })
+                .collect();
+            for role in &plan.roles {
+                if live_roles.contains(&(role.client.clone(), role.name.clone())) {
+                    return Ok(refused_finding(
+                        format!("role:{}", role.name),
+                        "a role with this name already exists in the realm",
+                    ));
+                }
+            }
+        }
+
+        // Pre-validate every user's role, unconditional intra-plan username/email
+        // uniqueness (CLI + Admin API), and conflicts against existing users/members.
         let mut seen_usernames: HashSet<String> = HashSet::new();
         let mut seen_emails: HashSet<String> = HashSet::new();
         for user in &plan.users {
@@ -550,7 +872,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             return Ok(summary);
         }
 
-        // ── Transactional-style write phase with full rollback ───────────────
+        // ── Phase 2: Transactional-style write phase with full rollback ──────
 
         let mut undo = ImportUndo::new(org_id);
         let outcome: Result<Result<ImportSummary, ImportSummary>, Error> = async {
@@ -564,9 +886,13 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 undo.created_org = true;
                 oidc.set_organization_slug(org_id, Some(&plan.slug)).await?;
                 if let Some(creator) = new_realm.created_by {
-                    let _ = orgs
+                    match orgs
                         .add_member(org_id, creator, Role::Owner, MemberStatus::Active)
-                        .await;
+                        .await
+                    {
+                        Ok(_) | Err(Error::Conflict(_)) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 if !new_realm.enabled {
                     admin.set_organization_suspended(org_id, true).await?;
@@ -596,28 +922,460 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 oidc.set_organization_slug(org_id, Some(&plan.slug)).await?;
             }
 
-            // Import realm roles.
-            for role in &plan.roles {
-                if role.client.is_some() {
+            // Snapshot and apply validated partial-import replacements so any
+            // subsequent refusal or mid-delete/mid-write error restores them
+            // completely (except OwnerProtected, which returns before mutating
+            // and must not overwrite a concurrent promotion to Owner).
+            if let Some(partial) = &run.partial {
+                for client_id in &partial.replaced.clients {
+                    let snap = super::oauth_client::snapshot_client(&self.table, client_id).await?;
+                    match clients.delete(client_id).await {
+                        Ok(true) => undo.replaced_items.extend(snap),
+                        Ok(false) => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
+                }
+                for &sp_id in &partial.replaced.saml_clients {
+                    let snap = saml.snapshot_service_provider(org_id, sp_id).await?;
+                    match saml.delete_service_provider(org_id, sp_id).await {
+                        Ok(true) => undo.replaced_items.extend(snap),
+                        Ok(false) => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
+                }
+                for &role_id in &partial.replaced.roles {
+                    let snap = kc.snapshot_role(org_id, role_id).await?;
+                    match kc.delete_role(org_id, role_id).await {
+                        Ok(()) => undo.replaced_items.extend(snap),
+                        Err(e) if e.is_not_found() => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
+                }
+                for &group_id in &partial.replaced.groups {
+                    let snap = groups.snapshot_group_subtree(org_id, group_id).await?;
+                    match groups.delete_group(org_id, group_id).await {
+                        Ok(()) => undo.replaced_items.extend(snap),
+                        Err(e) if e.is_not_found() => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
+                }
+                for &user_id in &partial.replaced.users {
+                    let snap = scim.snapshot_user_delete(org_id, user_id).await?;
+                    match scim.delete_user(org_id, user_id).await {
+                        Ok(_) => undo.replaced_items.extend(snap),
+                        Err(ScimStoreError::NotFound) => {}
+                        Err(ScimStoreError::OwnerProtected) => {
+                            return Err(scim_err(ScimStoreError::OwnerProtected));
+                        }
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(scim_err(e));
+                        }
+                    }
+                }
+            }
+
+            // Import client scopes (OIDC and SAML) and their protocol mappers,
+            // keeping OIDC scope IDs strictly separated from SAML scopes.
+            let mut scope_ids: HashMap<String, Uuid> = HashMap::new();
+            let mut oidc_scope_ids: HashMap<String, Uuid> = HashMap::new();
+            if let Some(new_scopes) = &plan.scopes {
+                kc.mark_client_scopes_seeded(org_id).await?;
+                for scope in new_scopes {
+                    let scope_id = Uuid::now_v7();
+                    let row = ClientScopeRow {
+                        scope_id,
+                        name: scope.name.clone(),
+                        representation: scope.representation.clone(),
+                    };
+                    if kc.create_client_scope(org_id, &row, &scope.mappers).await? {
+                        undo.created_scopes.push(scope_id);
+                        if let Some(optional) = scope.optional {
+                            kc.set_realm_default_scope(org_id, scope_id, optional)
+                                .await?;
+                        }
+                        scope_ids.insert(scope.name.clone(), scope_id);
+                        if scope_repr::protocol_of(&row) == OPENID_CONNECT {
+                            oidc_scope_ids.insert(scope.name.clone(), scope_id);
+                        }
+                        summary.client_scopes += 1;
+                    }
+                }
+            } else if !plan.client_scopes.is_empty() || plan.default_client_scopes.is_some() {
+                kc.seed_client_scopes(org_id, &client_scope::builtins())
+                    .await?;
+                for existing in kc.client_scopes(org_id).await? {
+                    if scope_repr::protocol_of(&existing) == OPENID_CONNECT {
+                        oidc_scope_ids.insert(existing.name.clone(), existing.scope_id);
+                    }
+                    scope_ids.insert(existing.name, existing.scope_id);
+                }
+                for scope in &plan.client_scopes {
+                    let (scope_id, row) = if let Some(&existing_id) = scope_ids.get(&scope.name) {
+                        let row = ClientScopeRow {
+                            scope_id: existing_id,
+                            name: scope.name.clone(),
+                            representation: scope.representation.clone(),
+                        };
+                        kc.update_client_scope(org_id, &row).await?;
+                        kc.replace_protocol_mappers(
+                            org_id,
+                            &MapperContainer::Scope(existing_id),
+                            &scope.mappers,
+                        )
+                        .await?;
+                        (existing_id, row)
+                    } else {
+                        let new_id = Uuid::now_v7();
+                        let row = ClientScopeRow {
+                            scope_id: new_id,
+                            name: scope.name.clone(),
+                            representation: scope.representation.clone(),
+                        };
+                        kc.create_client_scope(org_id, &row, &scope.mappers).await?;
+                        undo.created_scopes.push(new_id);
+                        scope_ids.insert(scope.name.clone(), new_id);
+                        (new_id, row)
+                    };
+                    if scope_repr::protocol_of(&row) == OPENID_CONNECT {
+                        oidc_scope_ids.insert(scope.name.clone(), scope_id);
+                    } else {
+                        oidc_scope_ids.remove(&scope.name);
+                    }
+                    summary.client_scopes += 1;
+                }
+                if let Some(defaults) = &plan.default_client_scopes {
+                    let current_defaults = kc.realm_default_scopes(org_id).await?;
+                    for (existing_id, optional) in current_defaults {
+                        kc.remove_realm_default_scope(org_id, existing_id, optional)
+                            .await?;
+                    }
+                    for name in &defaults.default {
+                        if let Some(&id) = oidc_scope_ids.get(name) {
+                            kc.set_realm_default_scope(org_id, id, false).await?;
+                        }
+                    }
+                    for name in &defaults.optional {
+                        if let Some(&id) = oidc_scope_ids.get(name) {
+                            kc.set_realm_default_scope(org_id, id, true).await?;
+                        }
+                    }
+                }
+            } else {
+                for existing in kc.client_scopes(org_id).await? {
+                    if scope_repr::protocol_of(&existing) == OPENID_CONNECT {
+                        oidc_scope_ids.insert(existing.name.clone(), existing.scope_id);
+                    }
+                    scope_ids.insert(existing.name, existing.scope_id);
+                }
+            }
+
+            // Seed known clients (OIDC + SAML) in the realm so client roles can
+            // target both existing and newly imported clients.
+            let mut client_ids: BTreeMap<String, String> = BTreeMap::new();
+            for (client_id, kc_id) in kc.keycloak_client_ids(org_id).await? {
+                client_ids.insert(kc_id, client_id);
+            }
+            for sp in saml.list_service_providers(org_id).await? {
+                client_ids.insert(sp.entity_id, format!("saml:{}", sp.id));
+            }
+
+            // Import OAuth / OIDC clients (using atomic `create_with_enabled`
+            // and treating `set_keycloak_client_id` returning `Ok(false)` as a
+            // refusal that triggers full `ImportUndo` rollback).
+            for (client, validated) in plan.clients.iter().zip(validated_clients) {
+                let subject = format!("client:{}", client.keycloak_client_id);
+                if saml
+                    .get_service_provider_by_entity_id(org_id, &client.keycloak_client_id)
+                    .await?
+                    .is_some()
+                {
+                    push_finding(
+                        &mut summary,
+                        Severity::Skipped,
+                        subject,
+                        "the organization has a SAML client with this clientId",
+                    );
                     continue;
                 }
-                let role_id = Uuid::now_v7();
-                let created = kc
-                    .create_role(
+                let existing_id = kc
+                    .hekatekey_client_id(org_id, &client.keycloak_client_id)
+                    .await?;
+                let client_id = match existing_id {
+                    Some(existing_id) => {
+                        clients.update_metadata(&existing_id, &validated).await?;
+                        clients.set_enabled(&existing_id, client.enabled).await?;
+                        summary.clients_updated += 1;
+                        existing_id
+                    }
+                    None => {
+                        let (secret_hash, sealed_secret, secret_expires_at) = match &client.issued {
+                            Some(issued) => (
+                                Some(issued.hash.clone()),
+                                issued.sealed.clone(),
+                                issued.expires_at,
+                            ),
+                            None => (
+                                match &client.secret {
+                                    Some(secret) => Some(hash_client_secret(secret)?),
+                                    None => None,
+                                },
+                                None,
+                                None,
+                            ),
+                        };
+                        let new_client = NewOAuthClient {
+                            client_id: client.client_id.clone(),
+                            org_id,
+                            metadata: validated,
+                            source: ClientSource::Admin,
+                            secret_hash,
+                            sealed_secret,
+                            secret_expires_at,
+                            registration_token_hash: None,
+                            created_by: run.new_realm.as_ref().and_then(|r| r.created_by),
+                        };
+                        clients
+                            .create_with_enabled(new_client, client.enabled)
+                            .await?;
+                        undo.created_clients.push(client.client_id.clone());
+                        if client.secret_generated {
+                            if let Some(secret) = &client.secret {
+                                summary.generated_secrets.push(GeneratedSecret {
+                                    keycloak_client_id: client.keycloak_client_id.clone(),
+                                    client_id: client.client_id.clone(),
+                                    secret: secret.clone(),
+                                });
+                            }
+                        }
+                        summary.clients_created += 1;
+                        client.client_id.clone()
+                    }
+                };
+                oidc.set_client_policy(&client_id, &client.policy, None)
+                    .await?;
+                kc.set_client_extras(&client_id, &Value::Object(client.extras.clone()))
+                    .await?;
+                if !kc
+                    .set_keycloak_client_id(org_id, &client.keycloak_client_id, &client_id)
+                    .await?
+                {
+                    return Ok(Err(refused_finding(
+                        &client.keycloak_client_id,
+                        format!(
+                            "client {} already exists in the organization under another Hekatekey id",
+                            client.keycloak_client_id
+                        ),
+                    )));
+                }
+                if !client.protocol_mappers.is_empty() {
+                    kc.replace_protocol_mappers(
                         org_id,
-                        &KeycloakRole {
-                            role_id,
-                            client_id: None,
-                            name: role.name.clone(),
-                            description: role.description.clone(),
-                            attributes: role.attributes.clone(),
-                        },
+                        &MapperContainer::Client(client_id.clone()),
+                        &client.protocol_mappers,
                     )
                     .await?;
-                if created {
-                    undo.created_roles.push(role_id);
-                    summary.roles += 1;
                 }
+                if let Some(wanted_scopes) = &client.scopes {
+                    // Only link OpenID Connect scopes to OIDC clients (never SAML scopes).
+                    let mut links = Vec::new();
+                    for name in &wanted_scopes.default {
+                        if let Some(&sid) = oidc_scope_ids.get(name) {
+                            if !links.iter().any(|(existing, _)| *existing == sid) {
+                                links.push((sid, false));
+                            }
+                        }
+                    }
+                    for name in &wanted_scopes.optional {
+                        if let Some(&sid) = oidc_scope_ids.get(name) {
+                            if !links.iter().any(|(existing, _)| *existing == sid) {
+                                links.push((sid, true));
+                            }
+                        }
+                    }
+                    kc.set_client_scope_links(&client_id, &links).await?;
+                }
+                summary.written.insert(
+                    (ResourceType::Client, client.keycloak_client_id.clone()),
+                    client_uuid(&client_id),
+                );
+                client_ids.insert(client.keycloak_client_id.clone(), client_id);
+            }
+
+            // Import SAML 2.0 Service Provider clients.
+            for client in &plan.saml_clients {
+                let subject = format!("client:{}", client.keycloak_client_id);
+                if kc
+                    .hekatekey_client_id(org_id, &client.keycloak_client_id)
+                    .await?
+                    .is_some()
+                {
+                    push_finding(
+                        &mut summary,
+                        Severity::Skipped,
+                        subject,
+                        "the organization has an OpenID Connect client with this clientId",
+                    );
+                    continue;
+                }
+                let existing = saml
+                    .get_service_provider_by_entity_id(org_id, &client.keycloak_client_id)
+                    .await?;
+                let mut wanted = client.client.clone();
+                if let Some(name) = &wanted.settings.idp_initiated_url_name {
+                    if let Some(other) = saml.get_service_provider_by_url_name(org_id, name).await?
+                    {
+                        if existing.as_ref().map(|sp| sp.id) != Some(other.id) {
+                            push_finding(
+                                &mut summary,
+                                Severity::Changed,
+                                subject,
+                                format!(
+                                    "another client has the IdP-initiated URL name {name:?}: left out"
+                                ),
+                            );
+                            wanted.settings.idp_initiated_url_name = None;
+                        }
+                    }
+                }
+                let sp_id = match existing {
+                    Some(existing) => {
+                        saml.update_service_provider(org_id, existing.id, &wanted)
+                            .await?;
+                        summary.clients_updated += 1;
+                        existing.id
+                    }
+                    None => {
+                        let created = saml
+                            .create_service_provider(&NewSamlServiceProvider {
+                                org_id,
+                                entity_id: wanted.entity_id,
+                                acs_url: wanted.acs_url,
+                                slo_url: wanted.slo_url,
+                                sp_x509_cert_pem: wanted.sp_x509_cert_pem,
+                                sign_response: wanted.sign_response,
+                                sign_assertion: wanted.sign_assertion,
+                                name_id_format: wanted.name_id_format,
+                                enabled: wanted.enabled,
+                                settings: wanted.settings,
+                            })
+                            .await?;
+                        undo.created_saml_clients.push(created.id);
+                        summary.clients_created += 1;
+                        created.id
+                    }
+                };
+                let stored_id = format!("saml:{sp_id}");
+                summary.written.insert(
+                    (ResourceType::Client, client.keycloak_client_id.clone()),
+                    client_uuid(&stored_id),
+                );
+                client_ids.insert(client.keycloak_client_id.clone(), stored_id);
+            }
+
+            // Import realm SAML signing key if present.
+            if let Some(key) = &plan.saml_key {
+                let subject = "realm.keys";
+                match &run.kek {
+                    Some(kek) => {
+                        let sealed_private =
+                            seal_private_key(kek, &seal_label(&key.kid), &key.private_pkcs8)?;
+                        let had_key = saml.realm_saml_key(org_id).await?.is_some();
+                        saml.set_realm_saml_key(
+                            org_id,
+                            &NewSamlSigningKey {
+                                kid: key.kid.clone(),
+                                certificate_pem: key.certificate_pem.clone(),
+                                sealed_private,
+                                created_at: Utc::now(),
+                            },
+                        )
+                        .await?;
+                        if !had_key {
+                            undo.created_saml_key = true;
+                        }
+                        push_finding(
+                            &mut summary,
+                            Severity::Info,
+                            subject,
+                            "the realm keeps the key and certificate it signs SAML with",
+                        );
+                    }
+                    None => {
+                        let kept = saml
+                            .realm_saml_key(org_id)
+                            .await?
+                            .is_some_and(|(existing, _)| existing.kid == key.kid);
+                        if !kept {
+                            push_finding(
+                                &mut summary,
+                                Severity::Changed,
+                                subject,
+                                "the key the realm signs SAML with is not kept: pass \
+                                 --unseal-passphrase-file to seal it. Without it every service \
+                                 provider needs the certificate of this server's metadata",
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Import realm roles and client roles (OIDC and SAML).
+            let mut role_ids: HashMap<(Option<String>, String), Uuid> = HashMap::new();
+            for existing in kc.all_roles(org_id).await? {
+                role_ids.insert((existing.client_id, existing.name), existing.role_id);
+            }
+            for role in &plan.roles {
+                let resolved_client = match &role.client {
+                    None => None,
+                    Some(kc_client_id) => match client_ids.get(kc_client_id) {
+                        Some(id) => Some(id.clone()),
+                        None => continue,
+                    },
+                };
+                let key = (resolved_client.clone(), role.name.clone());
+                let role_id = if let Some(&existing_id) = role_ids.get(&key) {
+                    existing_id
+                } else {
+                    let new_id = Uuid::now_v7();
+                    let created = kc
+                        .create_role(
+                            org_id,
+                            &KeycloakRole {
+                                role_id: new_id,
+                                client_id: resolved_client.clone(),
+                                name: role.name.clone(),
+                                description: role.description.clone(),
+                                attributes: role.attributes.clone(),
+                            },
+                        )
+                        .await?;
+                    if created {
+                        undo.created_roles.push(new_id);
+                        summary.roles += 1;
+                        role_ids.insert(key, new_id);
+                        new_id
+                    } else {
+                        continue;
+                    }
+                };
+                let (kind, written_name) = match &role.client {
+                    None => (ResourceType::RealmRole, role.name.clone()),
+                    Some(c) => (ResourceType::ClientRole, format!("{c}-->{}", role.name)),
+                };
+                summary.written.insert((kind, written_name), role_id);
             }
 
             // Import top-level and nested groups.
@@ -631,69 +1389,36 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 undo.created_groups.push(created.group_id);
                 group_ids.insert(group.path.clone(), created.group_id);
                 summary.groups += 1;
-            }
-
-            // Import OAuth clients.
-            for (client, validated) in plan.clients.iter().zip(validated_clients) {
-                let (secret_hash, sealed_secret, secret_expires_at) = match &client.issued {
-                    Some(issued) => (
-                        Some(issued.hash.clone()),
-                        issued.sealed.clone(),
-                        issued.expires_at,
-                    ),
-                    None => (
-                        match &client.secret {
-                            Some(secret) => Some(hash_client_secret(secret)?),
-                            None => None,
-                        },
-                        None,
-                        None,
-                    ),
-                };
-                let new_client = NewOAuthClient {
-                    client_id: client.client_id.clone(),
-                    org_id,
-                    metadata: validated,
-                    source: ClientSource::Admin,
-                    secret_hash,
-                    sealed_secret,
-                    secret_expires_at,
-                    registration_token_hash: None,
-                    created_by: run.new_realm.as_ref().and_then(|r| r.created_by),
-                };
-                clients
-                    .create_with_enabled(new_client, client.enabled)
-                    .await?;
-                undo.created_clients.push(client.client_id.clone());
-                oidc.set_client_policy(&client.client_id, &client.policy, None)
-                    .await?;
-                kc.set_client_extras(&client.client_id, &Value::Object(client.extras.clone()))
-                    .await?;
-                if !kc
-                    .set_keycloak_client_id(org_id, &client.keycloak_client_id, &client.client_id)
-                    .await?
-                {
-                    return Ok(Err(refused_finding(
-                        &client.keycloak_client_id,
-                        format!(
-                            "client {} already exists in the organization under another Hekatekey id",
-                            client.keycloak_client_id
-                        ),
-                    )));
-                }
-                if client.secret_generated {
-                    if let Some(secret) = &client.secret {
-                        summary.generated_secrets.push(GeneratedSecret {
-                            keycloak_client_id: client.keycloak_client_id.clone(),
-                            client_id: client.client_id.clone(),
-                            secret: secret.clone(),
-                        });
+                summary
+                    .written
+                    .insert((ResourceType::Group, group.path.clone()), created.group_id);
+                for role_name in &group.realm_roles {
+                    if let Some(&rid) = role_ids.get(&(None, role_name.clone())) {
+                        kc.set_role_mapping(org_id, RoleHolder::Group(created.group_id), rid, true)
+                            .await?;
                     }
                 }
-                summary.clients_created += 1;
+                for (kc_client_id, names) in &group.client_roles {
+                    if let Some(cid) = client_ids.get(kc_client_id) {
+                        for role_name in names {
+                            if let Some(&rid) =
+                                role_ids.get(&(Some(cid.clone()), role_name.clone()))
+                            {
+                                kc.set_role_mapping(
+                                    org_id,
+                                    RoleHolder::Group(created.group_id),
+                                    rid,
+                                    true,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
             }
 
-            // Import users via SCIM store.
+            // Import users via SCIM store, preserving `#532`'s prior-standing
+            // rollback snapshot for linked existing members.
             for user in &plan.users {
                 let key =
                     user_name_key(&user.username).unwrap_or_else(|| user.username.to_lowercase());
@@ -708,8 +1433,6 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     }
                     doc.insert("name".into(), Value::Object(name));
                 }
-                // A password comes after the second factors: the user never signs in
-                // without them. An account that exists was refused one anyway.
                 let second = second_factor_of(user)?.is_some() || !user.passkeys.is_empty();
                 let held_back = user.password_hash.as_ref().filter(|_| second);
                 let write = UserWrite {
@@ -726,10 +1449,8 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     account_display_name: user.display_name.clone(),
                     allow_existing_account: held_back.is_none(),
                     acting_as: Role::Owner,
-                    required_actions: Vec::new(),
+                    required_actions: user.required_actions.clone(),
                 };
-                // Snapshot an existing member's standing before SCIM linking
-                // so a rollback restores their exact prior role and suspension.
                 let prior_member = if !will_create_org {
                     match user
                         .email
@@ -758,45 +1479,9 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 } else {
                     None
                 };
-                match scim.create_user(org_id, &write).await {
-                    Ok(created) => {
-                        if created.account_created {
-                            undo.created_users.push(created.user_id);
-                            summary.users_created += 1;
-                            let ids = (org_id, created.user_id);
-                            self.second_factors(ids, user, &run.totp_seeds, &mut summary, &mut undo)
-                                .await?;
-                            if let Some(hash) = held_back {
-                                credentials
-                                    .set_password_hash(created.user_id, hash, 0, None)
-                                    .await?;
-                            }
-                        } else {
-                            let (prior_role, prior_suspended_at) = match prior_member {
-                                Some((uid, role, suspended_at)) if uid == created.user_id => {
-                                    (role, suspended_at)
-                                }
-                                _ => {
-                                    return Err(Error::Database(
-                                        "linked existing member without prior standing snapshot"
-                                            .to_string(),
-                                    ));
-                                }
-                            };
-                            undo.linked_users.push(LinkedUserUndo {
-                                user_id: created.user_id,
-                                user_name_key: key,
-                                prior_role,
-                                prior_suspended_at,
-                            });
-                            summary.users_linked += 1;
-                        }
-                    }
+                let created = match scim.create_user(org_id, &write).await {
+                    Ok(created) => created,
                     Err(e) => {
-                        // If `create_user` linked an existing member and then
-                        // failed while adjusting role/suspension (e.g. a
-                        // concurrent owner-count race), register it for undo so
-                        // rollback unlinks the SCIM item and restores standing.
                         if let Some((uid, prior_role, prior_suspended_at)) = prior_member {
                             if scim
                                 .get_user(org_id, "default", uid)
@@ -808,6 +1493,10 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     user_name_key: key,
                                     prior_role,
                                     prior_suspended_at,
+                                    attributes_modified: false,
+                                    prior_attributes: None,
+                                    added_roles: Vec::new(),
+                                    added_groups: Vec::new(),
                                 });
                             }
                         }
@@ -818,7 +1507,148 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             }
                         }
                     }
+                };
+                let linked_idx = if created.account_created {
+                    undo.created_users.push(created.user_id);
+                    summary.users_created += 1;
+                    let ids = (org_id, created.user_id);
+                    self.second_factors(ids, user, &run.totp_seeds, &mut summary, &mut undo)
+                        .await?;
+                    if let Some(hash) = held_back {
+                        credentials
+                            .set_password_hash(created.user_id, hash, 0, None)
+                            .await?;
+                    }
+                    None
+                } else {
+                    let (prior_role, prior_suspended_at) = match prior_member {
+                        Some((uid, role, suspended_at)) if uid == created.user_id => {
+                            (role, suspended_at)
+                        }
+                        _ => {
+                            return Err(Error::Database(
+                                "linked existing member without prior standing snapshot"
+                                    .to_string(),
+                            ));
+                        }
+                    };
+                    let idx = undo.linked_users.len();
+                    undo.linked_users.push(LinkedUserUndo {
+                        user_id: created.user_id,
+                        user_name_key: key,
+                        prior_role,
+                        prior_suspended_at,
+                        attributes_modified: false,
+                        prior_attributes: None,
+                        added_roles: Vec::new(),
+                        added_groups: Vec::new(),
+                    });
+                    summary.users_linked += 1;
+                    Some(idx)
+                };
+                if !user.attributes.is_empty() {
+                    if let Some(idx) = linked_idx {
+                        let prior_attr = self
+                            .table
+                            .get(super::keycloak::user_attributes_key(
+                                org_id,
+                                created.user_id,
+                            ))
+                            .await?;
+                        undo.linked_users[idx].prior_attributes = prior_attr;
+                        undo.linked_users[idx].attributes_modified = true;
+                    }
+                    let attrs: Map<String, Value> = user
+                        .attributes
+                        .iter()
+                        .map(|(k, vals)| {
+                            (
+                                k.clone(),
+                                Value::Array(
+                                    vals.iter().map(|v| Value::String(v.clone())).collect(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    kc.set_user_attributes(org_id, created.user_id, &Value::Object(attrs))
+                        .await?;
                 }
+                let prior_role_ids: HashSet<Uuid> = if linked_idx.is_some()
+                    && (!user.realm_roles.is_empty() || !user.client_roles.is_empty())
+                {
+                    kc.held_roles(org_id, RoleHolder::User(created.user_id))
+                        .await?
+                        .into_iter()
+                        .map(|r| r.role_id)
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                for role_name in &user.realm_roles {
+                    if let Some(&rid) = role_ids.get(&(None, role_name.clone())) {
+                        kc.set_role_mapping(org_id, RoleHolder::User(created.user_id), rid, true)
+                            .await?;
+                        if let Some(idx) = linked_idx {
+                            if !prior_role_ids.contains(&rid)
+                                && !undo.linked_users[idx].added_roles.contains(&rid)
+                            {
+                                undo.linked_users[idx].added_roles.push(rid);
+                            }
+                        }
+                    }
+                }
+                for (kc_client_id, names) in &user.client_roles {
+                    if let Some(cid) = client_ids.get(kc_client_id) {
+                        for role_name in names {
+                            if let Some(&rid) =
+                                role_ids.get(&(Some(cid.clone()), role_name.clone()))
+                            {
+                                kc.set_role_mapping(
+                                    org_id,
+                                    RoleHolder::User(created.user_id),
+                                    rid,
+                                    true,
+                                )
+                                .await?;
+                                if let Some(idx) = linked_idx {
+                                    if !prior_role_ids.contains(&rid)
+                                        && !undo.linked_users[idx].added_roles.contains(&rid)
+                                    {
+                                        undo.linked_users[idx].added_roles.push(rid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let prior_group_ids: HashSet<Uuid> =
+                    if linked_idx.is_some() && !user.groups.is_empty() {
+                        groups
+                            .list_groups_for_user(org_id, created.user_id)
+                            .await?
+                            .into_iter()
+                            .map(|g| g.group_id)
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    };
+                for group_path in &user.groups {
+                    if let Some(&gid) = group_ids.get(group_path) {
+                        groups
+                            .add_group_member(org_id, gid, created.user_id)
+                            .await?;
+                        if let Some(idx) = linked_idx {
+                            if !prior_group_ids.contains(&gid)
+                                && !undo.linked_users[idx].added_groups.contains(&gid)
+                            {
+                                undo.linked_users[idx].added_groups.push(gid);
+                            }
+                        }
+                    }
+                }
+                summary
+                    .written
+                    .insert((ResourceType::User, user.username.clone()), created.user_id);
             }
 
             Ok(Ok(summary))

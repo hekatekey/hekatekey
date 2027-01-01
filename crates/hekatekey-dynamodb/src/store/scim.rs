@@ -112,6 +112,59 @@ impl DynamoScimStore {
         Ok(!admin.is_platform_admin(user_id).await?)
     }
 
+    /// Snapshot every DynamoDB item that [`ScimStore::delete_user`] removes for
+    /// `(org_id, user_id)` so a rolled-back partial import can restore the user,
+    /// membership, SCIM record, unique sentinels, group/role/federation ties,
+    /// and credentials verbatim.
+    pub(crate) async fn snapshot_user_delete(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Vec<Item>, Error> {
+        let org_str = org_id.to_string();
+        let Some(member_item) = self.table.get(member_key(org_id, user_id)).await? else {
+            return Ok(Vec::new());
+        };
+        let owns = self.owns_exclusively(org_id, user_id).await?;
+        let scim_item = self.table.get(scim_user_key(org_id, user_id)).await?;
+        let user_item = if owns {
+            self.table.get(user_key(user_id)).await?
+        } else {
+            None
+        };
+        let mut keys = vec![user_org_key(user_id, org_id), activity_key(org_id, user_id)];
+        for (key, _) in tied_to_member(&self.table, org_id, user_id).await? {
+            keys.push(key);
+        }
+        let mut items = vec![member_item];
+        for ext in query_org(&self.table, org_id, "SCIMEXT#").await? {
+            if ext.opt_uuid("target_id")? == Some(user_id) {
+                items.push(ext);
+            }
+        }
+        if let Some(scim) = scim_item {
+            if let Some(key) = scim.opt_str("user_name_key")? {
+                keys.push(scim_username_sentinel(&[&org_str, key]).key());
+            }
+            items.push(scim);
+        }
+        if owns {
+            if let Some(u) = user_item {
+                if let Some(email) = u.opt_str("email")? {
+                    let lower = normalized(email);
+                    keys.push(email_sentinel(&[&lower]).key());
+                }
+                if let Some(phone) = u.opt_str("verified_phone_number")? {
+                    keys.push(super::oidc::phone_sentinel(&[phone]).key());
+                }
+                keys.push(super::credential::credential_key(user_id));
+                items.push(u);
+            }
+        }
+        items.extend(self.table.get_many(&keys).await?.into_iter().flatten());
+        Ok(items)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn build_user_record(
         &self,

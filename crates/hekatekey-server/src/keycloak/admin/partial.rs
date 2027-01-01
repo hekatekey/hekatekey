@@ -86,11 +86,25 @@ pub(super) async fn import(
                     || c.get("authorizationSettings").is_some_and(|v| !v.is_null())
             })
         });
+    let touches_saml_clients =
+        body.get("clients")
+            .and_then(Value::as_array)
+            .is_some_and(|clients| {
+                clients.iter().any(|c| {
+                    c.get("protocol").and_then(Value::as_str)
+                        == Some(hekatekey_identity::saml::keycloak::PROTOCOL)
+                })
+            });
     let touches_organizations = body
         .get("organizations")
         .and_then(Value::as_array)
         .is_some_and(|orgs| !orgs.is_empty());
-    if touches_providers || touches_federated_links || touches_authz || touches_organizations {
+    if touches_providers
+        || touches_federated_links
+        || touches_authz
+        || touches_saml_clients
+        || touches_organizations
+    {
         admin.check_vouching()?;
     }
     if touches_federated_links {
@@ -110,6 +124,8 @@ pub(super) async fn import(
     if !read.0.identity_providers.is_empty()
         || !read.0.saml_identity_providers.is_empty()
         || !read.0.identity_provider_mappers.is_empty()
+        || !read.0.saml_clients.is_empty()
+        || !read.1.replaced.saml_clients.is_empty()
         || !read.1.replaced.providers.is_empty()
         || !read.1.replaced_mapper_ids.is_empty()
         || !read.1.contents.organizations.is_empty()
@@ -124,6 +140,7 @@ pub(super) async fn import(
         admin.check_vouching()?;
     }
     check_replaced_clients(&state, &admin, &realm, &read.1.replaced.clients).await?;
+    check_replaced_saml_clients(&state, &admin, &realm, &read.1.replaced.saml_clients).await?;
     // Once begun it goes on, told and all, when the caller does not wait.
     let written = tokio::spawn(write(state, admin, realm, settings, known, read));
     let answer = written
@@ -155,6 +172,28 @@ async fn check_replaced_clients(
                 return Err(KcError::forbidden());
             }
         }
+    }
+    Ok(())
+}
+
+async fn check_replaced_saml_clients(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    saml_ids: &[Uuid],
+) -> KcResult<()> {
+    for &sp_id in saml_ids {
+        let Some(sp) = state
+            .saml
+            .store
+            .get_service_provider(realm.org_id, sp_id)
+            .await?
+        else {
+            continue;
+        };
+        admin
+            .check_client(state, realm, &saml_clients::as_client(&sp))
+            .await?;
     }
     Ok(())
 }

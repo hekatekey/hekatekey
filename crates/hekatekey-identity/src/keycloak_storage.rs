@@ -221,6 +221,30 @@ impl TokenScope {
         self.attribute("consent.screen.text")
             .filter(|text| !text.trim().is_empty())
     }
+
+    /// Whether this client scope is parameterized / dynamic
+    /// (`is.dynamic.scope` or `is.parameterized.scope` set to `"true"`).
+    pub fn is_dynamic(&self) -> bool {
+        self.attribute("is.dynamic.scope")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            || self
+                .attribute("is.parameterized.scope")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether `requested` matches this scope: exact name for static scopes,
+    /// or `<name>:<param>` matching `dynamic.scope.regexp` for dynamic scopes.
+    pub fn matches_requested(&self, requested: &str) -> bool {
+        if self.is_dynamic() {
+            crate::keycloak_representation::scope::dynamic_scope_matches(
+                &self.name,
+                self.attribute("dynamic.scope.regexp"),
+                requested,
+            )
+        } else {
+            requested == self.name
+        }
+    }
 }
 
 /// What a client's tokens are made from, read in one statement.
@@ -252,11 +276,18 @@ pub struct TokenConfiguration {
 }
 
 impl TokenConfiguration {
-    /// The scopes a request has: the default ones, and the optional ones
-    /// `requested` names (`TokenManager.getRequestedClientScopes`).
+    /// The scopes a request has: the default ones, and the optional (or
+    /// dynamic parameterized) ones `requested` names
+    /// (`TokenManager.getRequestedClientScopes`).
     pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
         let scopes = self.scopes.iter();
-        scopes.filter(|scope| !scope.optional || requested.contains(&scope.name))
+        scopes.filter(|scope| {
+            if scope.is_dynamic() {
+                requested.iter().any(|r| scope.matches_requested(r))
+            } else {
+                !scope.optional || requested.contains(&scope.name)
+            }
+        })
     }
 
     /// Those of [`Self::asked`] a token of someone who holds `held` has. A
@@ -273,6 +304,16 @@ impl TokenConfiguration {
             if !scope.is_for(held) {
                 return false;
             }
+            if scope.is_dynamic() {
+                return granted.is_none_or(|granted| {
+                    !self.asks_consent
+                        || !scope.on_consent_screen()
+                        || requested
+                            .iter()
+                            .filter(|r| scope.matches_requested(r))
+                            .all(|r| granted.contains(r))
+                });
+            }
             if scope.optional {
                 return true;
             }
@@ -284,7 +325,9 @@ impl TokenConfiguration {
 
     /// The scopes of these names, default or not.
     pub fn named<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
-        self.scopes.iter().filter(|s| names.contains(&s.name))
+        self.scopes
+            .iter()
+            .filter(|s| names.iter().any(|n| s.matches_requested(n)))
     }
 
     /// `requested` with the default scopes that belong in the token's
@@ -294,7 +337,12 @@ impl TokenConfiguration {
         all.extend(
             self.scopes
                 .iter()
-                .filter(|s| !s.optional && !s.api && (s.in_token_scope() || s.on_consent_screen()))
+                .filter(|s| {
+                    !s.optional
+                        && !s.api
+                        && !s.is_dynamic()
+                        && (s.in_token_scope() || s.on_consent_screen())
+                })
                 .map(|s| s.name.clone()),
         );
         all.sort();
@@ -308,14 +356,24 @@ impl TokenConfiguration {
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
-            .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
+            .filter(|name| {
+                !self
+                    .scopes
+                    .iter()
+                    .any(|s| !s.api && s.matches_requested(name))
+            })
             .collect();
-        names.extend(
-            applied
-                .iter()
-                .filter(|s| s.in_token_scope() && !s.api)
-                .map(|s| s.name.as_str()),
-        );
+        for scope in applied.iter().filter(|s| s.in_token_scope() && !s.api) {
+            if scope.is_dynamic() {
+                for req in requested {
+                    if scope.matches_requested(req) {
+                        names.push(req.as_str());
+                    }
+                }
+            } else {
+                names.push(scope.name.as_str());
+            }
+        }
         names.sort_unstable();
         names.dedup();
         names.join(" ")

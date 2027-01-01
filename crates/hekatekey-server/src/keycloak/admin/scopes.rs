@@ -18,16 +18,21 @@ use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client_scope;
-use hekatekey_identity::keycloak_representation::scope::{parse, representation, summary};
+use hekatekey_identity::keycloak_representation::scope::{
+    parse, protocol_of, representation, summary,
+};
 use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
+use hekatekey_identity::saml::keycloak as saml_rules;
+use hekatekey_identity::saml::models::{AssertionAttributes, UpdateSamlServiceProvider};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, client_to_change, org_clients};
 use super::roles::closure;
 use super::scope_mappings::directly_mapped;
-use super::{created, object, Admin, KcError, KcResult, Realm};
+use super::{created, object, saml_clients, Admin, KcError, KcResult, Realm};
+use crate::saml::sign_in::client_id as saml_client_id;
 use crate::HekatekeyState;
 
 /// Give the realm its built-in scopes and mappers, the first time.
@@ -159,6 +164,11 @@ pub(super) async fn update(
         name,
         representation,
     };
+    if protocol_of(&scope) != protocol_of(&current) {
+        return Err(KcError::bad_request(
+            "a client scope's protocol cannot be changed",
+        ));
+    }
     if scope != current {
         check_change(&state, &admin, &realm, &current).await?;
     }
@@ -242,6 +252,20 @@ pub(super) async fn delete(
         return Err(KcError::bad_request(
             "Cannot remove client scope, it is currently in use",
         ));
+    }
+    if protocol_of(&scope) == saml_rules::PROTOCOL {
+        let saml_sps = saml_clients::all(&state, &realm).await?;
+        let in_use_by_saml = saml_sps.iter().any(|sp| {
+            sp.settings.default_client_scopes.contains(&scope.name)
+                || sp.settings.optional_client_scopes.contains(&scope.name)
+                || (scope.name == saml_rules::ROLE_LIST_SCOPE
+                    && sp.settings.attributes == AssertionAttributes::Roles)
+        });
+        if in_use_by_saml {
+            return Err(KcError::bad_request(
+                "Cannot remove client scope, it is currently in use",
+            ));
+        }
     }
     check_change(&state, &admin, &realm, &scope).await?;
     state
@@ -424,8 +448,27 @@ async fn client_scopes(
     optional: bool,
 ) -> KcResult<Value> {
     let realm = admin.realm(state, realm).await?;
-    let client = client_by_uuid(state, &realm, client).await?;
     let scopes = all(state, &realm).await?;
+    if let Some(sp) = saml_clients::find(state, &realm, client).await? {
+        let names = if optional {
+            &sp.settings.optional_client_scopes
+        } else {
+            &sp.settings.default_client_scopes
+        };
+        let has_role_list = !optional && sp.settings.attributes == AssertionAttributes::Roles;
+        return Ok(Value::Array(
+            scopes
+                .iter()
+                .filter(|s| {
+                    protocol_of(s) == saml_rules::PROTOCOL
+                        && (names.contains(&s.name)
+                            || (has_role_list && s.name == saml_rules::ROLE_LIST_SCOPE))
+                })
+                .map(|s| summary(s, true))
+                .collect(),
+        ));
+    }
+    let client = client_by_uuid(state, &realm, client).await?;
     let links = state
         .keycloak()
         .client_scope_links(realm.org_id, &client.client_id)
@@ -448,8 +491,86 @@ async fn link(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, &realm).await?;
     admin.check_token_settings(true)?;
+    if let Some(sp) = saml_clients::find(state, &realm, &client).await? {
+        admin
+            .check_client(state, &realm, &saml_clients::as_client(&sp))
+            .await?;
+        let scope = find_or_404(state, &realm, &scope).await?;
+        if protocol_of(&scope) != saml_rules::PROTOCOL {
+            return Err(KcError::bad_request(
+                "only saml client scopes can be assigned to a SAML client",
+            ));
+        }
+        let mut settings = sp.settings.clone();
+        if !optional && scope.name == saml_rules::ROLE_LIST_SCOPE {
+            settings.attributes = if add {
+                AssertionAttributes::Roles
+            } else {
+                AssertionAttributes::None
+            };
+        } else {
+            let target_list = if optional {
+                &mut settings.optional_client_scopes
+            } else {
+                &mut settings.default_client_scopes
+            };
+            if add {
+                if !target_list.contains(&scope.name) {
+                    target_list.push(scope.name.clone());
+                }
+                let other_list = if optional {
+                    &mut settings.default_client_scopes
+                } else {
+                    &mut settings.optional_client_scopes
+                };
+                other_list.retain(|n| n != &scope.name);
+            } else {
+                target_list.retain(|n| n != &scope.name);
+            }
+        }
+        let update = UpdateSamlServiceProvider {
+            entity_id: sp.entity_id.clone(),
+            acs_url: sp.acs_url.clone(),
+            slo_url: sp.slo_url.clone(),
+            sp_x509_cert_pem: sp.sp_x509_cert_pem.clone(),
+            sign_response: sp.sign_response,
+            sign_assertion: sp.sign_assertion,
+            name_id_format: sp.name_id_format.clone(),
+            enabled: sp.enabled,
+            settings,
+        };
+        state
+            .saml
+            .store
+            .update_service_provider(realm.org_id, sp.id, &update)
+            .await?
+            .ok_or_else(|| KcError::not_found("Could not find client"))?;
+        admin
+            .audit(
+                state,
+                realm.org_id,
+                if add {
+                    AuditEventType::ClientScopeAssigned
+                } else {
+                    AuditEventType::ClientScopeUnassigned
+                },
+                None,
+                json!({
+                    "scopeId": scope.scope_id,
+                    "optional": optional,
+                    "clientId": saml_client_id(sp.id),
+                }),
+            )
+            .await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let client = client_to_change(state, admin, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
+    if add && protocol_of(&scope) != OPENID_CONNECT {
+        return Err(KcError::bad_request(
+            "only openid-connect client scopes can be assigned to an OpenID Connect client",
+        ));
+    }
     // The client's current scopes (the realm's, the first time).
     state
         .keycloak()

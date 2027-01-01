@@ -256,6 +256,13 @@ pub fn given_scopes(
                 .ok_or_else(|| {
                     Refusal::invalid(format!("{key}: the realm has no client scope {name}"))
                 })?;
+            let protocol = super::scope::protocol_of(scope);
+            if protocol != crate::protocol_mapper::OPENID_CONNECT {
+                return Err(Refusal::invalid(format!(
+                    "{key}: client scope {name} has protocol {protocol:?}, expected {:?}",
+                    crate::protocol_mapper::OPENID_CONNECT
+                )));
+            }
             if !links.iter().any(|(id, _)| *id == scope.scope_id) {
                 links.push((scope.scope_id, optional));
             }

@@ -5,24 +5,33 @@ mod support;
 
 use std::sync::Arc;
 
+use base64::Engine as _;
 use hekatekey_dynamodb::store::{
     DynamoAdminStore, DynamoGroupStore, DynamoKeycloakImporter, DynamoKeycloakStore,
-    DynamoOAuthClientStore, DynamoOidcStore, DynamoOrganizationStore, DynamoScimStore,
-    DynamoWebAuthnStore,
+    DynamoOAuthClientStore, DynamoOidcStore, DynamoOrganizationStore, DynamoSamlStore,
+    DynamoScimStore, DynamoWebAuthnStore,
 };
 use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::client::hash_client_secret;
 use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_import::{
-    plan_import, ImportOptions, ImportRun, IssuedSecret, NewRealm, PartialRun, RealmExport,
-    Replaced, TotpSeeds,
+    parse_realm_export, plan_import, ImportOptions, ImportRun, IssuedSecret, NewRealm, PartialRun,
+    RealmExport, Replaced, TotpSeeds,
 };
+use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
 };
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::saml::keys::{generate_saml_signing_key, seal_label};
+use hekatekey_identity::saml::store::{
+    SamlNameIdStore, SamlServiceProviderStore, SamlSigningKeyStore,
+};
+use hekatekey_identity::saml::NAMEID_FORMAT_PERSISTENT;
 use hekatekey_identity::scim::store::ScimStore;
+use hekatekey_identity::signing_key::{open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing};
 use hekatekey_identity::storage::{OidcStore, StoredClientPolicy};
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_storage_contract::{contract_tests, ImportStores};
@@ -791,6 +800,1093 @@ async fn rollback_restores_linked_member_role_and_active_state_and_refuses_overw
             .provisioned
             .is_none(),
         "refused last-owner import must leave no SCIM link behind"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn saml_clients_mappers_scopes_roles_nameids_and_signing_key_import_on_dynamodb() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let saml_store = DynamoSamlStore::new(guard.0.clone());
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let key = generate_saml_signing_key(chrono::Utc::now()).expect("generated SAML key");
+    let sp_cert_key = generate_saml_signing_key(chrono::Utc::now()).expect("SP cert key");
+    let b64 = &base64::engine::general_purpose::STANDARD;
+    let strip_pem = |pem: &str| {
+        pem.lines()
+            .filter(|line| !line.starts_with("---"))
+            .collect::<String>()
+    };
+    let entity_id = "https://portal.dynamo.test/saml";
+    let persistent_attr = format!("saml.persistent.name.id.for.{entity_id}");
+
+    let export_json = json!({
+        "realm": "dynamo-saml",
+        "enabled": true,
+        "components": {
+            "org.keycloak.keys.KeyProvider": [{
+                "id": "rsa-1",
+                "providerId": "rsa-generated",
+                "config": {
+                    "priority": ["100"],
+                    "privateKey": [b64.encode(key.private_pkcs8.as_slice())],
+                    "certificate": [strip_pem(&key.certificate_pem)],
+                }
+            }]
+        },
+        "clientScopes": [
+            {
+                "name": "saml-profile",
+                "description": "Shared SAML attributes",
+                "protocol": "saml",
+                "protocolMappers": [
+                    {
+                        "name": "scope-dept",
+                        "protocol": "saml",
+                        "protocolMapper": "saml-user-attribute-mapper",
+                        "config": {
+                            "user.attribute": "department",
+                            "attribute.name": "urn:dynamo:dept",
+                            "attribute.nameformat": "URI Reference"
+                        }
+                    }
+                ]
+            }
+        ],
+        "clients": [
+            {
+                "clientId": entity_id,
+                "protocol": "saml",
+                "name": "Dynamo Portal",
+                "enabled": true,
+                "frontchannelLogout": true,
+                "defaultClientScopes": ["role_list", "saml-profile"],
+                "optionalClientScopes": ["saml-optional"],
+                "attributes": {
+                    "saml.client.signature": "true",
+                    "saml.signing.certificate": strip_pem(&sp_cert_key.certificate_pem),
+                    "saml.server.signature": "true",
+                    "saml.assertion.signature": "true",
+                    "saml_name_id_format": "persistent",
+                    "saml_idp_initiated_sso_url_name": "dynamo-portal",
+                    "saml_assertion_consumer_url_post": "https://portal.dynamo.test/acs",
+                    "saml_single_logout_service_url_post": "https://portal.dynamo.test/slo-post",
+                    "saml_single_logout_service_url_redirect": "https://portal.dynamo.test/slo-redirect",
+                    "saml_single_logout_service_url_soap": "https://portal.dynamo.test/slo-soap"
+                },
+                "protocolMappers": [
+                    {
+                        "name": "email-prop",
+                        "protocol": "saml",
+                        "protocolMapper": "saml-user-property-mapper",
+                        "config": {
+                            "user.attribute": "email",
+                            "attribute.name": "mail",
+                            "attribute.nameformat": "Basic"
+                        }
+                    },
+                    {
+                        "name": "hardcoded-env",
+                        "protocol": "saml",
+                        "protocolMapper": "saml-hardcode-attribute-mapper",
+                        "config": {
+                            "attribute.name": "env",
+                            "attribute.value": "prod"
+                        }
+                    }
+                ]
+            }
+        ],
+        "roles": {
+            "realm": [{ "name": "reviewer" }],
+            "client": {
+                entity_id: [{ "name": "sp-editor" }]
+            }
+        },
+        "users": [
+            {
+                "username": "alice",
+                "email": "alice@dynamo.test",
+                "emailVerified": true,
+                "enabled": true,
+                "realmRoles": ["reviewer"],
+                "clientRoles": { entity_id: ["sp-editor"] },
+                "attributes": {
+                    "department": ["Platform"],
+                    persistent_attr: ["G-dynamo-alice"]
+                }
+            }
+        ]
+    });
+
+    let parsed = parse_realm_export(export_json.to_string().as_bytes()).expect("parsed export");
+    let plan = plan_import(&parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    assert!(!plan.is_blocked(), "{:?}", plan.findings);
+    assert_eq!(plan.saml_clients.len(), 1);
+    assert_eq!(
+        plan.saml_clients[0].client.settings.protocol_mappers.len(),
+        2
+    );
+
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[9; 32]).unwrap());
+    let mut run = ImportRun::new(TotpSeeds::AsTheyCame);
+    run.kek = Some(kek.clone());
+    let summary = stores
+        .importer
+        .import(&plan, &RegistrationPolicy::default(), &run)
+        .await
+        .expect("import succeeded");
+    assert!(!summary.refused, "{:?}", summary.findings);
+    assert_eq!(summary.clients_created, 1);
+    assert_eq!(summary.users_created, 1);
+    assert!(summary.client_scopes >= 1);
+
+    let org_id = summary.org_id;
+    let sp = saml_store
+        .get_service_provider_by_entity_id(org_id, entity_id)
+        .await
+        .unwrap()
+        .expect("imported SAML SP");
+    assert_eq!(sp.acs_url, "https://portal.dynamo.test/acs");
+    assert_eq!(
+        sp.slo_url.as_deref(),
+        Some("https://portal.dynamo.test/slo-post")
+    );
+    assert_eq!(
+        sp.settings.slo_redirect_url.as_deref(),
+        Some("https://portal.dynamo.test/slo-redirect")
+    );
+    assert_eq!(
+        sp.settings.slo_soap_url.as_deref(),
+        Some("https://portal.dynamo.test/slo-soap")
+    );
+    assert_eq!(sp.name_id_format, NAMEID_FORMAT_PERSISTENT);
+    assert!(sp.sp_x509_cert_pem.is_some());
+    assert!(sp.sign_response && sp.sign_assertion);
+    assert_eq!(sp.settings.protocol_mappers.len(), 2);
+    assert_eq!(sp.settings.default_client_scopes, vec!["saml-profile"]);
+    assert_eq!(sp.settings.optional_client_scopes, vec!["saml-optional"]);
+
+    let (stored_key, sealed) = saml_store
+        .realm_saml_key(org_id)
+        .await
+        .unwrap()
+        .expect("realm SAML key");
+    assert_eq!(
+        stored_key.certificate_pem.trim(),
+        key.certificate_pem.trim()
+    );
+    let ring = KeyEncryptionKeyRing::new(KeyEncryptionKey::from_bytes(&[9; 32]).unwrap());
+    let unsealed = open_private_key(&ring, &seal_label(&stored_key.kid), &sealed).unwrap();
+    assert_eq!(unsealed.as_slice(), key.private_pkcs8.as_slice());
+
+    let scopes = kc.client_scopes(org_id).await.unwrap();
+    let saml_scope = scopes
+        .iter()
+        .find(|s| s.name == "saml-profile")
+        .expect("saml-profile scope");
+    assert_eq!(saml_scope.representation["protocol"], "saml");
+    let scope_mappers = kc
+        .protocol_mappers(org_id, &MapperContainer::Scope(saml_scope.scope_id))
+        .await
+        .unwrap();
+    assert_eq!(scope_mappers.len(), 1);
+    assert_eq!(scope_mappers[0].protocol, "saml");
+    assert_eq!(scope_mappers[0].name, "scope-dept");
+
+    let user_id = *summary
+        .written
+        .get(&(ResourceType::User, "alice".to_string()))
+        .expect("alice user id");
+    let claims = kc.role_claims(org_id, user_id).await.unwrap();
+    assert!(claims.realm.contains(&"reviewer".to_string()));
+    assert_eq!(
+        claims.clients.get(entity_id).cloned().unwrap_or_default(),
+        vec!["sp-editor".to_string()]
+    );
+    let resolved_name_id = saml_store
+        .persistent_name_id(org_id, user_id, entity_id, "G-fallback")
+        .await
+        .unwrap();
+    assert_eq!(resolved_name_id, "G-dynamo-alice");
+
+    // Partial OVERWRITE replaces the SAML client cleanly.
+    let mut partial_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    partial_run.partial = Some(PartialRun {
+        org_id,
+        actor: None,
+        limited: false,
+        operator: true,
+        replaced: Replaced {
+            saml_clients: vec![sp.id],
+            ..Replaced::default()
+        },
+    });
+    let mut replace_plan = plan.clone();
+    replace_plan.users.clear();
+    replace_plan.roles.clear();
+    replace_plan.client_scopes.clear();
+    replace_plan.saml_key = None;
+    replace_plan.saml_clients[0].client.acs_url = "https://portal.dynamo.test/acs-v2".to_string();
+    let partial_summary = stores
+        .importer
+        .import(&replace_plan, &RegistrationPolicy::default(), &partial_run)
+        .await
+        .expect("partial overwrite succeeded");
+    assert!(!partial_summary.refused, "{:?}", partial_summary.findings);
+    let replaced_sp = saml_store
+        .get_service_provider_by_entity_id(org_id, entity_id)
+        .await
+        .unwrap()
+        .expect("replaced SAML SP");
+    assert_ne!(replaced_sp.id, sp.id);
+    assert_eq!(replaced_sp.acs_url, "https://portal.dynamo.test/acs-v2");
+
+    // Partial OVERWRITE with a colliding username refuses BEFORE deleting the SAML SP.
+    let mut colliding_plan = plan.clone();
+    colliding_plan.roles.clear();
+    colliding_plan.client_scopes.clear();
+    colliding_plan.saml_key = None;
+    colliding_plan.saml_clients[0].client.acs_url =
+        "https://portal.dynamo.test/acs-should-not-write".to_string();
+    let colliding_partial = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                saml_clients: vec![replaced_sp.id],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let refused_partial = stores
+        .importer
+        .import(
+            &colliding_plan,
+            &RegistrationPolicy::default(),
+            &colliding_partial,
+        )
+        .await
+        .expect("refused partialImport returns Ok(refused: true)");
+    assert!(refused_partial.refused, "{:?}", refused_partial.findings);
+    let still_intact = saml_store
+        .get_service_provider_by_entity_id(org_id, entity_id)
+        .await
+        .unwrap()
+        .expect("original SAML SP must remain untouched after refused partialImport");
+    assert_eq!(still_intact.id, replaced_sp.id);
+    assert_eq!(still_intact.acs_url, "https://portal.dynamo.test/acs-v2");
+
+    // New-realm import with a SAML signing key and NO `kek` refuses without leaving the realm behind,
+    // and retry with `kek` succeeds while keeping SAML scopes isolated from OIDC clients.
+    let new_realm_json = json!({
+        "realm": "dynamo-unsealed-retry",
+        "enabled": true,
+        "components": {
+            "org.keycloak.keys.KeyProvider": [{
+                "id": "rsa-retry",
+                "providerId": "rsa-generated",
+                "config": {
+                    "priority": ["100"],
+                    "privateKey": [b64.encode(key.private_pkcs8.as_slice())],
+                    "certificate": [strip_pem(&key.certificate_pem)],
+                }
+            }]
+        },
+        "clientScopes": [
+            { "name": "saml-only-scope", "protocol": "saml" }
+        ],
+        "clients": [
+            {
+                "clientId": "https://retry-sp.dynamo.test/saml",
+                "protocol": "saml",
+                "enabled": true,
+                "attributes": {
+                    "saml.client.signature": "false",
+                    "saml_assertion_consumer_url_post": "https://retry-sp.dynamo.test/acs"
+                }
+            },
+            {
+                "clientId": "oidc-client-dynamo",
+                "protocol": "openid-connect",
+                "publicClient": true,
+                "enabled": true,
+                "redirectUris": ["https://oidc.dynamo.test/cb"],
+                "defaultClientScopes": ["profile", "saml-only-scope"]
+            }
+        ]
+    });
+    let retry_parsed =
+        parse_realm_export(new_realm_json.to_string().as_bytes()).expect("parsed retry export");
+    let retry_plan = plan_import(&retry_parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let new_org_id = Uuid::now_v7();
+    let new_realm_spec = NewRealm {
+        org_id: new_org_id,
+        created_by: None,
+        settings: json!({}),
+        mail_server: None,
+        tokens_not_before: None,
+        enabled: true,
+        document: json!({}),
+    };
+    let mut no_kek_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    no_kek_run.new_realm = Some(new_realm_spec.clone());
+    let refused_new = stores
+        .importer
+        .import(&retry_plan, &RegistrationPolicy::default(), &no_kek_run)
+        .await
+        .expect("refused new_realm without kek");
+    assert!(refused_new.refused, "{:?}", refused_new.findings);
+    let oidc_store = DynamoOidcStore::new(guard.0.clone());
+    assert!(
+        oidc_store
+            .organization_by_slug("dynamo-unsealed-retry")
+            .await
+            .unwrap()
+            .is_none(),
+        "refused new_realm import must not leave the realm created"
+    );
+
+    let mut with_kek_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    with_kek_run.kek = Some(kek);
+    with_kek_run.new_realm = Some(new_realm_spec);
+    let retried = stores
+        .importer
+        .import(&retry_plan, &RegistrationPolicy::default(), &with_kek_run)
+        .await
+        .expect("retry with kek succeeded");
+    assert!(!retried.refused, "{:?}", retried.findings);
+    let oidc_cid = kc
+        .hekatekey_client_id(new_org_id, "oidc-client-dynamo")
+        .await
+        .unwrap()
+        .expect("imported OIDC client");
+    let token_cfg = kc.token_configuration(new_org_id, &oidc_cid).await.unwrap();
+    assert!(
+        !token_cfg.scopes.iter().any(|s| s.name == "saml-only-scope"),
+        "OIDC client must never link a SAML scope during DynamoDB import: {:?}",
+        token_cfg.scopes
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn partial_overwrite_oidc_client_same_and_new_id_and_cli_dup_refusal() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let oidc = DynamoOidcStore::new(guard.0.clone());
+    let clients = DynamoOAuthClientStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    // 1. CLI import (`ImportRun::new`, not `new_realm`/`partial`) refuses
+    //    intra-plan duplicate usernames/emails/clientIds BEFORE creating the org!
+    let dup_cli_realm = json!({
+        "realm": "cli-dup-refused",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": "shop",
+                "publicClient": true,
+                "redirectUris": ["https://shop.dynamo.test/cb"]
+            }
+        ],
+        "users": [
+            { "username": "dup", "email": "dup1@dynamo.test", "enabled": true },
+            { "username": "dup", "email": "dup2@dynamo.test", "enabled": true }
+        ]
+    });
+    let dup_export: RealmExport = serde_json::from_value(dup_cli_realm).unwrap();
+    let dup_plan = plan_import(&dup_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let dup_summary = stores
+        .importer
+        .import(&dup_plan, &policy, &ImportRun::new(TotpSeeds::AsTheyCame))
+        .await
+        .unwrap();
+    assert!(dup_summary.refused, "{:?}", dup_summary.findings);
+    assert!(
+        oidc.organization_by_slug("cli-dup-refused")
+            .await
+            .unwrap()
+            .is_none(),
+        "refused CLI import must not create the organization"
+    );
+
+    // 2. Import OIDC client `shop`, then OVERWRITE it via `partial.replaced`
+    //    first with the SAME internal client_id and then with a NEW internal client_id,
+    //    verifying `hekatekey_client_id(org, "shop")` resolves cleanly both times!
+    let shop_json = json!({
+        "realm": "overwrite-shop",
+        "enabled": true,
+        "clients": [{
+            "clientId": "shop",
+            "name": "Shop v1",
+            "publicClient": true,
+            "redirectUris": ["https://shop.dynamo.test/cb-v1"]
+        }]
+    });
+    let shop_export: RealmExport = serde_json::from_value(shop_json).unwrap();
+    let base_plan = plan_import(&shop_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let initial = stores
+        .importer
+        .import(&base_plan, &policy, &ImportRun::new(TotpSeeds::AsTheyCame))
+        .await
+        .unwrap();
+    assert!(!initial.refused, "{:?}", initial.findings);
+    let org_id = initial.org_id;
+    let first_id = kc
+        .hekatekey_client_id(org_id, "shop")
+        .await
+        .unwrap()
+        .expect("initial shop alias");
+    assert_eq!(first_id, base_plan.clients[0].client_id);
+
+    // 2a. OVERWRITE with the SAME internal client_id.
+    let mut same_id_plan = base_plan.clone();
+    same_id_plan.clients[0].metadata.redirect_uris =
+        vec!["https://shop.dynamo.test/cb-v2".to_string()];
+    let mut same_id_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    same_id_run.partial = Some(PartialRun {
+        org_id,
+        actor: None,
+        limited: false,
+        operator: true,
+        replaced: Replaced {
+            clients: vec![first_id.clone()],
+            ..Replaced::default()
+        },
+    });
+    let same_res = stores
+        .importer
+        .import(&same_id_plan, &policy, &same_id_run)
+        .await
+        .unwrap();
+    assert!(!same_res.refused, "{:?}", same_res.findings);
+    assert_eq!(
+        kc.hekatekey_client_id(org_id, "shop").await.unwrap(),
+        Some(first_id.clone())
+    );
+    let updated_same = clients.get(&first_id).await.unwrap().expect("shop v2");
+    assert_eq!(
+        updated_same.metadata.redirect_uris,
+        vec!["https://shop.dynamo.test/cb-v2"]
+    );
+
+    // 2b. OVERWRITE with a BRAND-NEW internal client_id.
+    let new_internal_id = format!("hk_client_shop_{}", Uuid::now_v7().simple());
+    let mut new_id_plan = base_plan.clone();
+    new_id_plan.clients[0].client_id = new_internal_id.clone();
+    new_id_plan.clients[0].metadata.redirect_uris =
+        vec!["https://shop.dynamo.test/cb-v3".to_string()];
+    let mut new_id_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    new_id_run.partial = Some(PartialRun {
+        org_id,
+        actor: None,
+        limited: false,
+        operator: true,
+        replaced: Replaced {
+            clients: vec![first_id.clone()],
+            ..Replaced::default()
+        },
+    });
+    let new_res = stores
+        .importer
+        .import(&new_id_plan, &policy, &new_id_run)
+        .await
+        .unwrap();
+    assert!(!new_res.refused, "{:?}", new_res.findings);
+    assert!(clients.get(&first_id).await.unwrap().is_none());
+    assert_eq!(
+        kc.hekatekey_client_id(org_id, "shop").await.unwrap(),
+        Some(new_internal_id.clone())
+    );
+    let updated_new = clients
+        .get(&new_internal_id)
+        .await
+        .unwrap()
+        .expect("shop v3");
+    assert_eq!(
+        updated_new.metadata.redirect_uris,
+        vec!["https://shop.dynamo.test/cb-v3"]
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn partial_replaced_owner_refused_in_phase1_and_mid_write_failure_restores_replaced_items() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(guard.0.clone());
+    let oidc = DynamoOidcStore::new(guard.0.clone());
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let clients = DynamoOAuthClientStore::new(guard.0.clone());
+    let saml = DynamoSamlStore::new(guard.0.clone());
+    let groups = DynamoGroupStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    let sp_entity = "https://sp.rollback.test/saml";
+    let seed_json = json!({
+        "realm": "replace-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": "shop",
+                "publicClient": true,
+                "redirectUris": ["https://shop.rollback.test/cb"],
+                "webOrigins": ["https://extra.rollback.test"]
+            },
+            {
+                "clientId": sp_entity,
+                "protocol": "saml",
+                "enabled": true,
+                "attributes": {
+                    "saml.client.signature": "false",
+                    "saml_assertion_consumer_url_post": "https://sp.rollback.test/acs"
+                }
+            }
+        ],
+        "roles": { "realm": [{ "name": "editor" }] },
+        "groups": [{ "name": "ops", "path": "/ops" }],
+        "users": [{
+            "username": "bob",
+            "email": "bob@rollback.test",
+            "enabled": true,
+            "realmRoles": ["editor"],
+            "groups": ["/ops"]
+        }]
+    });
+    let seed_export: RealmExport = serde_json::from_value(seed_json).unwrap();
+    let seed_plan = plan_import(&seed_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let seeded = stores
+        .importer
+        .import(&seed_plan, &policy, &ImportRun::new(TotpSeeds::AsTheyCame))
+        .await
+        .unwrap();
+    assert!(!seeded.refused, "{:?}", seeded.findings);
+    let org_id = seeded.org_id;
+
+    // Add an Owner member to test Phase 1 OwnerProtected refusal.
+    let owner_user = orgs
+        .upsert_user(Uuid::now_v7(), Some("owner@rollback.test"), Some("Owner"))
+        .await
+        .unwrap();
+    orgs.add_member(
+        org_id,
+        owner_user.user_id,
+        Role::Owner,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+
+    let shop_cid = kc
+        .hekatekey_client_id(org_id, "shop")
+        .await
+        .unwrap()
+        .expect("shop client");
+    let sp = saml
+        .get_service_provider_by_entity_id(org_id, sp_entity)
+        .await
+        .unwrap()
+        .expect("SAML SP");
+    let editor_role = kc
+        .roles(org_id, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "editor")
+        .expect("editor role");
+    let ops_group = groups
+        .list_groups_for_org(org_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|g| g.name == "ops")
+        .expect("ops group");
+    let bob_uid = *seeded
+        .written
+        .get(&(ResourceType::User, "bob".to_string()))
+        .expect("bob uid");
+
+    // 1. Phase 1 rejects replacing an Owner member BEFORE deleting `shop`!
+    let owner_replace_run = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                clients: vec![shop_cid.clone()],
+                users: vec![owner_user.user_id],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let empty_export: RealmExport =
+        serde_json::from_value(json!({ "realm": "replace-rollback", "enabled": true })).unwrap();
+    let empty_plan = plan_import(&empty_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let owner_res = stores
+        .importer
+        .import(&empty_plan, &policy, &owner_replace_run)
+        .await
+        .unwrap();
+    assert!(
+        owner_res.refused,
+        "replacing an Owner must be refused in Phase 1"
+    );
+    assert!(
+        clients.get(&shop_cid).await.unwrap().is_some(),
+        "Phase 1 refusal must leave `shop` untouched"
+    );
+    assert_eq!(
+        kc.hekatekey_client_id(org_id, "shop").await.unwrap(),
+        Some(shop_cid.clone())
+    );
+
+    // 2. Replace `shop`, SAML SP, `editor` role, `/ops` group, and `bob`, then
+    //    fail mid-write on an oversized user — rollback MUST restore every
+    //    replaced item (including aliases, policy, SAML SP, role, group, and user)!
+    let boom_json = json!({
+        "realm": "replace-rollback",
+        "enabled": true,
+        "clients": [{
+            "clientId": "shop",
+            "publicClient": true,
+            "redirectUris": ["https://shop.rollback.test/cb-v2"]
+        }],
+        "users": [{
+            "username": "boom",
+            "email": "boom@rollback.test",
+            "enabled": true
+        }]
+    });
+    let boom_export: RealmExport = serde_json::from_value(boom_json).unwrap();
+    let mut boom_plan = plan_import(&boom_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    boom_plan.users[0].first_name = Some("x".repeat(450_000));
+    let boom_run = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                clients: vec![shop_cid.clone()],
+                saml_clients: vec![sp.id],
+                roles: vec![editor_role.role_id],
+                groups: vec![ops_group.group_id],
+                users: vec![bob_uid],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let err = stores.importer.import(&boom_plan, &policy, &boom_run).await;
+    assert!(
+        err.is_err(),
+        "mid-write failure must return Err and roll back"
+    );
+
+    // Verify EVERY replaced item was restored verbatim!
+    let restored_shop = clients
+        .get(&shop_cid)
+        .await
+        .unwrap()
+        .expect("restored shop client");
+    assert_eq!(
+        restored_shop.metadata.redirect_uris,
+        vec!["https://shop.rollback.test/cb"]
+    );
+    assert_eq!(
+        kc.hekatekey_client_id(org_id, "shop").await.unwrap(),
+        Some(shop_cid.clone())
+    );
+    let restored_policy = oidc.client_policy(&shop_cid).await.unwrap();
+    assert_eq!(
+        restored_policy.web_origins,
+        vec!["https://extra.rollback.test"]
+    );
+    let restored_sp = saml
+        .get_service_provider_by_entity_id(org_id, sp_entity)
+        .await
+        .unwrap()
+        .expect("restored SAML SP");
+    assert_eq!(restored_sp.id, sp.id);
+    assert!(
+        kc.roles(org_id, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.role_id == editor_role.role_id && r.name == "editor"),
+        "restored editor role"
+    );
+    assert!(
+        groups
+            .list_groups_for_org(org_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|g| g.group_id == ops_group.group_id && g.name == "ops"),
+        "restored ops group"
+    );
+    let restored_bob = orgs
+        .get_user_by_email("bob@rollback.test")
+        .await
+        .expect("restored bob user");
+    assert_eq!(restored_bob.user_id, bob_uid);
+    assert!(
+        orgs.get_membership(org_id, bob_uid).await.is_ok(),
+        "restored bob membership"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn linked_member_rollback_restores_attributes_roles_and_groups() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(guard.0.clone());
+    let oidc = DynamoOidcStore::new(guard.0.clone());
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let groups = DynamoGroupStore::new(guard.0.clone());
+    let scim = DynamoScimStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    let org = orgs.create_organization("Linked Authz Org").await.unwrap();
+    oidc.set_organization_slug(org.org_id, Some("linked-authz"))
+        .await
+        .unwrap();
+    let clara = orgs
+        .upsert_user(
+            Uuid::now_v7(),
+            Some("clara@linked.test"),
+            Some("Clara Preexisting"),
+        )
+        .await
+        .unwrap();
+    orgs.add_member(
+        org.org_id,
+        clara.user_id,
+        Role::Member,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+
+    // Give Clara prior attributes, a prior realm role (`baseline`), and a prior group (`core`).
+    kc.set_user_attributes(org.org_id, clara.user_id, &json!({ "tier": ["silver"] }))
+        .await
+        .unwrap();
+    let baseline_role = hekatekey_identity::keycloak_storage::KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: None,
+        name: "baseline".to_string(),
+        description: None,
+        attributes: json!({}),
+    };
+    assert!(kc.create_role(org.org_id, &baseline_role).await.unwrap());
+    kc.set_role_mapping(
+        org.org_id,
+        hekatekey_identity::keycloak_storage::RoleHolder::User(clara.user_id),
+        baseline_role.role_id,
+        true,
+    )
+    .await
+    .unwrap();
+    let core_group = groups.create_group(org.org_id, "core", None).await.unwrap();
+    groups
+        .add_group_member(org.org_id, core_group.group_id, clara.user_id)
+        .await
+        .unwrap();
+
+    // Partial import links Clara with new attributes, a new role (`elevated`),
+    // and a new group (`/added-grp`), then fails mid-write on `boom`.
+    let import_json = json!({
+        "realm": "linked-authz",
+        "enabled": true,
+        "roles": { "realm": [{ "name": "elevated" }] },
+        "groups": [{ "name": "added-grp", "path": "/added-grp" }],
+        "users": [
+            {
+                "username": "clara",
+                "email": "clara@linked.test",
+                "enabled": true,
+                "attributes": { "tier": ["gold"], "extra": ["yes"] },
+                "realmRoles": ["baseline", "elevated"],
+                "groups": ["/added-grp"]
+            },
+            {
+                "username": "boom",
+                "email": "boom@linked.test",
+                "enabled": true
+            }
+        ]
+    });
+    let export: RealmExport = serde_json::from_value(import_json).unwrap();
+    let mut plan = plan_import(&export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    plan.users[1].first_name = Some("x".repeat(450_000));
+    let run = ImportRun {
+        partial: Some(PartialRun {
+            org_id: org.org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced::default(),
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let err = stores.importer.import(&plan, &policy, &run).await;
+    assert!(
+        err.is_err(),
+        "mid-write failure must roll back linked user changes"
+    );
+
+    // Verify Clara's attributes, roles, groups, and SCIM status are completely unchanged!
+    assert!(
+        scim.get_user(org.org_id, "default", clara.user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .provisioned
+            .is_none(),
+        "SCIM link must be rolled back"
+    );
+    let attrs = kc
+        .user_attributes(org.org_id, &[clara.user_id])
+        .await
+        .unwrap();
+    assert_eq!(
+        attrs.get(&clara.user_id),
+        Some(&json!({ "tier": ["silver"] })),
+        "prior user attributes must be restored verbatim"
+    );
+    let held_roles: Vec<String> = kc
+        .held_roles(
+            org.org_id,
+            hekatekey_identity::keycloak_storage::RoleHolder::User(clara.user_id),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(
+        held_roles,
+        vec!["baseline".to_string()],
+        "only pre-existing role may remain"
+    );
+    let user_groups: Vec<String> = groups
+        .list_groups_for_user(org.org_id, clara.user_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
+    assert_eq!(
+        user_groups,
+        vec!["core".to_string()],
+        "only pre-existing group membership may remain"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn partial_replaced_mid_delete_error_restores_saml_sp_and_sentinels() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let saml = DynamoSamlStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    let sp_entity = "https://sp.middelete.test";
+    let seed_json = json!({
+        "realm": "mid-delete-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": sp_entity,
+                "protocol": "saml",
+                "enabled": true,
+                "redirectUris": ["https://sp.middelete.test/acs"],
+                "attributes": {
+                    "saml_idp_initiated_sso_url_name": "mid-sp"
+                }
+            }
+        ],
+        "roles": {
+            "client": {
+                "https://sp.middelete.test": [
+                    { "name": "sp-heavy-role" }
+                ]
+            }
+        }
+    });
+    let seed_export: RealmExport = serde_json::from_value(seed_json).unwrap();
+    let seed_plan = plan_import(&seed_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let org_id = Uuid::now_v7();
+    let seeded = stores
+        .importer
+        .import(
+            &seed_plan,
+            &policy,
+            &ImportRun {
+                new_realm: Some(NewRealm {
+                    org_id,
+                    created_by: None,
+                    settings: json!({}),
+                    mail_server: None,
+                    tokens_not_before: None,
+                    enabled: true,
+                    document: json!({}),
+                }),
+                ..ImportRun::new(TotpSeeds::AsTheyCame)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!seeded.refused, "{:?}", seeded.findings);
+
+    let sp = saml
+        .get_service_provider_by_entity_id(org_id, sp_entity)
+        .await
+        .unwrap()
+        .expect("seeded SAML SP");
+    let saml_client_key = format!("saml:{}", sp.id);
+    let sp_role = kc
+        .roles(org_id, Some(&saml_client_key))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "sp-heavy-role")
+        .expect("seeded SAML client role");
+
+    // Attach 91 composite child roles so `kc.delete_role` fails AFTER
+    // `saml.delete_service_provider` has already committed the SP + sentinel
+    // deletion transaction.
+    for i in 0..91 {
+        let child_id = Uuid::now_v7();
+        kc.create_role(
+            org_id,
+            &hekatekey_identity::keycloak_storage::KeycloakRole {
+                role_id: child_id,
+                client_id: None,
+                name: format!("child-role-{i}"),
+                description: None,
+                attributes: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        kc.add_composite(sp_role.role_id, child_id).await.unwrap();
+    }
+
+    let overwrite_json = json!({
+        "realm": "mid-delete-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": sp_entity,
+                "protocol": "saml",
+                "enabled": true,
+                "redirectUris": ["https://sp.middelete.test/new-acs"]
+            }
+        ]
+    });
+    let overwrite_export: RealmExport = serde_json::from_value(overwrite_json).unwrap();
+    let overwrite_plan = plan_import(&overwrite_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let run = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                saml_clients: vec![sp.id],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let err = stores.importer.import(&overwrite_plan, &policy, &run).await;
+    assert!(
+        err.is_err(),
+        "mid-delete failure inside delete_service_provider must return Err"
+    );
+
+    // Rollback must have retained the snapshot taken before delete_service_provider
+    // and restored the SAML SP, both uniqueness sentinels, and its client role.
+    let restored_sp = saml
+        .get_service_provider(org_id, sp.id)
+        .await
+        .unwrap()
+        .expect("SAML SP must be restored after mid-delete failure");
+    assert_eq!(restored_sp.entity_id, sp_entity);
+    assert_eq!(restored_sp.acs_url, "https://sp.middelete.test/acs");
+    assert_eq!(
+        restored_sp.settings.idp_initiated_url_name.as_deref(),
+        Some("mid-sp")
+    );
+    assert_eq!(
+        saml.get_service_provider_by_entity_id(org_id, sp_entity)
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some(sp.id),
+        "SAML SP entity uniqueness sentinel must be restored"
+    );
+    assert_eq!(
+        saml.get_service_provider_by_url_name(org_id, "mid-sp")
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some(sp.id),
+        "SAML SP URL-name uniqueness sentinel must be restored"
+    );
+    let restored_roles: Vec<String> = kc
+        .roles(org_id, Some(&saml_client_key))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(
+        restored_roles,
+        vec!["sp-heavy-role".to_string()],
+        "SAML client role must remain intact after mid-delete rollback"
     );
 
     guard.cleanup().await;

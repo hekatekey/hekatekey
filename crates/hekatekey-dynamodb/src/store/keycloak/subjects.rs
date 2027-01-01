@@ -18,7 +18,7 @@ use crate::tx::{backoff, Expr, Tx};
 
 const PERSISTENT_NAME_ID: &str = "saml.persistent.name.id.for.";
 
-fn user_attributes_key(org_id: Uuid, user_id: Uuid) -> Key {
+pub(crate) fn user_attributes_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("KC#USER_ATTR#{user_id}"))
 }
 
@@ -265,9 +265,23 @@ impl DynamoKeycloakStore {
 
     pub async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
         let held = self.effective_roles(org_id, user_id).await?;
-        let client_names = self.keycloak_client_ids(org_id).await?;
+        let mut client_names = self.keycloak_client_ids(org_id).await?;
+        let all = self.all_roles(org_id).await?;
+        let has_saml_role = all.iter().any(|r| {
+            held.contains(&r.role_id)
+                && r.client_id
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("saml:"))
+        });
+        if has_saml_role {
+            for item in query_org(&self.table, org_id, "SAMLSP#").await? {
+                let sp_id = item.uuid("client_id")?;
+                let entity_id = item.str("entity_id")?.to_string();
+                client_names.insert(format!("saml:{sp_id}"), entity_id);
+            }
+        }
         let mut claims = RoleClaims::default();
-        for role in self.all_roles(org_id).await? {
+        for role in all {
             if !held.contains(&role.role_id) {
                 continue;
             }

@@ -19,7 +19,7 @@ pub struct Unique<'a> {
 }
 
 impl Unique<'_> {
-    fn key(&self) -> Key {
+    pub(crate) fn key(&self) -> Key {
         Key::meta(format!("UNIQ#{}#{}", self.kind, hashed(self.value)))
     }
 

@@ -877,14 +877,24 @@ async fn write_client_claims(
     org_id: Uuid,
     client: &PlannedClient,
     client_id: &str,
-    scopes: &HashMap<String, Uuid>,
+    _scopes: &HashMap<String, Uuid>,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let subject = format!("client:{}", client.keycloak_client_id);
     if let Some(names) = &client.scopes {
-        let mut links = scope_links(names, scopes, &subject, summary);
+        let oidc_rows: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT name, scope_id FROM hekatekey_keycloak_client_scopes \
+             WHERE org_id = $1 \
+               AND coalesce(representation ->> 'protocol', 'openid-connect') = 'openid-connect'",
+        )
+        .bind(org_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let oidc_scopes: HashMap<String, Uuid> = oidc_rows.into_iter().collect();
+        let mut links = scope_links(names, &oidc_scopes, &subject, summary);
         // What its own tokens say of the request comes from this scope.
-        if let Some(id) = scopes.get("service_account") {
+        if let Some(id) = oidc_scopes.get("service_account") {
             if uses_client_credentials(client) && !links.iter().any(|(linked, _)| linked == id) {
                 links.push((*id, false));
             }

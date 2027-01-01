@@ -13,7 +13,8 @@ mod scopes;
 mod sessions;
 mod subjects;
 
-pub(crate) use accounts::delete_client_service_account;
+pub(crate) use accounts::{delete_client_service_account, snapshot_client_service_account};
+pub(crate) use subjects::user_attributes_key;
 
 use std::collections::HashSet;
 
@@ -353,9 +354,23 @@ impl DynamoKeycloakStore {
 
     pub async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
         if let Some(client_id) = &role.client_id {
-            let client = self.table.get(client_key(client_id)).await?;
-            if client.is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id)) {
-                return Err(Error::not_found("Client", client_id.clone()));
+            if let Some(sp_id) = client_id
+                .strip_prefix("saml:")
+                .and_then(|rest| Uuid::parse_str(rest).ok())
+            {
+                let sp = self
+                    .table
+                    .get(super::saml::saml_sp_key(org_id, sp_id))
+                    .await?;
+                if sp.is_none() {
+                    return Err(Error::not_found("Client", client_id.clone()));
+                }
+            } else {
+                let client = self.table.get(client_key(client_id)).await?;
+                if client.is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id))
+                {
+                    return Err(Error::not_found("Client", client_id.clone()));
+                }
             }
         }
         let owner = role.role_id.to_string();
@@ -430,6 +445,45 @@ impl DynamoKeycloakStore {
             }
         }
         Err(lost_race("Keycloak role"))
+    }
+
+    /// Snapshot every item that [`Self::delete_role`] deletes so a rolled-back
+    /// partial import can restore the role, its alias sentinel, composites,
+    /// holder mappings, and scope mappings verbatim.
+    pub(crate) async fn snapshot_role(
+        &self,
+        org_id: Uuid,
+        role_id: Uuid,
+    ) -> Result<Vec<Item>, Error> {
+        let Some(current) = self.table.get(role_key(org_id, role_id)).await? else {
+            return Ok(Vec::new());
+        };
+        let role = role_from(&current)?;
+        let org = org_id.to_string();
+        let client = role.client_id.as_deref().unwrap_or("");
+        let unique = Unique {
+            kind: "KC_ROLE_NAME",
+            value: &[org.as_str(), client, role.name.as_str()],
+        };
+        let mut items = vec![current];
+        let keys = [role_pointer_key(role_id), unique.key()];
+        items.extend(self.table.get_many(&keys).await?.into_iter().flatten());
+        for comp in query_org(&self.table, org_id, "KC#COMP#").await? {
+            if comp.uuid("parent_id")? == role_id || comp.uuid("child_id")? == role_id {
+                items.push(comp);
+            }
+        }
+        for hold in query_org(&self.table, org_id, "KC#HOLD#").await? {
+            if hold.uuid("role_id")? == role_id {
+                items.push(hold);
+            }
+        }
+        for sm in query_org(&self.table, org_id, "KC#SCOPEMAP#").await? {
+            if sm.opt_uuid("role_id")? == Some(role_id) {
+                items.push(sm);
+            }
+        }
+        Ok(items)
     }
 
     pub async fn delete_role(&self, org_id: Uuid, role_id: Uuid) -> Result<(), Error> {

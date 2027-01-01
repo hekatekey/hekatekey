@@ -527,6 +527,68 @@ pub fn parse_mapper(
     })
 }
 
+/// Convert a [`SamlProtocolMapper`] into the shared [`crate::protocol_mapper::ProtocolMapper`]
+/// representation used by client-scope storage across all backends.
+pub fn to_protocol_mapper(m: SamlProtocolMapper) -> crate::protocol_mapper::ProtocolMapper {
+    crate::protocol_mapper::ProtocolMapper {
+        id: m.id,
+        name: m.name,
+        protocol: PROTOCOL.to_string(),
+        protocol_mapper: m.protocol_mapper,
+        config: m.config,
+    }
+}
+
+/// Convert a stored [`crate::protocol_mapper::ProtocolMapper`] back into a
+/// [`SamlProtocolMapper`] when its protocol is `"saml"` and its provider type
+/// is supported.
+pub fn from_protocol_mapper(
+    m: &crate::protocol_mapper::ProtocolMapper,
+) -> Option<SamlProtocolMapper> {
+    if m.protocol != PROTOCOL || !SUPPORTED_SAML_MAPPERS.contains(&m.protocol_mapper.as_str()) {
+        return None;
+    }
+    Some(SamlProtocolMapper {
+        id: m.id,
+        name: m.name.clone(),
+        protocol_mapper: m.protocol_mapper.clone(),
+        config: m.config.clone(),
+    })
+}
+
+/// Parse and validate a list of SAML `ProtocolMapperRepresentation` objects,
+/// enforcing [`MAX_SAML_MAPPERS`] and unique names/ids.
+pub fn parse_mappers(body: &Value) -> Result<Vec<SamlProtocolMapper>, String> {
+    let Some(items) = body.as_array() else {
+        return Err("protocolMappers must be a list".to_string());
+    };
+    if items.len() > MAX_SAML_MAPPERS {
+        return Err(format!(
+            "protocolMappers: at most {MAX_SAML_MAPPERS} mappers"
+        ));
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut seen_names = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    for item in items {
+        let mapper = parse_mapper(item, None)?;
+        if !seen_names.insert(mapper.name.clone()) {
+            return Err(format!(
+                "protocolMappers: duplicate mapper name {:?}",
+                mapper.name
+            ));
+        }
+        if !seen_ids.insert(mapper.id) {
+            return Err(format!(
+                "protocolMappers: duplicate mapper id {}",
+                mapper.id
+            ));
+        }
+        parsed.push(mapper);
+    }
+    Ok(parsed)
+}
+
 /// Serialize one SAML protocol mapper in Keycloak's `ProtocolMapperRepresentation` shape.
 pub fn mapper_representation(m: &SamlProtocolMapper) -> Value {
     json!({
@@ -547,7 +609,12 @@ fn apply_mappings(
     unsupported: &mut Vec<String>,
 ) -> Result<(), String> {
     if let Some(scopes) = body.get("defaultClientScopes").and_then(Value::as_array) {
-        let scopes: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
+        let scopes: Vec<&str> = scopes
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         if client.settings.attributes != AssertionAttributes::Profile {
             client.settings.attributes = if scopes.contains(&ROLE_LIST_SCOPE) {
                 AssertionAttributes::Roles
@@ -555,13 +622,38 @@ fn apply_mappings(
                 AssertionAttributes::None
             };
         }
+        let mut custom_defaults = Vec::new();
         for scope in scopes {
-            // Every realm has the second one; it adds nothing to a realm
-            // without organizations.
-            if ![ROLE_LIST_SCOPE, "saml_organization"].contains(&scope) {
-                unsupported.push(format!("client scope {scope:?} adds nothing to assertions"));
+            if scope == ROLE_LIST_SCOPE {
+                continue;
+            }
+            if scope.len() > 255 || scope.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+                return Err(format!("defaultClientScopes: invalid scope name {scope:?}"));
+            }
+            if !custom_defaults.iter().any(|existing| existing == scope) {
+                custom_defaults.push(scope.to_string());
             }
         }
+        client.settings.default_client_scopes = custom_defaults;
+    }
+    if let Some(scopes) = body.get("optionalClientScopes").and_then(Value::as_array) {
+        let mut custom_optionals = Vec::new();
+        for scope in scopes
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if scope.len() > 255 || scope.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
+                return Err(format!(
+                    "optionalClientScopes: invalid scope name {scope:?}"
+                ));
+            }
+            if !custom_optionals.iter().any(|existing| existing == scope) {
+                custom_optionals.push(scope.to_string());
+            }
+        }
+        client.settings.optional_client_scopes = custom_optionals;
     }
     let Some(mappers) = body.get("protocolMappers") else {
         return Ok(());
@@ -725,10 +817,15 @@ pub fn representation(sp: &SamlServiceProvider) -> Map<String, Value> {
     set(URL_NAME, settings.idp_initiated_url_name.clone());
     set(RELAY_STATE, settings.idp_initiated_relay_state.clone());
 
-    let scopes: &[&str] = match settings.attributes {
-        AssertionAttributes::Roles => &[ROLE_LIST_SCOPE],
-        AssertionAttributes::Profile | AssertionAttributes::None => &[],
+    let mut scopes: Vec<String> = match settings.attributes {
+        AssertionAttributes::Roles => vec![ROLE_LIST_SCOPE.to_string()],
+        AssertionAttributes::Profile | AssertionAttributes::None => Vec::new(),
     };
+    for scope in &settings.default_client_scopes {
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
     let mut value = json!({
         "clientId": sp.entity_id,
         "enabled": sp.enabled,
@@ -750,7 +847,7 @@ pub fn representation(sp: &SamlServiceProvider) -> Map<String, Value> {
         "notBefore": 0,
         "attributes": attributes,
         "defaultClientScopes": scopes,
-        "optionalClientScopes": [],
+        "optionalClientScopes": settings.optional_client_scopes,
         "access": { "view": true, "configure": true, "manage": true }
     });
     for (name, text) in [

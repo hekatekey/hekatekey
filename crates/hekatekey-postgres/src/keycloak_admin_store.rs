@@ -664,8 +664,10 @@ pub async fn client_scope_links(
     if first {
         sqlx::query(
             "INSERT INTO hekatekey_keycloak_client_scope_links (client_id, scope_id, optional) \
-             SELECT $2, scope_id, optional FROM hekatekey_keycloak_realm_default_scopes \
-             WHERE org_id = $1 \
+             SELECT $2, d.scope_id, d.optional FROM hekatekey_keycloak_realm_default_scopes d \
+             JOIN hekatekey_keycloak_client_scopes s ON s.scope_id = d.scope_id \
+             WHERE d.org_id = $1 \
+               AND coalesce(s.representation ->> 'protocol', 'openid-connect') = 'openid-connect' \
              UNION \
              SELECT $2, s.scope_id, FALSE FROM hekatekey_keycloak_client_scopes s \
              JOIN hekatekey_oauth_clients c ON c.client_id = $2 \

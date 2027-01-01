@@ -1041,17 +1041,42 @@ fn plan_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<Pr
     kept
 }
 
+fn plan_saml_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<ProtocolMapper> {
+    let mut kept: Vec<ProtocolMapper> = Vec::new();
+    for representation in mappers {
+        let name = representation
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let refused = match saml_client::parse_mapper(representation, None) {
+            Ok(mapper) if kept.iter().any(|m| m.name == mapper.name) => {
+                "another mapper has its name".to_string()
+            }
+            Ok(mapper) => match check_count(kept.len() + 1) {
+                Ok(()) => {
+                    kept.push(saml_client::to_protocol_mapper(mapper));
+                    continue;
+                }
+                Err(why) => why,
+            },
+            Err(why) => why,
+        };
+        report.push(
+            Severity::Unmapped,
+            subject,
+            format!("protocol mapper {name:?} not imported: {refused}"),
+        );
+    }
+    kept
+}
+
 fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedClientScope> {
     let mut planned: Vec<PlannedClientScope> = Vec::new();
-    let mut saml = 0;
     for scope in &export.client_scopes {
         let Some(mut scope) = scope.as_object().cloned() else {
             continue;
         };
-        if scope.get("protocol").and_then(Value::as_str) == Some("saml") {
-            saml += 1;
-            continue;
-        }
+        let is_saml = scope.get("protocol").and_then(Value::as_str) == Some(saml_client::PROTOCOL);
         let name = scope
             .get("name")
             .and_then(Value::as_str)
@@ -1066,20 +1091,14 @@ fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedC
             Ok((name, representation, _)) => planned.push(PlannedClientScope {
                 name,
                 representation,
-                mappers: plan_mappers(&mappers, &subject, report),
+                mappers: if is_saml {
+                    plan_saml_mappers(&mappers, &subject, report)
+                } else {
+                    plan_mappers(&mappers, &subject, report)
+                },
             }),
             Err(why) => report.push(Severity::Skipped, subject, why.message()),
         }
-    }
-    if saml > 0 {
-        report.push(
-            Severity::Info,
-            "client-scopes",
-            format!(
-                "{saml} SAML client scope(s) not imported: of its scopes, a SAML client keeps \
-                 whether it has role_list"
-            ),
-        );
     }
     planned
 }
@@ -1732,6 +1751,13 @@ fn plan_saml_client(
         .filter(|s| !s.is_empty())
     {
         body.insert("defaultClientScopes".to_string(), json!(scopes));
+    }
+    if let Some(scopes) = client
+        .optional_client_scopes
+        .as_ref()
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("optionalClientScopes".to_string(), json!(scopes));
     }
     if let Some(full) = client.full_scope_allowed {
         body.insert("fullScopeAllowed".to_string(), json!(full));

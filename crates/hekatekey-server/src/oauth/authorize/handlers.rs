@@ -440,7 +440,11 @@ pub(crate) async fn scope_descriptions(
         }
         None => Vec::new(),
     };
-    let client_scope = |name: &str| client_scopes.iter().find(|s| s.name == name && !s.api);
+    let client_scope = |name: &str| {
+        client_scopes
+            .iter()
+            .find(|s| !s.api && s.matches_requested(name))
+    };
     Ok(scopes
         .iter()
         .filter(|name| client_scope(name).is_none_or(|s| s.on_consent_screen()))

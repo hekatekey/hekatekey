@@ -73,6 +73,46 @@ impl DynamoGroupStore {
         }
         Ok(groups)
     }
+    /// Snapshot every item deleted by [`GroupStore::delete_group`] for the
+    /// subtree rooted at `group_id` (group records, member pointers, and group
+    /// role mappings) so a rolled-back partial import can restore them verbatim.
+    pub(crate) async fn snapshot_group_subtree(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<Vec<Item>, Error> {
+        let items_all = self.groups(org_id).await?;
+        let mut groups = Vec::with_capacity(items_all.len());
+        let mut by_id = HashMap::new();
+        for item in items_all {
+            let group = group_from(&item)?;
+            by_id.insert(group.group_id, item);
+            groups.push(group);
+        }
+        if !by_id.contains_key(&group_id) {
+            return Ok(Vec::new());
+        }
+        let ids = subtree(&groups, group_id);
+        let mut snapshot = Vec::new();
+        for id in ids {
+            if let Some(item) = by_id.remove(&id) {
+                snapshot.push(item);
+            }
+            let gu_items = query_org(&self.table, org_id, &format!("GU#{id}#")).await?;
+            let mut ug_keys = Vec::with_capacity(gu_items.len());
+            for gu in &gu_items {
+                ug_keys.push(user_group_key(org_id, gu.uuid("user_id")?, id));
+            }
+            snapshot.extend(gu_items);
+            if !ug_keys.is_empty() {
+                snapshot.extend(self.table.get_many(&ug_keys).await?.into_iter().flatten());
+            }
+            snapshot.extend(
+                query_org(&self.table, org_id, &format!("KC#HOLD#group#{id}#ROLE#")).await?,
+            );
+        }
+        Ok(snapshot)
+    }
 }
 
 #[async_trait]

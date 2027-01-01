@@ -240,7 +240,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
     keycloak::link_service_accounts_in_tx(tx, org_id).await?;
     tx.part();
     keycloak::seed_client_scopes_in_tx(tx, org_id, &client_scope::builtins()).await?;
-    let scopes = keycloak::scope_ids_in_tx(tx, org_id).await?;
+    let scopes = super::oidc_scope_ids_in_tx(tx, org_id).await?;
     for client in &ctx.plan.clients {
         tx.part();
         let made = write_client(
