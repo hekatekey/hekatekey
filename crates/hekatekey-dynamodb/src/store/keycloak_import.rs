@@ -923,29 +923,52 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             }
 
             // Snapshot and apply validated partial-import replacements so any
-            // subsequent refusal or mid-write error restores them completely.
+            // subsequent refusal or mid-delete/mid-write error restores them
+            // completely (except OwnerProtected, which returns before mutating
+            // and must not overwrite a concurrent promotion to Owner).
             if let Some(partial) = &run.partial {
                 for client_id in &partial.replaced.clients {
                     let snap = super::oauth_client::snapshot_client(&self.table, client_id).await?;
-                    clients.delete(client_id).await?;
-                    undo.replaced_items.extend(snap);
+                    match clients.delete(client_id).await {
+                        Ok(true) => undo.replaced_items.extend(snap),
+                        Ok(false) => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
                 }
                 for &sp_id in &partial.replaced.saml_clients {
                     let snap = saml.snapshot_service_provider(org_id, sp_id).await?;
-                    saml.delete_service_provider(org_id, sp_id).await?;
-                    undo.replaced_items.extend(snap);
+                    match saml.delete_service_provider(org_id, sp_id).await {
+                        Ok(true) => undo.replaced_items.extend(snap),
+                        Ok(false) => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
                 }
                 for &role_id in &partial.replaced.roles {
                     let snap = kc.snapshot_role(org_id, role_id).await?;
-                    kc.delete_role(org_id, role_id).await?;
-                    undo.replaced_items.extend(snap);
+                    match kc.delete_role(org_id, role_id).await {
+                        Ok(()) => undo.replaced_items.extend(snap),
+                        Err(e) if e.is_not_found() => {}
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
+                    }
                 }
                 for &group_id in &partial.replaced.groups {
                     let snap = groups.snapshot_group_subtree(org_id, group_id).await?;
                     match groups.delete_group(org_id, group_id).await {
                         Ok(()) => undo.replaced_items.extend(snap),
                         Err(e) if e.is_not_found() => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(e);
+                        }
                     }
                 }
                 for &user_id in &partial.replaced.users {
@@ -953,7 +976,13 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     match scim.delete_user(org_id, user_id).await {
                         Ok(_) => undo.replaced_items.extend(snap),
                         Err(ScimStoreError::NotFound) => {}
-                        Err(e) => return Err(scim_err(e)),
+                        Err(ScimStoreError::OwnerProtected) => {
+                            return Err(scim_err(ScimStoreError::OwnerProtected));
+                        }
+                        Err(e) => {
+                            undo.replaced_items.extend(snap);
+                            return Err(scim_err(e));
+                        }
                     }
                 }
             }

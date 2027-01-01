@@ -1719,6 +1719,179 @@ async fn linked_member_rollback_restores_attributes_roles_and_groups() {
     guard.cleanup().await;
 }
 
+#[tokio::test]
+async fn partial_replaced_mid_delete_error_restores_saml_sp_and_sentinels() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let saml = DynamoSamlStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+
+    let sp_entity = "https://sp.middelete.test";
+    let seed_json = json!({
+        "realm": "mid-delete-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": sp_entity,
+                "protocol": "saml",
+                "enabled": true,
+                "redirectUris": ["https://sp.middelete.test/acs"],
+                "attributes": {
+                    "saml_idp_initiated_sso_url_name": "mid-sp"
+                }
+            }
+        ],
+        "roles": {
+            "client": {
+                "https://sp.middelete.test": [
+                    { "name": "sp-heavy-role" }
+                ]
+            }
+        }
+    });
+    let seed_export: RealmExport = serde_json::from_value(seed_json).unwrap();
+    let seed_plan = plan_import(&seed_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let org_id = Uuid::now_v7();
+    let seeded = stores
+        .importer
+        .import(
+            &seed_plan,
+            &policy,
+            &ImportRun {
+                new_realm: Some(NewRealm {
+                    org_id,
+                    created_by: None,
+                    settings: json!({}),
+                    mail_server: None,
+                    tokens_not_before: None,
+                    enabled: true,
+                    document: json!({}),
+                }),
+                ..ImportRun::new(TotpSeeds::AsTheyCame)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!seeded.refused, "{:?}", seeded.findings);
+
+    let sp = saml
+        .get_service_provider_by_entity_id(org_id, sp_entity)
+        .await
+        .unwrap()
+        .expect("seeded SAML SP");
+    let saml_client_key = format!("saml:{}", sp.id);
+    let sp_role = kc
+        .roles(org_id, Some(&saml_client_key))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "sp-heavy-role")
+        .expect("seeded SAML client role");
+
+    // Attach 91 composite child roles so `kc.delete_role` fails AFTER
+    // `saml.delete_service_provider` has already committed the SP + sentinel
+    // deletion transaction.
+    for i in 0..91 {
+        let child_id = Uuid::now_v7();
+        kc.create_role(
+            org_id,
+            &hekatekey_identity::keycloak_storage::KeycloakRole {
+                role_id: child_id,
+                client_id: None,
+                name: format!("child-role-{i}"),
+                description: None,
+                attributes: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        kc.add_composite(sp_role.role_id, child_id).await.unwrap();
+    }
+
+    let overwrite_json = json!({
+        "realm": "mid-delete-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": sp_entity,
+                "protocol": "saml",
+                "enabled": true,
+                "redirectUris": ["https://sp.middelete.test/new-acs"]
+            }
+        ]
+    });
+    let overwrite_export: RealmExport = serde_json::from_value(overwrite_json).unwrap();
+    let overwrite_plan = plan_import(&overwrite_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let run = ImportRun {
+        partial: Some(PartialRun {
+            org_id,
+            actor: None,
+            limited: false,
+            operator: true,
+            replaced: Replaced {
+                saml_clients: vec![sp.id],
+                ..Replaced::default()
+            },
+        }),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let err = stores.importer.import(&overwrite_plan, &policy, &run).await;
+    assert!(
+        err.is_err(),
+        "mid-delete failure inside delete_service_provider must return Err"
+    );
+
+    // Rollback must have retained the snapshot taken before delete_service_provider
+    // and restored the SAML SP, both uniqueness sentinels, and its client role.
+    let restored_sp = saml
+        .get_service_provider(org_id, sp.id)
+        .await
+        .unwrap()
+        .expect("SAML SP must be restored after mid-delete failure");
+    assert_eq!(restored_sp.entity_id, sp_entity);
+    assert_eq!(restored_sp.acs_url, "https://sp.middelete.test/acs");
+    assert_eq!(
+        restored_sp.settings.idp_initiated_url_name.as_deref(),
+        Some("mid-sp")
+    );
+    assert_eq!(
+        saml.get_service_provider_by_entity_id(org_id, sp_entity)
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some(sp.id),
+        "SAML SP entity uniqueness sentinel must be restored"
+    );
+    assert_eq!(
+        saml.get_service_provider_by_url_name(org_id, "mid-sp")
+            .await
+            .unwrap()
+            .map(|p| p.id),
+        Some(sp.id),
+        "SAML SP URL-name uniqueness sentinel must be restored"
+    );
+    let restored_roles: Vec<String> = kc
+        .roles(org_id, Some(&saml_client_key))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(
+        restored_roles,
+        vec!["sp-heavy-role".to_string()],
+        "SAML client role must remain intact after mid-delete rollback"
+    );
+
+    guard.cleanup().await;
+}
+
 contract_tests! { open;
     keycloak_import::second_factors_come_with_their_user,
 }
