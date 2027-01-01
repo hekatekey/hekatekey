@@ -5,9 +5,7 @@ use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, realm_management_client_id, AdminRole, BROKER, READ_TOKEN, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_storage::KeycloakRole;
-use hekatekey_identity::oauth_client::{
-    ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
-};
+use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, NewOAuthClient};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -40,8 +38,8 @@ impl DynamoKeycloakStore {
                 "token_endpoint_auth_method": "client_secret_basic"
             }))
             .map_err(|e| Error::Internal(format!("the {name} client: {}", e.description)))?;
-            DynamoOAuthClientStore::new(self.table.clone())
-                .create(NewOAuthClient {
+            let created = DynamoOAuthClientStore::new(self.table.clone())
+                .create_if_absent(NewOAuthClient {
                     client_id: client_id.clone(),
                     org_id,
                     metadata,
@@ -53,6 +51,17 @@ impl DynamoKeycloakStore {
                     created_by: None,
                 })
                 .await?;
+            if !created {
+                // Another concurrent request created this built-in client first;
+                // verify ownership before proceeding idempotently.
+                let raced = self.table.get(client_key(&client_id)).await?;
+                if raced
+                    .as_ref()
+                    .is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id))
+                {
+                    return Err(Error::not_found("Client", client_id));
+                }
+            }
         }
         if !self
             .set_keycloak_client_id(org_id, name, &client_id)
@@ -94,7 +103,13 @@ impl DynamoKeycloakStore {
                 description: Some(format!("${{role_{}}}", admin_role.name())),
                 attributes: json!({}),
             };
-            if self.create_role(org_id, &role).await? {
+            if self.create_role(org_id, &role).await?
+                || self
+                    .all_roles(org_id)
+                    .await?
+                    .into_iter()
+                    .any(|stored| stored.role_id == role_id)
+            {
                 present.insert(role_id);
             }
         }

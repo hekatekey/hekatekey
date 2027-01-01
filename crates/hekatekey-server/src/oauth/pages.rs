@@ -1512,17 +1512,50 @@ pub async fn register_page(
         Err(response) => return response,
     };
     if !interaction.state.request.prompt.create {
-        interaction.state.request.prompt.create = true;
-        if let Err(e) = interaction::save(&state, &interaction).await {
-            return e.into_response();
+        let client = match authorize::client_of(&state, &interaction.state.request).await {
+            Ok(client) => client,
+            Err(e) => return e.into_response(),
+        };
+        let org_id = match registration_org(&state, &headers, &client).await {
+            Ok(org_id) => org_id,
+            Err(e) => return e.into_response(),
+        };
+        let allowed = match org_id {
+            Some(org_id) => match state.org_settings(org_id).await {
+                Ok(settings) => settings.registration_allowed,
+                Err(e) => return e.into_response(),
+            },
+            None => false,
+        };
+        if !allowed {
+            let locale = locale_of(&headers, &interaction);
+            return authorize::rejection_response(
+                &state,
+                &headers,
+                &client_ctx,
+                authorize::Rejection::Page {
+                    code: "invalid_request",
+                    description_key: "error.registration_not_allowed",
+                },
+                locale,
+            )
+            .await;
         }
     }
-    let (mut flow, step) = match current_step(&state, &headers, &client_ctx, interaction).await {
+    let mut candidate = interaction.clone();
+    candidate.state.request.prompt.create = true;
+    let (mut flow, step) = match current_step(&state, &headers, &client_ctx, candidate).await {
         Ok(found) => found,
         Err(response) => return response,
     };
     if !matches!(&step, Step::Registration) {
         return elsewhere(flow, step);
+    }
+    if !interaction.state.request.prompt.create {
+        interaction.state.request.prompt.create = true;
+        if let Err(e) = interaction::save(&state, &interaction).await {
+            return e.into_response();
+        }
     }
     let interaction = flow.interaction.take().expect("an interaction flow");
     let org_id = match registration_org(&state, &headers, &flow.client).await {
@@ -1638,6 +1671,9 @@ pub async fn register_submit(
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };
+    if !settings.registration_allowed {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let password_required =
         match crate::keycloak::admin::authentication_flows::registration_password_required(
             &state, org_id,

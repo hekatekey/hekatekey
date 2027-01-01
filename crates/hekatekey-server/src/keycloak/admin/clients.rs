@@ -72,9 +72,18 @@ pub(super) async fn org_clients(
     let clients = state.oauth.store.list(org_id).await?;
     let missing = |id: String| !clients.iter().any(|c| c.client_id == id);
     let management = missing(realm_management_client_id(org_id));
-    let broker = missing(broker_client_id(org_id))
-        // A client an administrator made may have the name.
-        && state.keycloak().hekatekey_client_id(org_id, BROKER).await?.is_none();
+    let broker_missing = missing(broker_client_id(org_id));
+    // A client an administrator made may have the name, or a concurrent
+    // `seed_broker` may have created it right after `list` ran above.
+    let broker_named = if broker_missing {
+        state.keycloak().hekatekey_client_id(org_id, BROKER).await?
+    } else {
+        None
+    };
+    let broker = broker_missing && broker_named.is_none();
+    let stale_broker = broker_named
+        .as_deref()
+        .is_some_and(|id| !clients.iter().any(|c| c.client_id == id));
     if management {
         let seeded = state.keycloak().seed_realm_management(org_id).await;
         seeded.map_err(db("creating the realm-management client"))?;
@@ -83,7 +92,7 @@ pub(super) async fn org_clients(
         let seeded = state.keycloak().seed_broker(org_id).await;
         seeded.map_err(db("creating the broker client"))?;
     }
-    if !(management || broker) {
+    if !(management || broker || stale_broker) {
         return Ok(clients);
     }
     Ok(state.oauth.store.list(org_id).await?)

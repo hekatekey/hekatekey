@@ -45,6 +45,7 @@ const REALM_KNOWN: &[&str] = &[
     "verifyEmail",
     "loginWithEmailAllowed",
     "registrationEmailAsUsername",
+    "registrationAllowed",
     "resetPasswordAllowed",
     "editUsernameAllowed",
     "duplicateEmailsAllowed",
@@ -131,7 +132,6 @@ const REALM_INERT: Inert = &[
     ("accessCodeLifespanUserAction", &[]),
     ("sslRequired", &["\"external\""]),
     ("passwordCredentialGrantAllowed", FALSE),
-    ("registrationAllowed", FALSE),
     ("userCacheEnabled", &["true", "false"]),
     ("realmCacheEnabled", &["true", "false"]),
     ("requiredCredentials", &["[]", r#"["password"]"#]),
@@ -713,7 +713,6 @@ mod tests {
                 "attributes.ssoSessionMaxLifespan",
                 "browserFlow",
                 "loginTheme",
-                "registrationAllowed",
             ]
         );
         assert!(realm_refused(&object(json!({ "privateKey": "x" }))).is_some());

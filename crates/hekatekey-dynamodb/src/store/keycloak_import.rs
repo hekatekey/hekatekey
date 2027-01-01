@@ -11,8 +11,8 @@ use hekatekey_identity::client::hash_client_secret;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, ImportRun, ImportSummary, KeycloakImporter, PlannedUser, Severity,
-    TotpSeeds,
+    Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, KeycloakImporter, PlannedUser,
+    Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_second_factors::{mfa_to_store, MfaToStore, PasskeysImported};
 use hekatekey_identity::keycloak_storage::KeycloakRole;
@@ -168,6 +168,21 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             }
         }
 
+        // Validate every client's metadata before creating the organization or
+        // persisting any item, so a rejected client never leaves partial state.
+        let mut validated_clients = Vec::with_capacity(plan.clients.len());
+        for client in &plan.clients {
+            match validate_metadata(client.metadata.clone(), policy) {
+                Ok(m) => validated_clients.push(m),
+                Err(e) => {
+                    return Ok(refused_finding(
+                        &client.keycloak_client_id,
+                        format!("client metadata rejected: {}", e.description),
+                    ));
+                }
+            }
+        }
+
         // Resolve or create the target organization (realm).
         let org_id = if let Some(new_realm) = &run.new_realm {
             if oidc.organization_by_slug(&plan.slug).await?.is_some() {
@@ -277,19 +292,21 @@ impl KeycloakImporter for DynamoKeycloakImporter {
         }
 
         // Import OAuth clients.
-        for client in &plan.clients {
-            let validated = match validate_metadata(client.metadata.clone(), policy) {
-                Ok(m) => m,
-                Err(e) => {
-                    return Ok(refused_finding(
-                        &client.keycloak_client_id,
-                        format!("client metadata rejected: {}", e.description),
-                    ));
-                }
-            };
-            let secret_hash = match &client.secret {
-                Some(secret) => Some(hash_client_secret(secret)?),
-                None => None,
+        for (client, validated) in plan.clients.iter().zip(validated_clients) {
+            let (secret_hash, sealed_secret, secret_expires_at) = match &client.issued {
+                Some(issued) => (
+                    Some(issued.hash.clone()),
+                    issued.sealed.clone(),
+                    issued.expires_at,
+                ),
+                None => (
+                    match &client.secret {
+                        Some(secret) => Some(hash_client_secret(secret)?),
+                        None => None,
+                    },
+                    None,
+                    None,
+                ),
             };
             let new_client = NewOAuthClient {
                 client_id: client.client_id.clone(),
@@ -297,16 +314,52 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 metadata: validated,
                 source: ClientSource::Admin,
                 secret_hash,
-                sealed_secret: None,
-                secret_expires_at: None,
+                sealed_secret,
+                secret_expires_at,
                 registration_token_hash: None,
                 created_by: run.new_realm.as_ref().and_then(|r| r.created_by),
             };
-            clients.create(new_client).await?;
-            oidc.set_client_policy(&client.client_id, &client.policy, None)
+            clients
+                .create_with_enabled(new_client, client.enabled)
                 .await?;
-            kc.set_keycloak_client_id(org_id, &client.client_id, &client.keycloak_client_id)
-                .await?;
+            let stored = async {
+                oidc.set_client_policy(&client.client_id, &client.policy, None)
+                    .await?;
+                kc.set_client_extras(&client.client_id, &Value::Object(client.extras.clone()))
+                    .await?;
+                if !kc
+                    .set_keycloak_client_id(org_id, &client.keycloak_client_id, &client.client_id)
+                    .await?
+                {
+                    return Err(Error::Validation {
+                        field: String::new(),
+                        message: format!(
+                            "client {} already exists in the organization under another Hekatekey id",
+                            client.keycloak_client_id
+                        ),
+                    });
+                }
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = stored.await {
+                if let Err(undo) = clients.delete(&client.client_id).await {
+                    tracing::error!(
+                        client_id = %client.client_id,
+                        error = %undo,
+                        "failed to roll back partially imported client"
+                    );
+                }
+                return Err(e);
+            }
+            if client.secret_generated {
+                if let Some(secret) = &client.secret {
+                    summary.generated_secrets.push(GeneratedSecret {
+                        keycloak_client_id: client.keycloak_client_id.clone(),
+                        client_id: client.client_id.clone(),
+                        secret: secret.clone(),
+                    });
+                }
+            }
             summary.clients_created += 1;
         }
 

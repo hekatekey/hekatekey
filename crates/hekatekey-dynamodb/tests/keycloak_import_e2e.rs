@@ -6,12 +6,14 @@ mod support;
 use std::sync::Arc;
 
 use hekatekey_dynamodb::store::{
-    DynamoKeycloakImporter, DynamoKeycloakStore, DynamoOidcStore, DynamoWebAuthnStore,
+    DynamoKeycloakImporter, DynamoKeycloakStore, DynamoOAuthClientStore, DynamoOidcStore,
+    DynamoWebAuthnStore,
 };
+use hekatekey_identity::client::hash_client_secret;
 use hekatekey_identity::keycloak_import::{
-    plan_import, ImportOptions, ImportRun, RealmExport, TotpSeeds,
+    plan_import, ImportOptions, ImportRun, IssuedSecret, RealmExport, TotpSeeds,
 };
-use hekatekey_identity::oauth_client::RegistrationPolicy;
+use hekatekey_identity::oauth_client::{OAuthClientStore, RegistrationPolicy};
 use hekatekey_identity::storage::OidcStore;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_storage_contract::{contract_tests, ImportStores};
@@ -56,6 +58,110 @@ async fn a_sealed_server_imports_nothing_of_a_realm_with_second_factors() {
     let oidc = DynamoOidcStore::new(guard.0.clone());
     let left = oidc.organization_by_slug("sealed").await.unwrap();
     assert!(left.is_none());
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn disabled_imported_client_persists_disabled_with_alias_and_extras() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let realm = json!({
+        "realm": "client-states",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": "disabled-worker",
+                "enabled": false,
+                "publicClient": false,
+                "serviceAccountsEnabled": true,
+                "standardFlowEnabled": false,
+                "secret": "disabled-secret-value-123456",
+            },
+            {
+                "clientId": "active-worker",
+                "enabled": true,
+                "publicClient": false,
+                "serviceAccountsEnabled": true,
+                "standardFlowEnabled": true,
+                "redirectUris": ["https://app.example.test/cb"],
+                "webOrigins": ["https://app.example.test", "https://extra.example.test"],
+                "secret": "active-secret-value-123456",
+            }
+        ]
+    });
+    let realm: RealmExport = serde_json::from_value(realm).unwrap();
+    let mut plan = plan_import(&realm, &ImportOptions::default(), &mut || {
+        "generated-secret".to_string()
+    });
+    assert!(!plan.is_blocked());
+
+    // Simulate `POST /admin/realms` pre-issuing the secret for `active-worker`
+    // while leaving `disabled-worker` with a plaintext secret (CLI import path).
+    let active = plan
+        .clients
+        .iter_mut()
+        .find(|c| c.keycloak_client_id == "active-worker")
+        .unwrap();
+    let issued_hash = hash_client_secret("active-secret-value-123456").unwrap();
+    active.secret = None;
+    active.issued = Some(IssuedSecret {
+        hash: issued_hash.clone(),
+        sealed: None,
+        expires_at: None,
+    });
+
+    let policy = RegistrationPolicy::default();
+    let run = ImportRun::new(TotpSeeds::Sealed(Arc::new(TotpSeedKeeper::default())));
+    let summary = stores.importer.import(&plan, &policy, &run).await.unwrap();
+    assert!(!summary.refused, "{:?}", summary.findings);
+    assert_eq!(summary.clients_created, 2);
+
+    let oauth = DynamoOAuthClientStore::new(guard.0.clone());
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+
+    let disabled_id = kc
+        .hekatekey_client_id(summary.org_id, "disabled-worker")
+        .await
+        .unwrap()
+        .expect("disabled-worker alias must be mapped");
+    let disabled = oauth
+        .get(&disabled_id)
+        .await
+        .unwrap()
+        .expect("disabled-worker must exist");
+    assert!(
+        !disabled.enabled,
+        "imported client with enabled=false must remain disabled"
+    );
+    assert!(disabled.has_secret);
+
+    let active_id = kc
+        .hekatekey_client_id(summary.org_id, "active-worker")
+        .await
+        .unwrap()
+        .expect("active-worker alias must be mapped");
+    let active = oauth
+        .get(&active_id)
+        .await
+        .unwrap()
+        .expect("active-worker must exist");
+    assert!(active.enabled);
+    assert!(active.has_secret);
+    assert_eq!(
+        oauth.secret_hash(&active_id).await.unwrap().as_deref(),
+        Some(issued_hash.as_str())
+    );
+    let extras = kc
+        .client_extras(&active_id)
+        .await
+        .unwrap()
+        .expect("extras must be persisted on DynamoDB import");
+    assert_eq!(
+        extras["webOrigins"],
+        json!(["https://app.example.test", "https://extra.example.test"])
+    );
+
     guard.cleanup().await;
 }
 

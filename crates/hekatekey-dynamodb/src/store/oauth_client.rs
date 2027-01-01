@@ -186,9 +186,12 @@ impl DynamoOAuthClientStore {
     }
 }
 
-#[async_trait]
-impl OAuthClientStore for DynamoOAuthClientStore {
-    async fn create(&self, client: NewOAuthClient) -> Result<OAuthClient, Error> {
+impl DynamoOAuthClientStore {
+    fn build_create_tx(
+        &self,
+        client: &NewOAuthClient,
+        enabled: bool,
+    ) -> Result<(OAuthClient, Tx, usize, usize), Error> {
         let id = client.client_id.as_str();
         let at = now();
         let mut item = Item::new(client_key(id), "oauth_client")
@@ -211,6 +214,9 @@ impl OAuthClientStore for DynamoOAuthClientStore {
                 "registration_token_hash",
                 client.registration_token_hash.as_deref(),
             );
+        if !enabled {
+            item = item.with("disabled", true);
+        }
         if client.secret_hash.is_some() {
             item = item.with_opt("secret_expires_at", client.secret_expires_at);
         }
@@ -220,8 +226,8 @@ impl OAuthClientStore for DynamoOAuthClientStore {
         }
         let created = client_from(&item)?;
         let mut tx = Tx::new();
-        tx.check(&self.table, org_key(client.org_id), Expr::live());
-        tx.put(&self.table, item, Some(Expr::absent()));
+        let org_check = tx.check(&self.table, org_key(client.org_id), Expr::live());
+        let client_put = tx.put(&self.table, item, Some(Expr::absent()));
         let pointer =
             Item::new(org_client_key(client.org_id, id), "org_oauth_client").with("client_id", id);
         tx.put(&self.table, pointer, None);
@@ -233,10 +239,46 @@ impl OAuthClientStore for DynamoOAuthClientStore {
             let token = registration_item(id, token);
             tx.put(&self.table, token, Some(Expr::absent()));
         }
+        Ok((created, tx, org_check, client_put))
+    }
+
+    /// Create `client` with its initial `enabled` state atomically in one
+    /// transaction so disabled clients are never persisted as active.
+    pub(crate) async fn create_with_enabled(
+        &self,
+        client: NewOAuthClient,
+        enabled: bool,
+    ) -> Result<OAuthClient, Error> {
+        let (created, tx, _, _) = self.build_create_tx(&client, enabled)?;
         self.table.commit(tx).await.map_err(|e| {
             e.unexpected("the organization does not exist, or the client id or token is taken")
         })?;
         Ok(created)
+    }
+
+    /// Create `client` if its `client_id` does not exist yet.
+    ///
+    /// Returns `Ok(true)` when created, `Ok(false)` when another concurrent
+    /// writer already created the same `client_id` (condition failure on the
+    /// client `PutItem` only), and `Err` for missing organizations or storage
+    /// failures.
+    pub(crate) async fn create_if_absent(&self, client: NewOAuthClient) -> Result<bool, Error> {
+        let (_, tx, org_check, client_put) = self.build_create_tx(&client, true)?;
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.failed_at(client_put) && !e.failed_at(org_check) => Ok(false),
+            Err(e) if e.failed_at(org_check) => {
+                Err(Error::not_found("Organization", client.org_id.to_string()))
+            }
+            Err(e) => Err(e.unexpected("create oauth client")),
+        }
+    }
+}
+
+#[async_trait]
+impl OAuthClientStore for DynamoOAuthClientStore {
+    async fn create(&self, client: NewOAuthClient) -> Result<OAuthClient, Error> {
+        self.create_with_enabled(client, true).await
     }
 
     async fn get(&self, client_id: &str) -> Result<Option<OAuthClient>, Error> {
