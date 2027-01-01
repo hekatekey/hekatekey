@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "parity-page"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Zero-dependency Rust generator for docs/keycloak-parity.html and docs/keycloak-parity.js."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

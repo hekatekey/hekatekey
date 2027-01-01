@@ -44,7 +44,8 @@
   presets plus **Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, and
   Instagram**. Currently **0 Open P0** rows remaining across 1,119 tracked
   features — read the honest
-  [parity matrix](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md)
+  [interactive parity matrix](https://hekatekey.dev/keycloak-parity.html)
+  ([Markdown](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md))
   and
   [docs/migrating-from-keycloak.md](https://github.com/hekatekey/hekatekey/blob/main/docs/migrating-from-keycloak.md).
 - **Post-quantum by default — with Strict PQC-Only mode.** Tokens are signed
@@ -414,3 +415,4 @@ See [docs/testing.md](https://github.com/hekatekey/hekatekey/blob/main/docs/test
 
 - **Source code:** [Apache License, Version 2.0](https://github.com/hekatekey/hekatekey/blob/main/LICENSE).
 - **Brand & trademarks:** The **HekateKey** name, `hekatekey.dev`, and logos are proprietary trademarks — All Rights Reserved. See [TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md) and the official [Brand & Press Kit](https://hekatekey.dev/brand.html). Contact: `admin@hekatekey.dev`.
+- **Third-Party Trademarks:** *Keycloak® is a registered trademark of the Linux Foundation / CNCF. All other product names, logos, and trademarks are the property of their respective owners. HekateKey is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Keycloak project or the Linux Foundation.*
