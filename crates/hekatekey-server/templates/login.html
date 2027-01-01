@@ -68,6 +68,7 @@
 </form>
 {% endif %}
 {% if otp_login_url %}<p class="ws-note"><a id="otp-login-link" href="{{ otp_login_url }}">{{ t["login.otp"] }}</a></p>{% endif %}
+{% if x509_login_url %}<p class="ws-note"><a id="x509-login-link" href="{{ x509_login_url }}">{{ x509_login_label or "Sign in with a certificate" }}</a></p>{% endif %}
 {% if password_enabled and reset_password_url %}<p class="ws-note"><a id="forgot-password" href="{{ reset_password_url }}">{{ t["login.forgot_password"] }}</a></p>{% endif %}
 {% if registration_url %}<p class="ws-note"><a id="register-link" href="{{ registration_url }}">{{ t["login.register"] }}</a></p>{% endif %}
 {% if identity_providers %}

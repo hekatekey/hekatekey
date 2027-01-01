@@ -171,6 +171,7 @@ pub(super) fn validate_mtls_metadata(
     method: TokenEndpointAuthMethod,
 ) -> Result<(), RegistrationError> {
     let subjects = metadata.tls_client_auth_values();
+    let allow_regex = metadata.tls_client_auth_subject_dn_regex.unwrap_or(false);
     if method == TokenEndpointAuthMethod::TlsClientAuth {
         let [(name, value)] = subjects.as_slice() else {
             return Err(RegistrationError::metadata(
@@ -179,12 +180,50 @@ pub(super) fn validate_mtls_metadata(
                  and tls_client_auth_san_email",
             ));
         };
-        crate::mtls::TlsClientAuthSubject::parse(name, value)
+        if allow_regex {
+            if *name != "tls_client_auth_subject_dn" {
+                return Err(RegistrationError::metadata(
+                    "tls_client_auth_subject_dn_regex requires tls_client_auth_subject_dn",
+                ));
+            }
+            crate::mtls::ClientX509Policy {
+                subject_dn: (*value).to_string(),
+                allow_regex: true,
+                issuer_dn: metadata.tls_client_auth_issuer_dn.clone(),
+            }
+            .validate()
             .map_err(RegistrationError::metadata)?;
-    } else if let Some((name, _)) = subjects.first() {
-        return Err(RegistrationError::metadata(format!(
-            "{name} is only meaningful with token_endpoint_auth_method tls_client_auth"
-        )));
+        } else {
+            crate::mtls::TlsClientAuthSubject::parse(name, value)
+                .map_err(RegistrationError::metadata)?;
+            if let Some(issuer_dn) = metadata.tls_client_auth_issuer_dn.as_deref() {
+                let parsed =
+                    crate::mtls::DistinguishedName::parse(issuer_dn.trim()).map_err(|e| {
+                        RegistrationError::metadata(format!("tls_client_auth_issuer_dn: {e}"))
+                    })?;
+                if parsed.is_empty() {
+                    return Err(RegistrationError::metadata(
+                        "tls_client_auth_issuer_dn must name at least one attribute",
+                    ));
+                }
+            }
+        }
+    } else {
+        if let Some((name, _)) = subjects.first() {
+            return Err(RegistrationError::metadata(format!(
+                "{name} is only meaningful with token_endpoint_auth_method tls_client_auth"
+            )));
+        }
+        if allow_regex {
+            return Err(RegistrationError::metadata(
+                "tls_client_auth_subject_dn_regex is only meaningful with token_endpoint_auth_method tls_client_auth",
+            ));
+        }
+        if metadata.tls_client_auth_issuer_dn.is_some() {
+            return Err(RegistrationError::metadata(
+                "tls_client_auth_issuer_dn is only meaningful with token_endpoint_auth_method tls_client_auth",
+            ));
+        }
     }
     if method == TokenEndpointAuthMethod::SelfSignedTlsClientAuth {
         if metadata.jwks.is_none() && metadata.jwks_uri.is_none() {

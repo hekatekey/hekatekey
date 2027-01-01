@@ -66,6 +66,36 @@ pub(crate) async fn password_grant(
         ));
     }
     let scopes = super::device::requested_scopes(state, client, request.scope.as_deref()).await?;
+    let org_id = realm.org_id;
+    let x509_flow =
+        crate::keycloak::admin::authentication_flows::x509_direct_grant_config(state, org_id)
+            .await
+            .map_err(|e| {
+                if e.status == StatusCode::BAD_REQUEST {
+                    OAuthError::invalid_grant(e.message())
+                } else {
+                    failed(e)
+                }
+            })?;
+    if let Some(x509) = x509_flow {
+        let password_empty = request.password.as_deref().is_none_or(str::is_empty);
+        if x509.required
+            || !x509.password_allowed
+            || (authenticated.certificate.is_some() && password_empty)
+        {
+            return x509_direct_grant(
+                state,
+                client_ctx,
+                authenticated,
+                request,
+                proof,
+                org_id,
+                scopes,
+                &x509.config,
+            )
+            .await;
+        }
+    }
     let name = request
         .username
         .as_deref()
@@ -87,7 +117,6 @@ pub(crate) async fn password_grant(
         return Ok(response);
     }
 
-    let org_id = realm.org_id;
     let known = sign_in_name::resolve(state, Some(org_id), name)
         .await
         .map_err(failed)?;
@@ -220,6 +249,138 @@ pub(crate) async fn password_grant(
     {
         if let Err(e) = state.sessions.revoke_session(session.session_id).await {
             tracing::warn!(error = %e, "could not end the session of a password grant");
+        }
+    }
+    issued.map(|(response, _, _)| response)
+}
+
+/// `direct-grant-auth-x509-username`: direct-grant token issuance authenticated
+/// by an X.509 client certificate bound to a realm member.
+#[allow(clippy::too_many_arguments)]
+async fn x509_direct_grant(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    authenticated: &AuthenticatedClient,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+    org_id: Uuid,
+    scopes: Vec<String>,
+    config: &hekatekey_identity::mtls::X509UserAuthConfig,
+) -> Result<Response, OAuthError> {
+    let client = &authenticated.client;
+    let rate_key = request
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| authenticated.certificate.as_deref().map(|c| c.thumbprint()))
+        .unwrap_or("x509");
+    if let Err(refused) = limit(state, client_ctx, authenticated, rate_key).await? {
+        let status = refused.status;
+        let error = OAuthError::new(status, "temporarily_unavailable", refused.message);
+        let mut response = error.into_response();
+        response.headers_mut().extend(refused.headers);
+        return Ok(response);
+    }
+
+    let verified = match crate::mtls::x509_user::verify_user_certificate(
+        state,
+        client_ctx,
+        org_id,
+        authenticated.certificate.as_deref(),
+        config,
+        request.username.as_deref(),
+        Some(&client.client_id),
+    )
+    .await
+    .map_err(failed)?
+    {
+        Ok(verified) => verified,
+        Err(_) => return Err(wrong_credentials()),
+    };
+
+    let user = &verified.user;
+    let refused = async |reason: &str, error: OAuthError| {
+        let event = client_ctx
+            .event(AuditEventType::LoginFailed)
+            .org(org_id)
+            .target_user(user.user_id)
+            .metadata(serde_json::json!({
+                "reason": reason,
+                "method": "x509",
+                "clientId": client.client_id,
+                "x5t#S256": verified.cert_thumbprint,
+                "subject": verified.subject_dn,
+            }));
+        login_hardening::record(state, event).await;
+        error
+    };
+
+    let method = match second_factor(state, client_ctx, user, org_id, request).await? {
+        Second::None => None,
+        Second::Right(method) => Some(method),
+        Second::Missing => {
+            return Err(refused("second_factor_missing", wrong_credentials()).await);
+        }
+        Second::Locked => return Err(refused("locked", wrong_credentials()).await),
+        Second::Wrong => return Err(wrong_credentials()),
+    };
+
+    let held = verified
+        .evidence
+        .check(state, user.user_id, Some(org_id))
+        .await;
+    let Some(held) = held.map_err(failed)? else {
+        return Err(refused("signed_out", wrong_credentials()).await);
+    };
+
+    let authentication = SignedIn::by_x509(method, held);
+    let demands = required_actions::demands(state, org_id, user.user_id, &authentication.amr)
+        .await
+        .map_err(failed)?;
+    if !demands.asked.is_empty() {
+        let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
+        return Err(refused("required_actions", error).await);
+    }
+
+    let session =
+        routes::try_start_session(state, user.user_id, org_id, client_ctx, &authentication).await;
+    let session = session.map_err(failed)?.ok_or_else(wrong_credentials)?;
+    crate::mtls::x509_user::record_success(
+        state,
+        client_ctx,
+        org_id,
+        &verified,
+        Some(&client.client_id),
+    )
+    .await;
+
+    let offline = scopes.iter().any(|scope| scope == "offline_access");
+    let grant = UserGrant {
+        label: GRANT_PASSWORD,
+        user_id: user.user_id,
+        org_id,
+        session_id: session.session_id,
+        openid: scopes.iter().any(|scope| scope == "openid"),
+        offline_access: offline,
+        scopes,
+        resources: Vec::new(),
+        auth_time: authentication.auth_time,
+        acr: None,
+        amr: authentication.amr,
+        nonce: None,
+        claims: None,
+        authorization_details: None,
+        agent_id: None,
+        push_auth_req_id: None,
+    };
+    let issued = issue_user_grant(state, client_ctx, authenticated, grant, request, proof).await;
+    if issued
+        .as_ref()
+        .map_or(true, |(_, _, issued)| issued.offline)
+    {
+        if let Err(e) = state.sessions.revoke_session(session.session_id).await {
+            tracing::warn!(error = %e, "could not end the session of an X.509 direct grant");
         }
     }
     issued.map(|(response, _, _)| response)

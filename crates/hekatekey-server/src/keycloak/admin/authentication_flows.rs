@@ -206,6 +206,7 @@ fn built_ins(org_id: Uuid) -> Vec<Value> {
                 execution(org_id, "clients", "client-secret", "ALTERNATIVE", 10),
                 execution(org_id, "clients", "client-jwt", "ALTERNATIVE", 20),
                 execution(org_id, "clients", "client-secret-jwt", "ALTERNATIVE", 30),
+                execution(org_id, "clients", "client-x509", "ALTERNATIVE", 40),
             ],
         ),
     ]
@@ -915,6 +916,7 @@ pub(super) async fn create(
                 return Err(Error::Conflict("Authentication flow already exists".into()));
             }
             flows.push(Value::Object(created_flow.clone()));
+            validate_all_x509_flow_combinations(flows)?;
             Ok(())
         },
         what,
@@ -989,6 +991,7 @@ pub(super) async fn update(
                 .entry("authenticationExecutions")
                 .or_insert_with(|| current["authenticationExecutions"].clone());
             flows[at] = Value::Object(replacement);
+            validate_all_x509_flow_combinations(flows)?;
             prune_orphaned_configs(flows, configs);
             Ok(())
         },
@@ -1340,6 +1343,7 @@ pub(super) async fn update_executions(
                     if let Some(prio) = new_priority {
                         execution["priority"] = json!(prio);
                     }
+                    validate_all_x509_flow_combinations(flows)?;
                     return Ok(());
                 }
             }
@@ -1847,6 +1851,18 @@ pub(super) async fn create_execution_config(
                             "An execution in a built-in flow cannot be configured",
                         ));
                     }
+                    let provider = exec
+                        .get("providerId")
+                        .or_else(|| exec.get("authenticator"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if matches!(
+                        provider,
+                        "auth-x509-client-username-form" | "direct-grant-auth-x509-username"
+                    ) {
+                        hekatekey_identity::mtls::X509UserAuthConfig::from_map(&config_map)
+                            .map_err(Error::bad_request)?;
+                    }
                     exec["authenticatorConfig"] = json!(config_id);
                     exec["authenticationConfig"] = json!(config_id);
                     found = true;
@@ -1908,6 +1924,29 @@ fn config_used_by_built_in(flows: &[Value], config_id: &str) -> bool {
     })
 }
 
+fn config_used_by_x509(flows: &[Value], config_id: &str) -> bool {
+    flows.iter().any(|f| {
+        f.get("authenticationExecutions")
+            .and_then(Value::as_array)
+            .is_some_and(|execs| {
+                execs.iter().any(|e| {
+                    let provider = e
+                        .get("authenticator")
+                        .or_else(|| e.get("providerId"))
+                        .and_then(Value::as_str);
+                    config_id_of(e) == Some(config_id)
+                        && matches!(
+                            provider,
+                            Some(
+                                "auth-x509-client-username-form"
+                                    | "direct-grant-auth-x509-username"
+                            )
+                        )
+                })
+            })
+    })
+}
+
 pub(super) async fn update_config(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -1928,6 +1967,10 @@ pub(super) async fn update_config(
                 return Err(Error::bad_request(
                     "A built-in flow authenticator config cannot be modified",
                 ));
+            }
+            if config_used_by_x509(flows, &config_id) {
+                hekatekey_identity::mtls::X509UserAuthConfig::from_map(&config_map)
+                    .map_err(|e| Error::bad_request(format!("Invalid X.509 config: {e}")))?;
             }
             let slot = configs
                 .iter_mut()
@@ -2127,6 +2170,244 @@ pub(super) async fn check_flow_bindings(
                 "{binding}: authentication flow `{wanted}` does not exist"
             )));
         }
+        if binding == "browserFlow" {
+            validate_x509_flow_combination(&all, wanted, "auth-x509-client-username-form")
+                .map_err(KcError::bad_request)?;
+        } else if binding == "directGrantFlow" {
+            validate_x509_flow_combination(&all, wanted, "direct-grant-auth-x509-username")
+                .map_err(KcError::bad_request)?;
+        }
+    }
+    Ok(())
+}
+
+const COMBINED_X509_PASSWORD_ERR: &str =
+    "Combining REQUIRED X.509 authentication with REQUIRED password authentication in the same flow or subflow is not supported";
+
+const INVALID_FLOW_GRAPH_ERR: &str =
+    "Authentication flow contains a missing, cyclic, or excessively nested active subflow";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlowAuthSummary {
+    has_active_x509: bool,
+    has_active_password: bool,
+    requires_x509: bool,
+    requires_password: bool,
+    allows_x509_without_password: bool,
+    allows_password_without_x509: bool,
+    has_combined_required: bool,
+    has_invalid_subflow: bool,
+}
+
+fn is_password_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
+    if x509_provider == "direct-grant-auth-x509-username" {
+        provider == "direct-grant-validate-password"
+    } else {
+        matches!(
+            provider,
+            "auth-username-password-form" | "auth-password-form"
+        )
+    }
+}
+
+fn summarize_x509_flow_rec(
+    flows: &[Value],
+    current_flow: &Value,
+    x509_provider: &str,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+) -> FlowAuthSummary {
+    if depth > MAX_FLOW_DEPTH {
+        return FlowAuthSummary {
+            has_invalid_subflow: true,
+            ..FlowAuthSummary::default()
+        };
+    }
+    let Some(flow_id) = current_flow.get("id").and_then(Value::as_str) else {
+        return FlowAuthSummary {
+            has_invalid_subflow: true,
+            ..FlowAuthSummary::default()
+        };
+    };
+    if !visiting.insert(flow_id.to_string()) {
+        return FlowAuthSummary {
+            has_invalid_subflow: true,
+            ..FlowAuthSummary::default()
+        };
+    }
+
+    let mut execs = current_flow
+        .get("authenticationExecutions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    sort_executions_by_priority(&mut execs);
+
+    let mut required_children = Vec::new();
+    let mut alternative_children = Vec::new();
+    let mut conditional_children = Vec::new();
+
+    for exec in execs {
+        let req = exec
+            .get("requirement")
+            .and_then(Value::as_str)
+            .unwrap_or("DISABLED");
+        if req == "DISABLED" {
+            continue;
+        }
+        let is_subflow = exec
+            .get("authenticatorFlow")
+            .or_else(|| exec.get("authenticationFlow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || exec.get("flowId").and_then(Value::as_str).is_some();
+
+        let child = if is_subflow {
+            let sub = exec
+                .get("flowId")
+                .and_then(Value::as_str)
+                .and_then(|sub_id| {
+                    flows
+                        .iter()
+                        .find(|f| f.get("id").and_then(Value::as_str) == Some(sub_id))
+                });
+            match sub {
+                Some(sub) => {
+                    summarize_x509_flow_rec(flows, sub, x509_provider, depth + 1, visiting)
+                }
+                None => FlowAuthSummary {
+                    has_invalid_subflow: true,
+                    ..FlowAuthSummary::default()
+                },
+            }
+        } else {
+            let Some(provider) = exec
+                .get("providerId")
+                .or_else(|| exec.get("authenticator"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let is_x509 = provider == x509_provider;
+            let is_pwd = is_password_provider_for_x509(provider, x509_provider);
+            FlowAuthSummary {
+                has_active_x509: is_x509,
+                has_active_password: is_pwd,
+                requires_x509: is_x509,
+                requires_password: is_pwd,
+                allows_x509_without_password: is_x509,
+                allows_password_without_x509: is_pwd,
+                has_combined_required: false,
+                has_invalid_subflow: false,
+            }
+        };
+
+        match req {
+            "REQUIRED" => required_children.push(child),
+            "ALTERNATIVE" => alternative_children.push(child),
+            "CONDITIONAL" => conditional_children.push(child),
+            _ => {}
+        }
+    }
+
+    visiting.remove(flow_id);
+
+    let all_children = required_children
+        .iter()
+        .chain(alternative_children.iter())
+        .chain(conditional_children.iter());
+    let has_active_x509 = all_children.clone().any(|c| c.has_active_x509);
+    let has_active_password = all_children.clone().any(|c| c.has_active_password);
+    let child_combined = all_children.clone().any(|c| c.has_combined_required);
+    let has_invalid_subflow = all_children.clone().any(|c| c.has_invalid_subflow);
+
+    let req_x509 = required_children.iter().any(|c| c.requires_x509)
+        || (!alternative_children.is_empty()
+            && alternative_children.iter().all(|c| c.requires_x509));
+    let req_pwd = required_children.iter().any(|c| c.requires_password)
+        || (!alternative_children.is_empty()
+            && alternative_children.iter().all(|c| c.requires_password));
+    let has_combined_required = child_combined || (req_x509 && req_pwd);
+
+    let allows_password_without_x509 = if req_x509 || has_combined_required || has_invalid_subflow {
+        false
+    } else {
+        required_children
+            .iter()
+            .any(|c| c.allows_password_without_x509)
+            || alternative_children
+                .iter()
+                .any(|c| c.allows_password_without_x509)
+    };
+    let allows_x509_without_password = if req_pwd || has_combined_required || has_invalid_subflow {
+        false
+    } else {
+        required_children
+            .iter()
+            .any(|c| c.allows_x509_without_password)
+            || alternative_children
+                .iter()
+                .any(|c| c.allows_x509_without_password)
+    };
+
+    FlowAuthSummary {
+        has_active_x509,
+        has_active_password,
+        requires_x509: req_x509,
+        requires_password: req_pwd,
+        allows_x509_without_password,
+        allows_password_without_x509,
+        has_combined_required,
+        has_invalid_subflow,
+    }
+}
+
+fn summarize_x509_flow(
+    flows: &[Value],
+    root_alias: &str,
+    x509_provider: &str,
+) -> Option<FlowAuthSummary> {
+    let root = flows
+        .iter()
+        .find(|f| f.get("alias").and_then(Value::as_str) == Some(root_alias))?;
+    let mut visiting = HashSet::new();
+    Some(summarize_x509_flow_rec(
+        flows,
+        root,
+        x509_provider,
+        0,
+        &mut visiting,
+    ))
+}
+
+fn validate_x509_flow_combination(
+    flows: &[Value],
+    root_alias: &str,
+    x509_provider: &str,
+) -> Result<(), String> {
+    if let Some(summary) = summarize_x509_flow(flows, root_alias, x509_provider) {
+        if summary.has_invalid_subflow {
+            return Err(INVALID_FLOW_GRAPH_ERR.to_string());
+        }
+        if summary.has_combined_required {
+            return Err(COMBINED_X509_PASSWORD_ERR.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_all_x509_flow_combinations(flows: &[Value]) -> Result<(), Error> {
+    for flow in flows {
+        let Some(alias) = flow.get("alias").and_then(Value::as_str) else {
+            continue;
+        };
+        for provider in [
+            "auth-x509-client-username-form",
+            "direct-grant-auth-x509-username",
+        ] {
+            validate_x509_flow_combination(flows, alias, provider).map_err(Error::bad_request)?;
+        }
     }
     Ok(())
 }
@@ -2186,6 +2467,10 @@ pub(crate) struct BrowserLoginMethods {
     /// Two-step identifier-first login (`auth-username-form` enabled in the
     /// bound browser flow).
     pub identifier_first: bool,
+    /// Whether `auth-x509-client-username-form` is enabled in the bound browser flow.
+    pub x509_enabled: bool,
+    /// Whether `auth-x509-client-username-form` is strictly REQUIRED in the bound browser flow.
+    pub x509_required: bool,
 }
 
 impl Default for BrowserLoginMethods {
@@ -2194,8 +2479,130 @@ impl Default for BrowserLoginMethods {
             password_enabled: true,
             passkey_passwordless: PasskeyPasswordlessMode::Disabled,
             identifier_first: false,
+            x509_enabled: false,
+            x509_required: false,
         }
     }
+}
+
+/// Active X.509 user certificate authenticator in a realm's bound flow.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedX509Flow {
+    pub required: bool,
+    /// Whether the same flow also contains an active password authenticator
+    /// (`auth-username-password-form` / `auth-password-form` for browser, or
+    /// `direct-grant-validate-password` for direct grant) that may serve as an
+    /// alternative when `required` is `false`.
+    pub password_allowed: bool,
+    pub config: hekatekey_identity::mtls::X509UserAuthConfig,
+}
+
+fn resolve_x509_config_for_exec(
+    configs: &[Value],
+    exec: &RuntimeExecution,
+) -> Result<hekatekey_identity::mtls::X509UserAuthConfig, crate::ApiError> {
+    let Some(cfg_ref) = exec.config_id.as_deref() else {
+        return Ok(hekatekey_identity::mtls::X509UserAuthConfig::default());
+    };
+    let Some(found) = configs.iter().find(|c| {
+        c.get("id").and_then(Value::as_str) == Some(cfg_ref)
+            || c.get("alias").and_then(Value::as_str) == Some(cfg_ref)
+    }) else {
+        // Fail closed if an execution references a missing config id.
+        return Err(crate::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "X.509 authenticator references a missing configuration",
+        ));
+    };
+    let Some(map) = found.get("config").and_then(Value::as_object) else {
+        return Ok(hekatekey_identity::mtls::X509UserAuthConfig::default());
+    };
+    hekatekey_identity::mtls::X509UserAuthConfig::from_map(map)
+        .map_err(|e| crate::ApiError::new(StatusCode::BAD_REQUEST, e))
+}
+
+/// Resolve `auth-x509-client-username-form` from `org_id`'s bound `browserFlow`.
+pub(crate) async fn x509_browser_config(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Option<ResolvedX509Flow>, crate::ApiError> {
+    resolve_x509_flow(
+        state,
+        org_id,
+        "browserFlow",
+        "browser",
+        "auth-x509-client-username-form",
+    )
+    .await
+}
+
+/// Resolve `direct-grant-auth-x509-username` from `org_id`'s bound `directGrantFlow`.
+pub(crate) async fn x509_direct_grant_config(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Option<ResolvedX509Flow>, crate::ApiError> {
+    resolve_x509_flow(
+        state,
+        org_id,
+        "directGrantFlow",
+        "direct grant",
+        "direct-grant-auth-x509-username",
+    )
+    .await
+}
+
+async fn resolve_x509_flow(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    binding_field: &str,
+    default_alias: &str,
+    provider_id: &str,
+) -> Result<Option<ResolvedX509Flow>, crate::ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(None);
+    };
+    let document = keycloak
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading authentication flows", e))?;
+    let binding = document
+        .get(binding_field)
+        .and_then(Value::as_str)
+        .unwrap_or(default_alias);
+    let all = merged_flows(org_id, &document);
+    let Some(summary) = summarize_x509_flow(&all, binding, provider_id) else {
+        return Ok(None);
+    };
+    if summary.has_invalid_subflow {
+        return Err(crate::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            INVALID_FLOW_GRAPH_ERR,
+        ));
+    }
+    if summary.has_combined_required {
+        return Err(crate::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            COMBINED_X509_PASSWORD_ERR,
+        ));
+    }
+    if !summary.has_active_x509 {
+        return Ok(None);
+    }
+    let Some(executions) = collect_runtime_executions(&all, binding) else {
+        return Ok(None);
+    };
+    let Some(exec) = executions.iter().find(|e| {
+        e.provider == provider_id && matches!(e.requirement.as_str(), "REQUIRED" | "ALTERNATIVE")
+    }) else {
+        return Ok(None);
+    };
+    let configs = stored_configs(&document);
+    let config = resolve_x509_config_for_exec(&configs, exec)?;
+    Ok(Some(ResolvedX509Flow {
+        required: summary.requires_x509,
+        password_allowed: summary.allows_password_without_x509,
+        config,
+    }))
 }
 
 pub(crate) async fn browser_login_methods(
@@ -2214,33 +2621,67 @@ pub(crate) async fn browser_login_methods(
         .and_then(Value::as_str)
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
+    if let Some(summary) = summarize_x509_flow(&all, binding, "auth-x509-client-username-form") {
+        if summary.has_invalid_subflow {
+            return Err(crate::ApiError::new(
+                StatusCode::BAD_REQUEST,
+                INVALID_FLOW_GRAPH_ERR,
+            ));
+        }
+        if summary.has_combined_required {
+            return Err(crate::ApiError::new(
+                StatusCode::BAD_REQUEST,
+                COMBINED_X509_PASSWORD_ERR,
+            ));
+        }
+    }
     let Some(executions) = collect_runtime_executions(&all, binding) else {
         return Ok(BrowserLoginMethods {
             password_enabled: false,
             passkey_passwordless: PasskeyPasswordlessMode::Required,
             identifier_first: false,
+            x509_enabled: false,
+            x509_required: false,
         });
     };
     if executions.is_empty() {
         return Ok(BrowserLoginMethods::default());
     }
+    let x509_summary =
+        summarize_x509_flow(&all, binding, "auth-x509-client-username-form").unwrap_or_default();
     let find_exec = |name: &str| executions.iter().find(|e| e.provider == name);
-    let passkey_passwordless = match find_exec("webauthn-authenticator-passwordless") {
-        Some(exec) if exec.mandatory_chain => PasskeyPasswordlessMode::Required,
-        Some(exec) if matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE") => {
-            PasskeyPasswordlessMode::Alternative
+    let x509_required = x509_summary.requires_x509;
+    let x509_enabled = x509_summary.has_active_x509;
+    // When X.509 certificate auth is REQUIRED, passwordless passkey login must
+    // also be disabled so callers cannot bypass the mandatory certificate check.
+    let passkey_passwordless = if x509_required {
+        PasskeyPasswordlessMode::Disabled
+    } else {
+        match find_exec("webauthn-authenticator-passwordless") {
+            Some(exec) if exec.mandatory_chain => PasskeyPasswordlessMode::Required,
+            Some(exec) if matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE") => {
+                PasskeyPasswordlessMode::Alternative
+            }
+            _ => PasskeyPasswordlessMode::Disabled,
         }
-        _ => PasskeyPasswordlessMode::Disabled,
     };
     let password_disabled =
         find_exec("auth-username-password-form").is_some_and(|exec| exec.requirement == "DISABLED");
-    // When passwordless WebAuthn is REQUIRED, password-only sign-in must not
-    // be accepted; when DISABLED, keep password sign-in available so a realm
-    // cannot end up with zero local sign-in methods.
-    let password_enabled = match passkey_passwordless {
-        PasskeyPasswordlessMode::Required => false,
-        PasskeyPasswordlessMode::Alternative => !password_disabled,
-        PasskeyPasswordlessMode::Disabled => true,
+    // When X.509 is REQUIRED or passkey-passwordless is REQUIRED, password-only
+    // sign-in is never accepted. When X.509 is enabled as ALTERNATIVE, password
+    // sign-in is only enabled if a password-only branch without X.509 exists
+    // in the bound flow tree.
+    let password_enabled = if x509_required {
+        false
+    } else if x509_enabled {
+        x509_summary.allows_password_without_x509
+            && passkey_passwordless != PasskeyPasswordlessMode::Required
+    } else {
+        match passkey_passwordless {
+            PasskeyPasswordlessMode::Required => false,
+            PasskeyPasswordlessMode::Alternative => !password_disabled,
+            PasskeyPasswordlessMode::Disabled => true,
+        }
     };
     let identifier_first = password_enabled
         && find_exec("auth-username-form")
@@ -2249,6 +2690,8 @@ pub(crate) async fn browser_login_methods(
         password_enabled,
         passkey_passwordless,
         identifier_first,
+        x509_enabled,
+        x509_required,
     })
 }
 
@@ -2623,5 +3066,229 @@ mod tests {
                 "subflow requirement {sub_req}"
             );
         }
+    }
+
+    #[test]
+    fn summarize_x509_flow_enforces_scope_and_combined_required_rules() {
+        let browser_provider = "auth-x509-client-username-form";
+        let dg_provider = "direct-grant-auth-x509-username";
+
+        // 1. Top-level REQUIRED X.509 + REQUIRED password -> combined_required = true.
+        let top = vec![json!({
+            "id": "root",
+            "alias": "top-combined",
+            "topLevel": true,
+            "authenticationExecutions": [
+                { "id": "e1", "providerId": browser_provider, "requirement": "REQUIRED", "priority": 10 },
+                { "id": "e2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+            ]
+        })];
+        let s = summarize_x509_flow(&top, "top-combined", browser_provider).unwrap();
+        assert!(s.has_combined_required);
+        assert!(!s.allows_password_without_x509);
+        assert!(!s.allows_x509_without_password);
+
+        // 2. REQUIRED subflow combining REQUIRED X.509 + REQUIRED password -> combined_required = true.
+        let req_sub = vec![
+            json!({
+                "id": "root",
+                "alias": "req-sub-combined",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "id": "esub", "authenticatorFlow": true, "flowId": "sub", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+            json!({
+                "id": "sub",
+                "alias": "sub",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e1", "providerId": dg_provider, "requirement": "REQUIRED", "priority": 10 },
+                    { "id": "e2", "providerId": "direct-grant-validate-password", "requirement": "REQUIRED", "priority": 20 }
+                ]
+            }),
+        ];
+        let s = summarize_x509_flow(&req_sub, "req-sub-combined", dg_provider).unwrap();
+        assert!(s.has_combined_required);
+
+        // 3. ALTERNATIVE `forms` subflow combining REQUIRED X.509 + REQUIRED password -> combined_required = true.
+        let alt_forms = vec![
+            json!({
+                "id": "root",
+                "alias": "alt-forms-combined",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "id": "ecookie", "providerId": "auth-cookie", "requirement": "ALTERNATIVE", "priority": 10 },
+                    { "id": "eforms", "authenticatorFlow": true, "flowId": "forms", "requirement": "ALTERNATIVE", "priority": 20 }
+                ]
+            }),
+            json!({
+                "id": "forms",
+                "alias": "forms",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e1", "providerId": browser_provider, "requirement": "REQUIRED", "priority": 10 },
+                    { "id": "e2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+                ]
+            }),
+        ];
+        let s = summarize_x509_flow(&alt_forms, "alt-forms-combined", browser_provider).unwrap();
+        assert!(s.has_combined_required);
+        assert!(!s.allows_password_without_x509);
+
+        // 4. Rule B: ALTERNATIVE subflow with REQUIRED X.509 + ALTERNATIVE password sibling
+        //    (and another alternative) -> password inside that subflow CANNOT run without X.509.
+        let rule_b = vec![
+            json!({
+                "id": "root",
+                "alias": "rule-b",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "id": "esub", "authenticatorFlow": true, "flowId": "sub", "requirement": "ALTERNATIVE", "priority": 10 }
+                ]
+            }),
+            json!({
+                "id": "sub",
+                "alias": "sub",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e1", "providerId": browser_provider, "requirement": "REQUIRED", "priority": 10 },
+                    { "id": "e2", "providerId": "auth-username-password-form", "requirement": "ALTERNATIVE", "priority": 20 },
+                    { "id": "e3", "providerId": "auth-otp-form", "requirement": "ALTERNATIVE", "priority": 30 }
+                ]
+            }),
+        ];
+        let s = summarize_x509_flow(&rule_b, "rule-b", browser_provider).unwrap();
+        assert!(!s.allows_password_without_x509);
+
+        // 5. Valid alternative branches: ALTERNATIVE X.509 subflow (REQUIRED X.509) alongside
+        //    separate ALTERNATIVE password subflow -> both branches cleanly allowed!
+        let split_alts = vec![
+            json!({
+                "id": "root",
+                "alias": "split-alts",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "id": "ex509", "authenticatorFlow": true, "flowId": "x509sub", "requirement": "ALTERNATIVE", "priority": 10 },
+                    { "id": "epwd", "authenticatorFlow": true, "flowId": "pwdsub", "requirement": "ALTERNATIVE", "priority": 20 }
+                ]
+            }),
+            json!({
+                "id": "x509sub",
+                "alias": "x509sub",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e1", "providerId": browser_provider, "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+            json!({
+                "id": "pwdsub",
+                "alias": "pwdsub",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+        ];
+        let s = summarize_x509_flow(&split_alts, "split-alts", browser_provider).unwrap();
+        assert!(!s.has_combined_required);
+        assert!(!s.has_invalid_subflow);
+        assert!(!s.requires_x509);
+        assert!(s.allows_x509_without_password);
+        assert!(s.allows_password_without_x509);
+
+        // 6. Missing active subflow -> fails closed (has_invalid_subflow = true).
+        let missing_sub = vec![json!({
+            "id": "root",
+            "alias": "missing-sub",
+            "topLevel": true,
+            "authenticationExecutions": [
+                { "id": "e1", "authenticatorFlow": true, "flowId": "does-not-exist", "requirement": "REQUIRED", "priority": 10 }
+            ]
+        })];
+        let s = summarize_x509_flow(&missing_sub, "missing-sub", browser_provider).unwrap();
+        assert!(s.has_invalid_subflow);
+        assert!(!s.allows_password_without_x509);
+        assert!(!s.allows_x509_without_password);
+        assert!(
+            validate_x509_flow_combination(&missing_sub, "missing-sub", browser_provider).is_err()
+        );
+
+        // 7. DISABLED missing subflow is ignored cleanly.
+        let disabled_missing = vec![json!({
+            "id": "root",
+            "alias": "disabled-missing",
+            "topLevel": true,
+            "authenticationExecutions": [
+                { "id": "e1", "authenticatorFlow": true, "flowId": "does-not-exist", "requirement": "DISABLED", "priority": 10 },
+                { "id": "e2", "providerId": "auth-username-password-form", "requirement": "REQUIRED", "priority": 20 }
+            ]
+        })];
+        let s =
+            summarize_x509_flow(&disabled_missing, "disabled-missing", browser_provider).unwrap();
+        assert!(!s.has_invalid_subflow);
+        assert!(validate_x509_flow_combination(
+            &disabled_missing,
+            "disabled-missing",
+            browser_provider
+        )
+        .is_ok());
+
+        // 8. Cyclic subflow reference -> fails closed (has_invalid_subflow = true).
+        let cyclic = vec![
+            json!({
+                "id": "root",
+                "alias": "cyclic-flow",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "id": "e1", "authenticatorFlow": true, "flowId": "sub-a", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+            json!({
+                "id": "sub-a",
+                "alias": "sub-a",
+                "topLevel": false,
+                "authenticationExecutions": [
+                    { "id": "e2", "authenticatorFlow": true, "flowId": "root", "requirement": "REQUIRED", "priority": 10 }
+                ]
+            }),
+        ];
+        let s = summarize_x509_flow(&cyclic, "cyclic-flow", dg_provider).unwrap();
+        assert!(s.has_invalid_subflow);
+        assert!(!s.allows_password_without_x509);
+        assert!(validate_x509_flow_combination(&cyclic, "cyclic-flow", dg_provider).is_err());
+
+        // 9. Depth overflow (> MAX_FLOW_DEPTH = 8) -> fails closed (has_invalid_subflow = true).
+        let mut deep_flows = Vec::new();
+        for i in 0..=(MAX_FLOW_DEPTH + 1) {
+            let id = format!("lvl-{i}");
+            let next_id = format!("lvl-{}", i + 1);
+            let execs = if i <= MAX_FLOW_DEPTH {
+                vec![json!({
+                    "id": format!("e-{i}"),
+                    "authenticatorFlow": true,
+                    "flowId": next_id,
+                    "requirement": "REQUIRED",
+                    "priority": 10
+                })]
+            } else {
+                vec![json!({
+                    "id": format!("e-{i}"),
+                    "providerId": dg_provider,
+                    "requirement": "REQUIRED",
+                    "priority": 10
+                })]
+            };
+            deep_flows.push(json!({
+                "id": id,
+                "alias": if i == 0 { "deep-flow".to_string() } else { format!("deep-{i}") },
+                "topLevel": i == 0,
+                "authenticationExecutions": execs,
+            }));
+        }
+        let s = summarize_x509_flow(&deep_flows, "deep-flow", dg_provider).unwrap();
+        assert!(s.has_invalid_subflow);
+        assert!(!s.allows_password_without_x509);
+        assert!(validate_x509_flow_combination(&deep_flows, "deep-flow", dg_provider).is_err());
     }
 }

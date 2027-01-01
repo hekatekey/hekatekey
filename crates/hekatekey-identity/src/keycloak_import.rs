@@ -1902,13 +1902,53 @@ fn plan_client(
                     },
                 }
             }
+            "client-x509" => {
+                let Some(subject_dn) = client
+                    .attribute("x509.subjectdn")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    report.push(
+                        Severity::Skipped,
+                        subject,
+                        "client-x509 client has no x509.subjectdn attribute",
+                    );
+                    return None;
+                };
+                let allow_regex =
+                    client.attribute("x509.allow.regex.pattern.comparison") == Some("true");
+                let issuer_dn = client
+                    .attribute("x509.issuerdn")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let policy = crate::mtls::ClientX509Policy {
+                    subject_dn: subject_dn.to_string(),
+                    allow_regex,
+                    issuer_dn: issuer_dn.clone(),
+                };
+                if let Err(why) = policy.validate() {
+                    report.push(
+                        Severity::Skipped,
+                        subject,
+                        format!("client-x509 configuration is invalid: {why}"),
+                    );
+                    return None;
+                }
+                metadata.token_endpoint_auth_method = Some("tls_client_auth".to_string());
+                metadata.tls_client_auth_subject_dn = Some(subject_dn.to_string());
+                if allow_regex {
+                    metadata.tls_client_auth_subject_dn_regex = Some(true);
+                }
+                metadata.tls_client_auth_issuer_dn = issuer_dn;
+            }
             other => {
                 report.push(
                     Severity::Skipped,
                     subject,
                     format!(
                         "client authenticator `{other}` is not imported (client_secret_jwt needs \
-                         a sealed secret and mTLS a certificate subject: register it in Hekatekey)"
+                         a sealed secret: register it in Hekatekey)"
                     ),
                 );
                 return None;

@@ -29,6 +29,7 @@
 
 pub mod settings;
 pub mod tls;
+pub(crate) mod x509_user;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

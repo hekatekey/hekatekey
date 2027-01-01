@@ -485,6 +485,16 @@ impl SignedIn {
         }
     }
 
+    /// With an X.509 client certificate, now, and the second factor used, if any.
+    pub(crate) fn by_x509(second_factor: Option<&str>, proof: Held) -> Self {
+        SignedIn {
+            auth_time: Utc::now(),
+            amr: crate::mtls::x509_user::amr_for_x509(second_factor),
+            remember_me: false,
+            proof,
+        }
+    }
+
     /// Whether this sign-in used a password.
     fn used_password(&self) -> bool {
         self.amr.iter().any(|method| method == "pwd")

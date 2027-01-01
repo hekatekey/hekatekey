@@ -190,6 +190,37 @@ impl DistinguishedName {
         self.rdns.is_empty()
     }
 
+    /// The text value of the most-specific (last in ASN.1 order) attribute
+    /// matching `oid`.
+    pub fn first_attribute(&self, oid: &str) -> Option<&str> {
+        for rdn in self.rdns.iter().rev() {
+            for ava in rdn {
+                if ava.oid == oid {
+                    if let Some(text) = &ava.text {
+                        return Some(text.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Common Name (`CN`, OID `2.5.4.3`), if present.
+    pub fn common_name(&self) -> Option<&str> {
+        self.first_attribute("2.5.4.3")
+    }
+
+    /// Email address (`emailAddress`, OID `1.2.840.113549.1.9.1`), if present.
+    pub fn email_address(&self) -> Option<&str> {
+        self.first_attribute("1.2.840.113549.1.9.1")
+    }
+
+    /// Canonical lowercase RFC 4514 representation (mirroring Java
+    /// `X500Principal.CANONICAL` for `x509-cert-auth.canonical-dn-enabled`).
+    pub fn canonical_string(&self) -> String {
+        self.to_string().to_lowercase()
+    }
+
     /// `distinguishedNameMatch` — see the module doc comment.
     pub fn matches(&self, other: &DistinguishedName) -> bool {
         self.rdns.len() == other.rdns.len()

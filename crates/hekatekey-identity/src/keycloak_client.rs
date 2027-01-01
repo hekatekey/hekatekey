@@ -35,6 +35,7 @@ const TEXT: &[(&str, &str)] = &[
     ("policyUri", "policy_uri"),
     ("sectorIdentifierUri", "sector_identifier_uri"),
     ("x509.subjectdn", "tls_client_auth_subject_dn"),
+    ("x509.issuerdn", "tls_client_auth_issuer_dn"),
     (
         "ciba.backchannel.token.delivery.mode",
         "backchannel_token_delivery_mode",
@@ -107,6 +108,10 @@ const FLAGS: &[(&str, &str)] = &[
     (
         "tls.client.certificate.bound.access.tokens",
         "tls_client_certificate_bound_access_tokens",
+    ),
+    (
+        "x509.allow.regex.pattern.comparison",
+        "tls_client_auth_subject_dn_regex",
     ),
     (
         "require.pushed.authorization.requests",
@@ -339,11 +344,6 @@ pub fn apply_attributes(
     put(metadata, "jwks_uri", url.map(Value::from));
     put(metadata, "jwks", keys);
 
-    if text(attributes, "x509.allow.regex.pattern.comparison") == Some("true") {
-        return Err(
-            "x509.allow.regex.pattern.comparison: the subject is compared exactly".to_string(),
-        );
-    }
     if text(attributes, CLIENT_CREDENTIALS_REFRESH) == Some("true") {
         return Err(format!(
             "{CLIENT_CREDENTIALS_REFRESH}: a service account gets no refresh token, it asks again"
@@ -468,7 +468,6 @@ mod tests {
     fn what_cannot_be_honoured_is_an_error() {
         for attributes in [
             json!({ "pkce.code.challenge.method": "plain" }),
-            json!({ "x509.allow.regex.pattern.comparison": "true" }),
             json!({ "jwks.string": "not json" }),
             json!({ "token.endpoint.auth.signing.max.exp": "0" }),
             json!({ "token.endpoint.auth.signing.max.exp": "-10" }),
@@ -477,6 +476,39 @@ mod tests {
         ] {
             assert!(apply_attributes(&map(attributes), false, &mut base()).is_err());
         }
+    }
+
+    #[test]
+    fn x509_client_attributes_round_trip() {
+        let attributes = map(json!({
+            "x509.subjectdn": "CN=svc-.*,O=Acme,C=BR",
+            "x509.allow.regex.pattern.comparison": "true",
+            "x509.issuerdn": "CN=Corp CA,O=Acme,C=BR",
+        }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert_eq!(
+            metadata["tls_client_auth_subject_dn"],
+            json!("CN=svc-.*,O=Acme,C=BR")
+        );
+        assert_eq!(metadata["tls_client_auth_subject_dn_regex"], json!(true));
+        assert_eq!(
+            metadata["tls_client_auth_issuer_dn"],
+            json!("CN=Corp CA,O=Acme,C=BR")
+        );
+        let round_trip = attributes_of(&metadata);
+        assert_eq!(
+            round_trip.get("x509.subjectdn"),
+            Some(&json!("CN=svc-.*,O=Acme,C=BR"))
+        );
+        assert_eq!(
+            round_trip.get("x509.allow.regex.pattern.comparison"),
+            Some(&json!("true"))
+        );
+        assert_eq!(
+            round_trip.get("x509.issuerdn"),
+            Some(&json!("CN=Corp CA,O=Acme,C=BR"))
+        );
     }
 
     #[test]
