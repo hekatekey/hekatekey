@@ -204,13 +204,14 @@ pub(crate) async fn delete_client(
         for key in &origin_keys[..in_tx] {
             tx.delete(table, key.clone(), None);
         }
+        if in_tx < origin_keys.len() {
+            // Delete overflow origin pointers before committing the main
+            // transaction so a crash leaves client and policy intact and any
+            // retry cleans up every remaining origin.
+            table.delete_many(&origin_keys[in_tx..]).await?;
+        }
         match table.commit(tx).await {
-            Ok(()) => {
-                if in_tx < origin_keys.len() {
-                    table.delete_many(&origin_keys[in_tx..]).await?;
-                }
-                return Ok(true);
-            }
+            Ok(()) => return Ok(true),
             Err(TxError::Condition(_)) => backoff(attempt).await,
             Err(e) => return Err(e.unexpected("delete OAuth client")),
         }

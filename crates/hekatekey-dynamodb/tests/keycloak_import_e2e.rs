@@ -6,19 +6,23 @@ mod support;
 use std::sync::Arc;
 
 use hekatekey_dynamodb::store::{
-    DynamoGroupStore, DynamoKeycloakImporter, DynamoKeycloakStore, DynamoOAuthClientStore,
-    DynamoOidcStore, DynamoOrganizationStore, DynamoWebAuthnStore,
+    DynamoAdminStore, DynamoGroupStore, DynamoKeycloakImporter, DynamoKeycloakStore,
+    DynamoOAuthClientStore, DynamoOidcStore, DynamoOrganizationStore, DynamoScimStore,
+    DynamoWebAuthnStore,
 };
+use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::client::hash_client_secret;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::keycloak_import::{
     plan_import, ImportOptions, ImportRun, IssuedSecret, NewRealm, PartialRun, RealmExport,
-    TotpSeeds,
+    Replaced, TotpSeeds,
 };
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
 };
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::storage::{OidcStore, StoredClientPolicy};
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_storage_contract::{contract_tests, ImportStores};
@@ -600,6 +604,135 @@ async fn failed_import_into_existing_realm_and_mid_write_failure_roll_back_compl
         .origin_is_registered("https://rollback-mid.example.test")
         .await
         .unwrap());
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn rollback_restores_linked_member_role_and_active_state_and_refuses_overwrite() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(guard.0.clone());
+    let oidc = DynamoOidcStore::new(guard.0.clone());
+    let scim = DynamoScimStore::new(guard.0.clone());
+    let admin = DynamoAdminStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+    let keeper = Arc::new(TotpSeedKeeper::default());
+
+    // Create an org with an active Admin member who has NO SCIM doc yet.
+    let org = orgs.create_organization("Restore Org").await.unwrap();
+    oidc.set_organization_slug(org.org_id, Some("restore-org"))
+        .await
+        .unwrap();
+    let admin_user = orgs
+        .upsert_user(
+            Uuid::now_v7(),
+            Some("ada@restore.test"),
+            Some("Ada Lovelace"),
+        )
+        .await
+        .unwrap();
+    orgs.add_member(
+        org.org_id,
+        admin_user.user_id,
+        Role::Admin,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+
+    // 1. A partial import declaring non-empty `replaced` entries is refused in
+    //    Phase 1 before writing anything.
+    let overwrite_realm = json!({
+        "realm": "restore-org",
+        "enabled": true,
+        "users": [
+            { "username": "new-user", "email": "new@restore.test", "enabled": true }
+        ]
+    });
+    let overwrite_export: RealmExport = serde_json::from_value(overwrite_realm).unwrap();
+    let overwrite_plan = plan_import(&overwrite_export, &ImportOptions::default(), &mut || {
+        "s".to_string()
+    });
+    let mut overwrite_run = ImportRun::new(TotpSeeds::Sealed(keeper.clone()));
+    overwrite_run.partial = Some(PartialRun {
+        org_id: org.org_id,
+        actor: None,
+        limited: false,
+        operator: true,
+        replaced: Replaced {
+            clients: vec!["existing_client".to_string()],
+            ..Replaced::default()
+        },
+    });
+    let overwrite_res = stores
+        .importer
+        .import(&overwrite_plan, &policy, &overwrite_run)
+        .await
+        .unwrap();
+    assert!(overwrite_res.refused);
+    assert!(orgs.get_user_by_email("new@restore.test").await.is_err());
+
+    // 2. Partial import lists the active Admin `ada@restore.test` with
+    //    `enabled: false` (Member role by default) alongside a second user that
+    //    fails mid-write. Rollback must unlink SCIM AND restore `ada` to
+    //    `Role::Admin` + active (unsuspended).
+    let link_and_fail = json!({
+        "realm": "restore-org",
+        "enabled": true,
+        "users": [
+            { "username": "ada", "email": "ada@restore.test", "enabled": false },
+            { "username": "boom", "email": "boom@restore.test", "enabled": true }
+        ]
+    });
+    let link_export: RealmExport = serde_json::from_value(link_and_fail).unwrap();
+    let mut link_plan = plan_import(&link_export, &ImportOptions::default(), &mut || {
+        "s".to_string()
+    });
+    link_plan.users[0].role = Role::Member;
+    link_plan.users[1].first_name = Some("x".repeat(450_000));
+
+    let mut link_run = ImportRun::new(TotpSeeds::Sealed(keeper));
+    link_run.partial = Some(PartialRun {
+        org_id: org.org_id,
+        actor: None,
+        limited: false,
+        operator: true,
+        replaced: Replaced::default(),
+    });
+    let err = stores.importer.import(&link_plan, &policy, &link_run).await;
+    assert!(
+        err.is_err(),
+        "second user mid-write must fail and roll back"
+    );
+
+    let membership = orgs
+        .get_membership(org.org_id, admin_user.user_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        membership.role,
+        Role::Admin,
+        "rollback must restore pre-existing member's Admin role"
+    );
+    let access = admin
+        .access_state(Some(admin_user.user_id), org.org_id)
+        .await
+        .unwrap();
+    assert!(
+        access.membership_suspended_at.is_none(),
+        "rollback must restore pre-existing member's active (unsuspended) state"
+    );
+    let scim_rec = scim
+        .get_user(org.org_id, "default", admin_user.user_id)
+        .await
+        .unwrap()
+        .expect("membership still exists");
+    assert!(
+        scim_rec.provisioned.is_none(),
+        "rollback must remove the newly-created SCIM link"
+    );
 
     guard.cleanup().await;
 }

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::client::hash_client_secret;
@@ -21,6 +22,7 @@ use hekatekey_identity::oauth_client::{
 };
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStore, ScimStoreError, UserWrite};
 use hekatekey_identity::storage::{OidcStore, SettingsScope, SettingsStore};
@@ -32,13 +34,17 @@ use super::admin::DynamoAdminStore;
 use super::credential::DynamoCredentialStore;
 use super::group::DynamoGroupStore;
 use super::keycloak::DynamoKeycloakStore;
+use super::member_key;
 use super::mfa;
 use super::oauth_client::DynamoOAuthClientStore;
 use super::oidc::DynamoOidcStore;
-use super::org::DynamoOrganizationStore;
+use super::org::{membership_from, DynamoOrganizationStore};
+use super::owners;
 use super::scim::DynamoScimStore;
 use super::settings::DynamoSettingsStore;
 use super::webauthn::DynamoWebAuthnStore;
+use crate::item::Item;
+use crate::tx::Expr;
 
 store! {
     /// Keycloak realm creation and import on DynamoDB.
@@ -66,6 +72,15 @@ fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
     mfa_to_store(totp, !user.recovery_code_hashes.is_empty())
 }
 
+/// Snapshot of an existing organization member before SCIM linking, so a
+/// rollback restores both the SCIM link and the prior role / suspension state.
+struct LinkedUserUndo {
+    user_id: Uuid,
+    user_name_key: String,
+    prior_role: Role,
+    prior_suspended_at: Option<DateTime<Utc>>,
+}
+
 /// Tracks every item written during an import call so any mid-import failure
 /// or refusal can roll back completely instead of leaving partial state.
 struct ImportUndo {
@@ -75,7 +90,7 @@ struct ImportUndo {
     created_groups: Vec<Uuid>,
     created_clients: Vec<String>,
     created_users: Vec<Uuid>,
-    linked_users: Vec<(Uuid, String)>,
+    linked_users: Vec<LinkedUserUndo>,
     created_webauthn: Vec<(Uuid, Uuid)>,
     created_mfa: Vec<Uuid>,
 }
@@ -137,8 +152,32 @@ impl ImportUndo {
             };
             record(res);
         }
-        for (user_id, key) in self.linked_users.into_iter().rev() {
-            record(scim.unlink_scim_user(self.org_id, user_id, &key).await);
+        for linked in self.linked_users.into_iter().rev() {
+            record(
+                scim.unlink_scim_user(self.org_id, linked.user_id, &linked.user_name_key)
+                    .await,
+            );
+            let prior_role = linked.prior_role;
+            let prior_suspended_at = linked.prior_suspended_at;
+            let update = |_: &Item| {
+                Ok(match prior_suspended_at {
+                    Some(at) => Expr::new("SET member_role = :role, suspended_at = :at")
+                        .value(":role", prior_role.as_str())
+                        .value(":at", at),
+                    None => Expr::new("SET member_role = :role REMOVE suspended_at")
+                        .value(":role", prior_role.as_str()),
+                })
+            };
+            let next = |now: MemberStanding| MemberStanding {
+                role: prior_role,
+                suspended: prior_suspended_at.is_some(),
+                ..now
+            };
+            record(
+                owners::change_member(table, (self.org_id, linked.user_id), update, next)
+                    .await
+                    .map(|_| ()),
+            );
         }
         for client_id in self.created_clients.into_iter().rev() {
             record(clients.delete(&client_id).await.map(|_| ()));
@@ -270,6 +309,18 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             None
         } else if let Some(partial) = &run.partial {
             orgs.get_organization(partial.org_id).await?;
+            let has_replaced = !partial.replaced.clients.is_empty()
+                || !partial.replaced.saml_clients.is_empty()
+                || !partial.replaced.roles.is_empty()
+                || !partial.replaced.groups.is_empty()
+                || !partial.replaced.users.is_empty()
+                || !partial.replaced.providers.is_empty();
+            if has_replaced {
+                return Ok(refused_finding(
+                    &plan.slug,
+                    "partial import OVERWRITE replacement is not supported by this importer yet",
+                ));
+            }
             Some(partial.org_id)
         } else {
             oidc.organization_by_slug(&plan.slug)
@@ -657,6 +708,36 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     acting_as: Role::Owner,
                     required_actions: Vec::new(),
                 };
+                // Snapshot an existing member's standing before SCIM linking
+                // so a rollback restores their exact prior role and suspension.
+                let prior_member = if !will_create_org {
+                    match user
+                        .email
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                    {
+                        Some(email) => match orgs.get_user_by_email(&email.to_lowercase()).await {
+                            Ok(existing) => match self
+                                .table
+                                .get(member_key(org_id, existing.user_id))
+                                .await?
+                            {
+                                Some(item) => Some((
+                                    existing.user_id,
+                                    membership_from(&item)?.role,
+                                    item.opt_time("suspended_at")?,
+                                )),
+                                None => None,
+                            },
+                            Err(e) if e.is_not_found() => None,
+                            Err(e) => return Err(e),
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 match scim.create_user(org_id, &write).await {
                     Ok(created) => {
                         if created.account_created {
@@ -671,7 +752,23 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     .await?;
                             }
                         } else {
-                            undo.linked_users.push((created.user_id, key));
+                            let (prior_role, prior_suspended_at) = match prior_member {
+                                Some((uid, role, suspended_at)) if uid == created.user_id => {
+                                    (role, suspended_at)
+                                }
+                                _ => {
+                                    return Err(Error::Database(
+                                        "linked existing member without prior standing snapshot"
+                                            .to_string(),
+                                    ));
+                                }
+                            };
+                            undo.linked_users.push(LinkedUserUndo {
+                                user_id: created.user_id,
+                                user_name_key: key,
+                                prior_role,
+                                prior_suspended_at,
+                            });
                             summary.users_linked += 1;
                         }
                     }

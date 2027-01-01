@@ -173,10 +173,10 @@ impl DynamoScimStore {
         let mut tx = Tx::new();
         tx.delete(&self.table, scim_user_key(org_id, user_id), None);
         scim_username_sentinel(&[&org_str, user_name_key]).release(&self.table, &mut tx, &owner);
-        match self.table.commit(tx).await {
-            Ok(()) | Err(TxError::Condition(_)) => Ok(()),
-            Err(e) => Err(e.unexpected("unlink scim user")),
-        }
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("unlink scim user"))
     }
 }
 
