@@ -38,6 +38,7 @@ use hekatekey_identity::keycloak_import::{
     PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
+use hekatekey_identity::keycloak_second_factors::{mfa_to_store, tell_left_out};
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, RoleHolder, ScopeMappings, ServiceAccount,
 };
@@ -64,6 +65,7 @@ use super::broker;
 use super::directory;
 use super::keycloak::{self, ScopeLinks};
 use super::keycloak_tokens::{self, SERVICE_ACCOUNT_SCOPE};
+use super::mfa;
 use super::oauth_client;
 use super::oidc::{self, org_slug_value, redirect_origins_of};
 use super::org::{
@@ -76,6 +78,7 @@ use super::saml;
 use super::saml_key;
 use super::scim::doc_email_lower;
 use super::settings;
+use super::webauthn;
 use super::{
     AUTHZ_SERVERS, BROKER_LINKS, CREDENTIALS, GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS,
     KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA,
@@ -1977,28 +1980,29 @@ async fn write_user(
             }
         }
 
-        if let Some(secret) = &user.totp_secret_base32 {
-            if tx.find(MFA, doc! { "_id": uuid(user_id) }).await?.is_none() {
-                let stored = match seeds {
-                    TotpSeeds::Sealed(keeper) => keeper.seal(user_id, secret)?,
-                    TotpSeeds::AsTheyCame => secret.to_string(),
-                };
-                let at = micros(now());
-                tx.insert_missing(
-                    MFA,
-                    doc! {
-                        "_id": uuid(user_id),
-                        "org_id": uuid(org_id),
-                        "secret_base32": stored,
-                        "confirmed_at": at,
-                        "last_accepted_counter": -1_i64,
-                        "backup_codes": [],
-                    },
-                )
-                .await?;
-                ctx.summary.totp_imported += 1;
-            }
+        let hashes = &user.recovery_code_hashes;
+        let totp = user
+            .totp_secret_base32
+            .as_ref()
+            .map(|secret| secret.as_str());
+        // Only once: what an account that was there lacks may have been used
+        // or removed here.
+        let second_factor = mfa_to_store(totp, !hashes.is_empty())?;
+        if let Some(own) = second_factor.as_ref().filter(|_| created) {
+            let stored = match seeds {
+                TotpSeeds::Sealed(keeper) => keeper.seal(user_id, &own.secret_base32)?,
+                TotpSeeds::AsTheyCame => own.secret_base32.to_string(),
+            };
+            let secret = (stored.as_str(), own.confirmed);
+            let imported = mfa::insert_imported(tx, (org_id, user_id), secret, hashes).await?;
+            ctx.summary.totp_imported += usize::from(imported && own.confirmed);
+            ctx.summary.recovery_codes_imported += usize::from(imported && !hashes.is_empty());
+        } else if second_factor.is_some() && !mfa::is_enrolled(tx, user_id).await? {
+            tell_left_out(&subject, ctx.summary);
         }
+        webauthn::insert_imported(tx, user_id, created, &user.passkeys)
+            .await?
+            .tell(&subject, ctx.summary);
     }
 
     // Membership upsert.

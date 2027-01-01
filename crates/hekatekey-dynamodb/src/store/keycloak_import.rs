@@ -8,10 +8,13 @@ use async_trait::async_trait;
 use hekatekey_core::Error;
 use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::client::hash_client_secret;
+use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, ImportRun, ImportSummary, KeycloakImporter, Severity,
+    Finding, ImportPlan, ImportRun, ImportSummary, KeycloakImporter, PlannedUser, Severity,
+    TotpSeeds,
 };
+use hekatekey_identity::keycloak_second_factors::{mfa_to_store, MfaToStore, PasskeysImported};
 use hekatekey_identity::keycloak_storage::KeycloakRole;
 use hekatekey_identity::oauth_client::{
     validate_metadata, ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
@@ -21,17 +24,21 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStore, UserWrite};
 use hekatekey_identity::storage::{OidcStore, SettingsScope, SettingsStore};
+use hekatekey_identity::webauthn::WebAuthnStore;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::admin::DynamoAdminStore;
+use super::credential::DynamoCredentialStore;
 use super::group::DynamoGroupStore;
 use super::keycloak::DynamoKeycloakStore;
+use super::mfa;
 use super::oauth_client::DynamoOAuthClientStore;
 use super::oidc::DynamoOidcStore;
 use super::org::DynamoOrganizationStore;
 use super::scim::DynamoScimStore;
 use super::settings::DynamoSettingsStore;
+use super::webauthn::DynamoWebAuthnStore;
 
 store! {
     /// Keycloak realm creation and import on DynamoDB.
@@ -47,6 +54,60 @@ fn refused_finding(subject: impl Into<String>, message: impl Into<String>) -> Im
             message: message.into(),
         }],
         ..ImportSummary::default()
+    }
+}
+
+/// What `user` has in the export besides a password and passkeys.
+fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
+    let totp = user
+        .totp_secret_base32
+        .as_ref()
+        .map(|secret| secret.as_str());
+    mfa_to_store(totp, !user.recovery_code_hashes.is_empty())
+}
+
+impl DynamoKeycloakImporter {
+    /// Give the account an import just created the second factors of `user`.
+    async fn second_factors(
+        &self,
+        (org_id, user_id): (Uuid, Uuid),
+        user: &PlannedUser,
+        seeds: &TotpSeeds,
+        summary: &mut ImportSummary,
+    ) -> Result<(), Error> {
+        let subject = format!("user:{}", user.username);
+        let hashes = &user.recovery_code_hashes;
+        match (second_factor_of(user)?, seeds) {
+            (None, _) => {}
+            (Some(own), TotpSeeds::Sealed(keeper)) => {
+                let secret = (keeper.seal(user_id, &own.secret_base32)?, own.confirmed);
+                let ids = (org_id, user_id);
+                let imported = mfa::insert_imported(&self.table, ids, secret, hashes).await?;
+                summary.totp_imported += usize::from(imported && own.confirmed);
+                summary.recovery_codes_imported += usize::from(imported && !hashes.is_empty());
+            }
+            // This store never has a seed that is not sealed.
+            (Some(_), TotpSeeds::AsTheyCame) => summary.findings.push(Finding {
+                severity: Severity::Skipped,
+                subject: subject.clone(),
+                message: "TOTP and recovery codes not imported: there is no key to seal them"
+                    .to_string(),
+            }),
+        }
+        let passkeys = DynamoWebAuthnStore::new(self.table.clone());
+        let mut done = PasskeysImported::default();
+        for passkey in &user.passkeys {
+            match passkeys
+                .create_credential(passkey.for_account(user_id))
+                .await
+            {
+                Ok(_) => done.imported += 1,
+                Err(Error::Validation { .. }) => done.elsewhere += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        done.tell(&subject, summary);
+        Ok(())
     }
 }
 
@@ -72,11 +133,40 @@ impl KeycloakImporter for DynamoKeycloakImporter {
         let groups = DynamoGroupStore::new(self.table.clone());
         let clients = DynamoOAuthClientStore::new(self.table.clone());
         let scim = DynamoScimStore::new(self.table.clone());
+        let credentials = DynamoCredentialStore::new(self.table.clone());
 
         let mut summary = ImportSummary {
             dry_run: run.dry_run,
             ..ImportSummary::default()
         };
+
+        // Nothing here undoes what was written, so what a new realm must have
+        // whole, and what would fail halfway, is looked at first.
+        if let (false, TotpSeeds::Sealed(keeper)) = (run.dry_run, &run.totp_seeds) {
+            for user in &plan.users {
+                if let Some(own) = second_factor_of(user)? {
+                    keeper.seal(Uuid::nil(), &own.secret_base32)?;
+                }
+            }
+        }
+        if run.new_realm.is_some() {
+            let passkeys = DynamoWebAuthnStore::new(self.table.clone());
+            for user in &plan.users {
+                for passkey in &user.passkeys {
+                    let id = &passkey.credential_id;
+                    if passkeys
+                        .get_credential_by_credential_id(id)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(refused_finding(
+                            format!("user:{}", user.username),
+                            "another account has a passkey of this user",
+                        ));
+                    }
+                }
+            }
+        }
 
         // Resolve or create the target organization (realm).
         let org_id = if let Some(new_realm) = &run.new_realm {
@@ -234,6 +324,10 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 }
                 doc.insert("name".into(), Value::Object(name));
             }
+            // A password comes after the second factors: the user never signs in
+            // without them. An account that exists was refused one anyway.
+            let second = second_factor_of(user)?.is_some() || !user.passkeys.is_empty();
+            let held_back = user.password_hash.as_ref().filter(|_| second);
             let write = UserWrite {
                 user_name: user.username.clone(),
                 user_name_key: key,
@@ -242,11 +336,11 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 external_id: None,
                 role: Some(user.role),
                 active: Some(user.enabled),
-                password_hash: user.password_hash.clone(),
+                password_hash: user.password_hash.clone().filter(|_| !second),
                 keep_passwords: 0,
                 account_email: AccountEmail::Set(user.email.clone()),
                 account_display_name: user.display_name.clone(),
-                allow_existing_account: true,
+                allow_existing_account: held_back.is_none(),
                 acting_as: Role::Owner,
                 required_actions: Vec::new(),
             };
@@ -254,6 +348,26 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 Ok(created) => {
                     if created.account_created {
                         summary.users_created += 1;
+                        let ids = (org_id, created.user_id);
+                        let stored = async {
+                            self.second_factors(ids, user, &run.totp_seeds, &mut summary)
+                                .await?;
+                            if let Some(hash) = held_back {
+                                credentials
+                                    .set_password_hash(created.user_id, hash, 0, None)
+                                    .await?;
+                            }
+                            Ok::<_, Error>(())
+                        };
+                        if let Err(e) = stored.await {
+                            if let Err(undo) = scim.delete_user(org_id, created.user_id).await {
+                                tracing::error!(
+                                    user_id = %created.user_id, error = %undo,
+                                    "a user without its credentials was left"
+                                );
+                            }
+                            return Err(e);
+                        }
                     } else {
                         summary.users_linked += 1;
                     }

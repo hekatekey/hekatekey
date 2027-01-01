@@ -196,9 +196,9 @@ async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
     assert_eq!(body["enabled"], false);
 
     let (secret, backup_codes) = enable_mfa(&app, &ada).await;
-    assert_eq!(backup_codes.len(), 10);
+    assert_eq!(backup_codes.len(), 12);
     let (_, body) = call(ada.get(app.url("/auth/mfa"))).await;
-    assert_eq!(body, json!({ "enabled": true, "backupCodesRemaining": 10 }));
+    assert_eq!(body, json!({ "enabled": true, "backupCodesRemaining": 12 }));
 
     // Enrolling again over an active setup is refused.
     let (status, _) = call(
@@ -284,7 +284,7 @@ async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
     .await;
     assert_eq!(status, 200, "{me}");
     let (_, body) = call(ada.get(app.url("/auth/mfa"))).await;
-    assert_eq!(body["backupCodesRemaining"], 9);
+    assert_eq!(body["backupCodesRemaining"], 11);
 
     // Regenerating needs a second factor (password alone is refused), and replaces the whole set.
     let (status, _) = call(ada.post(app.url("/auth/mfa/backup-codes")).json(&json!({}))).await;
@@ -304,7 +304,7 @@ async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
     )
     .await;
     assert_eq!(status, 200, "{fresh}");
-    assert_eq!(fresh["backupCodes"].as_array().unwrap().len(), 10);
+    assert_eq!(fresh["backupCodes"].as_array().unwrap().len(), 12);
     let third = browser();
     let (_, challenge) = call(
         third

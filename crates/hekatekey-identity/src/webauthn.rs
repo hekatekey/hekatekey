@@ -1113,10 +1113,19 @@ pub struct WebAuthnCredential {
     pub sign_count: u32,
     pub transports: Vec<String>,
     pub label: String,
+    /// Whether it signs in without a password. Every one registered here does;
+    /// a security key that was only a second factor elsewhere does not.
+    pub passwordless: bool,
     pub backup_eligible: bool,
     pub backup_state: bool,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// Whether `handle`, the `userHandle` of an assertion, is of `account_id`: its
+/// 16 bytes, as registered here, or its text, as Keycloak registers them.
+pub fn is_handle_of(handle: &[u8], account_id: Uuid) -> bool {
+    handle == account_id.as_bytes() || handle == account_id.to_string().as_bytes()
 }
 
 /// Input to [`WebAuthnStore::create_credential`].
@@ -1129,6 +1138,9 @@ pub struct NewWebAuthnCredential {
     pub sign_count: u32,
     pub transports: Vec<String>,
     pub label: String,
+    /// Whether it signs in without a password. Every one registered here does;
+    /// a security key that was only a second factor elsewhere does not.
+    pub passwordless: bool,
     pub backup_eligible: bool,
     pub backup_state: bool,
 }
@@ -1809,6 +1821,7 @@ mod tests {
             sign_count: reg.sign_count,
             transports: reg.transports.clone(),
             label: "Test key".into(),
+            passwordless: true,
             backup_eligible: reg.backup_eligible,
             backup_state: reg.backup_state,
             created_at: Utc::now(),

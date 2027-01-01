@@ -38,6 +38,7 @@ fn passkey(account_id: Uuid, credential_id: &[u8]) -> NewWebAuthnCredential {
         sign_count: 0,
         transports: vec!["internal".into(), "hybrid".into()],
         label: "Laptop".into(),
+        passwordless: true,
         backup_eligible: true,
         backup_state: false,
     }

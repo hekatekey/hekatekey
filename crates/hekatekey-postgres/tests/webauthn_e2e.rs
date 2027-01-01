@@ -123,6 +123,7 @@ async fn credential_crud_uniqueness_and_account_isolation() {
             sign_count: 0,
             transports: vec!["internal".into(), "hybrid".into()],
             label: "MacBook Pro".into(),
+            passwordless: true,
             backup_eligible: true,
             backup_state: true,
         })
@@ -147,6 +148,7 @@ async fn credential_crud_uniqueness_and_account_isolation() {
             sign_count: 0,
             transports: vec![],
             label: "Stolen".into(),
+            passwordless: true,
             backup_eligible: false,
             backup_state: false,
         })
@@ -317,6 +319,7 @@ async fn atomic_sign_count_prevents_rollback_and_concurrent_reuse() {
             sign_count: 0,
             transports: vec!["usb".into()],
             label: "YubiKey".into(),
+            passwordless: true,
             backup_eligible: false,
             backup_state: false,
         })
@@ -479,6 +482,7 @@ async fn full_virtual_authenticator_ceremony_with_postgres_store() {
             sign_count: verified_reg.sign_count,
             transports: verified_reg.transports,
             label: "Touch ID".into(),
+            passwordless: true,
             backup_eligible: verified_reg.backup_eligible,
             backup_state: verified_reg.backup_state,
         })

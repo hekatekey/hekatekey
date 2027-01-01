@@ -266,6 +266,8 @@ struct Reader<'a> {
     /// Count of existing non-replaced organizations in the realm.
     known_org_count: usize,
     provider_aliases: BTreeMap<String, String>,
+    /// The credential ids of the passkeys of its users.
+    passkeys: BTreeSet<Vec<u8>>,
 }
 
 /// Read what `body`, the representation of a new realm, holds. Its own
@@ -366,6 +368,7 @@ impl<'a> Reader<'a> {
             known_org_names: BTreeSet::new(),
             known_org_count: 0,
             provider_aliases: BTreeMap::new(),
+            passkeys: BTreeSet::new(),
         }
     }
 }

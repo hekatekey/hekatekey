@@ -28,7 +28,7 @@ use hekatekey_identity::oidc::{amr_for, amr_for_passkey};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::otp_channel::OtpPurpose;
 use hekatekey_identity::webauthn::{
-    build_authentication_options, generate_challenge, verify_authentication,
+    build_authentication_options, generate_challenge, is_handle_of, verify_authentication,
     AuthenticationResponse, WebAuthnChallengeKind, WebAuthnError,
 };
 use serde_json::{json, Value};
@@ -40,6 +40,7 @@ use super::params::Params;
 use crate::auth::evidence::Evidence;
 use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::mfa_routes;
 use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
 use crate::ldap::sign_in::{self, Checked, Verified};
@@ -1043,12 +1044,15 @@ async fn login_passkey(
     else {
         return Ok(Outcome::Refused("login.error.credentials"));
     };
+    if !credential.passwordless {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    }
     let user_handle = Some(field("user-handle").trim().to_string()).filter(|raw| !raw.is_empty());
     if let Some(handle_b64) = user_handle.as_deref() {
         let Ok(handle_bytes) = URL_SAFE_NO_PAD.decode(handle_b64) else {
             return Ok(Outcome::Refused("login.error.credentials"));
         };
-        if handle_bytes != credential.account_id.as_bytes() {
+        if !is_handle_of(&handle_bytes, credential.account_id) {
             return Ok(Outcome::Refused("login.error.credentials"));
         }
     }
@@ -1861,6 +1865,11 @@ pub async fn mfa_page(
         Ok(enabled) => enabled,
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     };
+    let has_passkeys = webauthn.is_some();
+    let code = match mfa_routes::accepts_code(&state, user_id, has_passkeys).await {
+        Ok(accepted) => accepted,
+        Err(e) => return e.into_response(),
+    };
     let locale = locale_of(&headers, &interaction);
     let strings = i18n::strings(locale, &[]);
     let mfa_org = state
@@ -1925,6 +1934,7 @@ pub async fn mfa_page(
             json!({
                 "webauthn": webauthn,
                 "totp": totp,
+                "code": code,
                 "otp_mfa_channels": otp_mfa_channels,
                 "otp_mfa_pending": otp_mfa_pending,
                 "urls": {

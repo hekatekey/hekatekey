@@ -1,8 +1,12 @@
 //! What an import leaves for the tokens of a realm: client scopes, protocol
-//! mappers, the full scope and the role scope mappings.
+//! mappers, the full scope and the role scope mappings; and the second factors
+//! of its users.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use hekatekey_identity::keycloak_contents::NewScope;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, ImportRun, ImportSummary, NewRealm,
@@ -11,9 +15,12 @@ use hekatekey_identity::keycloak_import::{
 use hekatekey_identity::keycloak_storage::{MapperContainer, RoleName, TokenConfiguration};
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
+use hekatekey_identity::webauthn::{encode_cose_public_key, CosePublicKey};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::login_hardening::recovery_secret;
 use crate::ImportStores;
 
 fn mapper(name: &str) -> Value {
@@ -412,4 +419,126 @@ pub async fn a_client_put_in_a_realm_is_restricted_as_it_was(stores: &ImportStor
     for name in ["web", "added"] {
         assert_eq!(tokens_of(stores, org_id, name).await, expected, "{name}");
     }
+}
+
+fn sealed() -> ImportRun {
+    let seeds = TotpSeedKeeper::default();
+    seeds.install_key(&[7; 32]);
+    ImportRun::new(TotpSeeds::Sealed(Arc::new(seeds)))
+}
+
+fn passkey(id: &[u8]) -> Value {
+    let key = encode_cose_public_key(&CosePublicKey::Es256 {
+        x: [1; 32],
+        y: [2; 32],
+    });
+    json!({
+        "type": "webauthn", "userLabel": "Phone", "secretData": "{}",
+        "credentialData": json!({
+            "credentialId": STANDARD.encode(id), "counter": 5, "transports": ["usb"],
+            "credentialPublicKey": URL_SAFE_NO_PAD.encode(key),
+        }).to_string(),
+    })
+}
+
+fn recovery_codes(codes: &[&str]) -> Value {
+    json!({ "type": "recovery-authn-codes", "secretData": recovery_secret(codes),
+            "credentialData": json!({ "algorithm": "SHA-512" }).to_string() })
+}
+
+fn person(id: Uuid, name: &str, credentials: Value) -> Value {
+    json!({ "id": id, "username": name, "enabled": true, "credentials": credentials })
+}
+
+/// `ada` has a passkey and codes, `bob` codes alone, `eve` the passkey of `ada`.
+fn people(ada: Uuid, bob: Uuid, eve: Uuid) -> Value {
+    let codes = || recovery_codes(&["ABCDEFGH1234", "ZZZZYYYY9999"]);
+    let mut passwordless = passkey(b"two");
+    passwordless["type"] = json!("webauthn-passwordless");
+    json!({ "realm": "people", "enabled": true, "users": [
+        person(ada, "ada", json!([passkey(b"one"), codes()])),
+        person(bob, "bob", json!([codes()])),
+        person(eve, "eve", json!([passkey(b"one"), passwordless])),
+    ] })
+}
+
+pub async fn second_factors_come_with_their_user(stores: &ImportStores) {
+    let (ada, bob, eve) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let plan = plan_of(&people(ada, bob, eve));
+    let summary = import(stores, &plan, &sealed()).await;
+    assert_eq!((summary.users_created, summary.passkeys_imported), (3, 2));
+    assert_eq!(
+        (summary.recovery_codes_imported, summary.totp_imported),
+        (1, 0)
+    );
+    assert!(told(&summary, "user:eve")[0].contains("another account"));
+
+    // An account may have got an id other than the one of the export.
+    let webauthn = &stores.webauthn;
+    let one = webauthn.get_credential_by_credential_id(b"one").await;
+    let one = one.unwrap().unwrap();
+    assert_eq!((one.sign_count, &*one.label), (5, "Phone"));
+    assert!(!one.passwordless, "it was a second factor");
+    assert_eq!(one.transports, ["usb"]);
+    let two = webauthn.get_credential_by_credential_id(b"two").await;
+    let two = two.unwrap().unwrap();
+    assert!(two.passwordless);
+    assert_ne!(two.account_id, one.account_id);
+    let mfa = &stores.mfa;
+    let ada = one.account_id;
+    assert!(!mfa.is_totp_enabled(ada).await.unwrap());
+    assert_eq!(mfa.count_unused_backup_codes(ada).await.unwrap(), 2);
+    assert!(mfa
+        .consume_backup_code(ada, "ABCD-EFGH-1234")
+        .await
+        .unwrap());
+    assert_eq!(mfa.count_unused_backup_codes(bob).await.unwrap(), 0);
+}
+
+pub async fn second_factors_do_not_come_back(stores: &ImportStores) {
+    let (ada, bob) = (Uuid::new_v4(), Uuid::new_v4());
+    let secret = "a secret of twenty b";
+    let otp = json!({
+        "type": "otp", "secretData": json!({ "value": secret }).to_string(),
+        "credentialData": json!({ "subType": "totp" }).to_string(),
+    });
+    let codes = || recovery_codes(&["ABCDEFGH1234", "ZZZZYYYY9999"]);
+    let plan = plan_of(&json!({ "realm": "again", "enabled": true, "users": [
+        person(ada, "ada", json!([passkey(b"one"), codes()])),
+        person(bob, "bob", json!([otp, codes()])),
+    ] }));
+    let first = import(stores, &plan, &sealed()).await;
+    assert_eq!((first.passkeys_imported, first.totp_imported), (1, 1));
+    assert_eq!(first.recovery_codes_imported, 2);
+    let (mfa, webauthn) = (&stores.mfa, &stores.webauthn);
+    // What is still there is no news.
+    let same = import(stores, &plan, &sealed()).await;
+    assert!(told(&same, "user:ada").is_empty() && told(&same, "user:bob").is_empty());
+
+    // Her only passkey goes, and a code; he turns TOTP off, after a code.
+    for user in [ada, bob] {
+        assert!(mfa
+            .consume_backup_code(user, "ABCD-EFGH-1234")
+            .await
+            .unwrap());
+    }
+    let own = webauthn.list_credentials_for_account(ada).await.unwrap();
+    assert!(webauthn.delete_credential(ada, own[0].id).await.unwrap());
+    mfa.disable_totp(bob).await.unwrap();
+
+    let again = import(stores, &plan, &sealed()).await;
+    assert_eq!((again.passkeys_imported, again.totp_imported), (0, 0));
+    assert_eq!(again.recovery_codes_imported, 0);
+    for user in ["user:ada", "user:bob"] {
+        assert!(told(&again, user)[0].contains("only an account the import creates"));
+    }
+    let own = webauthn.list_credentials_for_account(ada).await.unwrap();
+    assert!(own.is_empty());
+    assert_eq!(mfa.count_unused_backup_codes(ada).await.unwrap(), 1);
+    assert!(!mfa
+        .consume_backup_code(ada, "ABCD-EFGH-1234")
+        .await
+        .unwrap());
+    assert!(!mfa.is_totp_enabled(bob).await.unwrap());
+    assert_eq!(mfa.count_unused_backup_codes(bob).await.unwrap(), 0);
 }

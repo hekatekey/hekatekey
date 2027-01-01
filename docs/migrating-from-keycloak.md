@@ -2,8 +2,8 @@
 
 `hekatekey import-keycloak` moves Keycloak realms into Hekatekey, each into an
 organization: realm settings, clients, users with their **existing password
-hashes** (nobody resets a password), TOTP devices, realm and client roles, and
-groups. It runs in one database transaction for each realm, can be rehearsed with
+hashes** (nobody resets a password), TOTP devices, passkeys and recovery codes,
+realm and client roles, and groups. It runs in one database transaction for each realm, can be rehearsed with
 `--dry-run`, and can be re-run as often as needed while both systems run side
 by side.
 
@@ -119,6 +119,8 @@ errors, nothing was written), `1` any other failure.
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
 | `password` credential: `pbkdf2` (SHA-1), `pbkdf2-sha256`, `pbkdf2-sha512`, `argon2` | The same hash as a PHC string (`$pbkdf2-sha256$i=27500$…`, `$argon2id$v=19$m=7168,t=5,p=1$…`), verified in constant time and **rehashed to Hekatekey's Argon2id at the first successful sign-in**. |
 | `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. Sealed as `--unseal-passphrase-file` says. |
+| `webauthn` and `webauthn-passwordless` credentials (ES256, EdDSA, RS256) | Passkeys with the same id, public key, counter, transports and label; a `webauthn` one stays a second factor, and a `webauthn-passwordless` one also signs in without a password. **They work only if the RP id is the one of Keycloak**: see [Passkeys and recovery codes](#passkeys-and-recovery-codes). |
+| `recovery-authn-codes` credential | The unused codes, as the SHA-512 hashes Keycloak has, for a user who also has a TOTP device or a passkey. Each works once, in any order. |
 | Client `name`, `description`, `rootUrl`, `baseUrl`, `adminUrl`, other attributes | Kept as they are, shown by the Admin REST API. |
 | Realm roles, client roles, composites | `hekatekey_keycloak_roles`, with their attributes, and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
 | Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
@@ -138,7 +140,8 @@ platform operator and a realm that does not exist yet. It differs from
   actions and temporary passwords, client policies, `sslRequired: all`, a
   one-time code or passkey policy stricter than the one in force, `notBefore` of
   a client, default groups, user federation, consents, and credentials other
-  than a password and one TOTP device. (Identity provider mappers, SAML mappers,
+  than a password, one TOTP device, passkeys and one set of recovery codes.
+  (Identity provider mappers, SAML mappers,
   Authorization Services, organizations, and custom authentication flows can be
   managed directly through their dedicated Admin REST API endpoints.)
 - A protocol mapper is one its own endpoint would take: a type without effect
@@ -197,6 +200,28 @@ mappings, and their service accounts, and with
 are no users in it. `POST /admin/realms` takes it back, unless the realm has a
 directory: add that at `/components`, with its password. A client whose secret
 is masked gets a new one.
+
+## Passkeys and recovery codes
+
+An authenticator answers only to the RP id a passkey was made for. In Keycloak
+that is the realm's `webAuthnPolicyRpId`, or the host name of the server when it
+is empty. Set the same one in Hekatekey (`webauthn.rpId`) before the users move:
+with another, the passkeys are there and no browser offers them.
+
+- Hekatekey has no per-realm RP id. Realms of Keycloak with different ones
+  cannot all keep their passkeys in one deployment.
+- A user gets the second factors of the export only with the import that creates
+  the account. A code that was used, a passkey that was removed and a TOTP
+  device that was turned off do not come back when the export is imported again.
+  One that was added in Keycloak after the first import does not come either:
+  the import reports it, and the user registers it here.
+- Signing in without a password needs the account to have the user id it had in
+  Keycloak, which the authenticator keeps. An import gives it, unless another
+  account has that id; `POST /users` gives a new id, as Keycloak does, and the
+  passkey is then a second factor only.
+- A user whose second factor is a passkey can type an imported recovery code
+  instead of it. New codes are made with `POST /auth/mfa/backup-codes`, which
+  needs an authenticator app, and replace the imported ones.
 
 ## Client ids
 
@@ -257,8 +282,9 @@ import rows of the
 - Passwords of users of a federation provider that is not imported
   (Kerberos, custom ones), password hashes with an
   unsupported algorithm or [beyond the limits](#passwords) (the user
-  resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
-  and other credential types.
+  resets), HOTP and non-default TOTP devices (the user enrolls again), passkeys
+  with another algorithm or that another account has, recovery codes of a user
+  with neither a TOTP device nor a passkey, and other credential types.
 
 A user without an email, or with one that cannot be used, is imported: the
 account belongs to this organization only and signs in by username. A later
@@ -408,7 +434,7 @@ slug and the `hekatekey_keycloak_*` tables and updated in place, with nothing
 duplicated. A re-run never undoes a password changed (or rehashed at sign-in)
 in Hekatekey since the last import: the import remembers a fingerprint of the
 hash it wrote and replaces only a credential still equal to it. An existing
-TOTP enrollment is kept, and an account a platform operator disabled stays so.
+TOTP enrollment is kept, second factors come only with a new account, and an account a platform operator disabled stays so.
 Masked secrets are not regenerated on a re-run.
 
 Who signs in does not wait for an import, however long it takes: until it ends

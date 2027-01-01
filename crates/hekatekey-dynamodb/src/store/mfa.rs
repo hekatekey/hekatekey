@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_second_factors::mfa_to_store;
 use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
@@ -45,6 +46,33 @@ fn invalid(message: &str) -> Error {
     Error::Validation {
         field: "mfa".to_string(),
         message: message.to_string(),
+    }
+}
+
+/// Store the second factor `user_id` had on another server, whose secret is
+/// `sealed`. Returns whether they had none here.
+pub(super) async fn insert_imported(
+    table: &Table,
+    (org_id, user_id): (Uuid, Uuid),
+    (sealed, confirmed): (String, bool),
+    backup_code_hashes: &[String],
+) -> Result<bool, Error> {
+    let own = Item::new(mfa_key(user_id), "mfa")
+        .with("org_id", org_id)
+        .with_opt("confirmed_at", confirmed.then(now))
+        .with("secret_base32", sealed);
+    let mut tx = Tx::new();
+    tx.check(table, user_key(user_id), Expr::exists());
+    tx.check(table, org_key(org_id), Expr::live());
+    let put = tx.put(table, own, Some(Expr::absent()));
+    if !backup_code_hashes.is_empty() {
+        let codes = Item::new(codes_key(user_id), "mfa_codes");
+        tx.put(table, codes.with("code_hashes", backup_code_hashes), None);
+    }
+    match table.commit(tx).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.failed_at(put) => Ok(false),
+        Err(e) => Err(e.unexpected("the user or organization does not exist")),
     }
 }
 
@@ -328,5 +356,39 @@ impl MfaStore for DynamoMfaStore {
             Some(item) => item.strings("code_hashes")?.len() as u32,
             None => 0,
         })
+    }
+
+    async fn import_second_factor(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        totp_secret_base32: Option<&str>,
+        backup_code_hashes: &[String],
+    ) -> Result<bool, Error> {
+        let own = mfa_to_store(totp_secret_base32, !backup_code_hashes.is_empty())?;
+        let Some(own) = own else {
+            return Ok(false);
+        };
+        let secret = (self.seeds.seal(user_id, &own.secret_base32)?, own.confirmed);
+        insert_imported(&self.table, (org_id, user_id), secret, backup_code_hashes).await
+    }
+
+    async fn delete_backup_codes(&self, user_id: Uuid) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            if self.count_unused_backup_codes(user_id).await? == 0 {
+                return Ok(false);
+            }
+            let mut tx = Tx::new();
+            let there = Expr::new("attribute_exists(pk)");
+            tx.delete(&self.table, codes_key(user_id), Some(there));
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("delete backup codes")),
+            }
+        }
+        Err(lost_race("backup codes"))
     }
 }

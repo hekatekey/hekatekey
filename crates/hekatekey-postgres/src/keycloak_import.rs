@@ -37,6 +37,7 @@ use hekatekey_identity::keycloak_import::{
     PlannedClient, PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
+use hekatekey_identity::keycloak_second_factors::{mfa_to_store, tell_left_out};
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, ScopeMappings, ServiceAccount,
 };
@@ -72,6 +73,7 @@ use crate::keycloak_scope_mapping_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
+use crate::mfa_store;
 use crate::oidc_store::put_client_policy;
 use crate::owners;
 use crate::password_reset_store::end_links_to_other_addresses;
@@ -79,6 +81,7 @@ use crate::required_action_store::{demand, write_realm_actions};
 use crate::saml_store::{self, insert_service_provider, replace_service_provider, set_realm_key};
 use crate::session_store::NEXT_EVENT;
 use crate::settings_store::put_in;
+use crate::webauthn_store;
 
 /// Hekatekey's membership roles, realm roles of every realm already.
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
@@ -1542,24 +1545,34 @@ async fn write_user(
                 summary.passwords_kept += 1;
             }
         }
-        if let Some(secret) = &user.totp_secret_base32 {
+        let hashes = &user.recovery_code_hashes;
+        let totp = user
+            .totp_secret_base32
+            .as_ref()
+            .map(|secret| secret.as_str());
+        // Only once: what an account that was there lacks may have been used
+        // or removed here.
+        let second_factor = mfa_to_store(totp, !hashes.is_empty())?;
+        if let Some(own) = second_factor.as_ref().filter(|_| created) {
             let stored = match seeds {
-                TotpSeeds::Sealed(seeds) => seeds.seal(user_id, secret)?,
-                TotpSeeds::AsTheyCame => secret.to_string(),
+                TotpSeeds::Sealed(seeds) => seeds.seal(user_id, &own.secret_base32)?,
+                TotpSeeds::AsTheyCame => own.secret_base32.to_string(),
             };
-            let inserted = sqlx::query(
-                "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
-                 VALUES ($1, $2, $3, now()) ON CONFLICT (user_id) DO NOTHING",
-            )
-            .bind(user_id)
-            .bind(org_id)
-            .bind(stored)
-            .execute(&mut **tx)
+            let secret = (stored.as_str(), own.confirmed);
+            let imported = mfa_store::insert_imported(tx, (org_id, user_id), secret, hashes)
+                .await
+                .map_err(db_err)?;
+            summary.totp_imported += usize::from(imported && own.confirmed);
+            summary.recovery_codes_imported += usize::from(imported && !hashes.is_empty());
+        } else if second_factor.is_some()
+            && !mfa_store::is_enrolled(tx, user_id).await.map_err(db_err)?
+        {
+            tell_left_out(&subject, summary);
+        }
+        webauthn_store::insert_imported(tx, user_id, created, &user.passkeys)
             .await
             .map_err(db_err)?
-            .rows_affected();
-            summary.totp_imported += inserted as usize;
-        }
+            .tell(&subject, summary);
     }
 
     let (joined, suspended): (bool, bool) = sqlx::query_as(

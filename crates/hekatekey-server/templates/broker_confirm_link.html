@@ -15,10 +15,10 @@
     <label class="ws-label" for="password">{{ t["broker.confirm_link.password"] }}</label>
     <input class="ws-input" id="password" name="password" type="password" autocomplete="current-password" required autofocus>
   </div>
-  {% if broker.requires_totp %}
+  {% if broker.requires_totp or broker.accepts_code %}
   <div class="ws-field">
     <label class="ws-label" for="code">{{ t["broker.confirm_link.mfa_code"] }}</label>
-    <input class="ws-input ws-input-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code"{% if not broker.webauthn %} required{% endif %}>
+    <input class="ws-input ws-input-code" id="code" name="code" type="text"{% if broker.requires_totp %} inputmode="numeric" autocomplete="one-time-code"{% else %} autocomplete="off"{% endif %}{% if not broker.webauthn %} required{% endif %}>
   </div>
   {% endif %}
   {% if broker.webauthn %}

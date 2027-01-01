@@ -1,7 +1,11 @@
 //! See the crate documentation.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use chrono::{Duration, TimeZone, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
+use hekatekey_identity::keycloak_import::CredentialExport;
+use hekatekey_identity::keycloak_second_factors::recovery_codes_from_keycloak;
 use hekatekey_identity::lockout::{
     is_locked, Cleared, FailedFactor, GrowthStrategy, LockoutGrowth, LockoutKey, LockoutPolicy,
 };
@@ -11,6 +15,7 @@ use hekatekey_identity::mfa_challenge::{
 };
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy};
 use serde_json::json;
+use sha2::{Digest, Sha512};
 use uuid::Uuid;
 
 use crate::Stores;
@@ -523,4 +528,86 @@ pub async fn unused_backup_codes_are_counted(stores: &Stores) {
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 2);
     mfa.disable_totp(user_id).await.unwrap();
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 0);
+}
+
+/// Keycloak's recovery codes `codes`, as they are stored.
+pub(crate) fn recovery_code_hashes(codes: &[&str]) -> Vec<String> {
+    recovery_codes_from_keycloak(&CredentialExport {
+        secret_data: Some(recovery_secret(codes)),
+        ..CredentialExport::default()
+    })
+    .unwrap()
+}
+
+/// The `secretData` Keycloak has for `codes`.
+pub(crate) fn recovery_secret(codes: &[&str]) -> String {
+    let codes: Vec<_> = codes
+        .iter()
+        .map(|code| STANDARD.encode(Sha512::digest(code.as_bytes())))
+        .map(|hash| json!({ "encodedHashedValue": hash }))
+        .collect();
+    json!({ "codes": codes }).to_string()
+}
+
+pub async fn a_second_factor_of_another_server_is_stored_once(stores: &Stores) {
+    let (ada, org_id) = user_in_org(stores, "imported@acme.test").await;
+    let mfa = stores.mfa.clone();
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let hashes = recovery_code_hashes(&["ABCDEFGH1234", "ZZZZYYYY9999"]);
+    let import = |user, totp, hashes| mfa.import_second_factor(org_id, user, totp, hashes);
+
+    assert!(!import(ada, None, &[]).await.unwrap());
+    assert!(import(Uuid::now_v7(), Some(secret), &hashes).await.is_err());
+    assert!(import(ada, Some(secret), &hashes).await.unwrap());
+    assert!(mfa.is_totp_enabled(ada).await.unwrap());
+    let code = generate_current_totp_code(secret, Utc::now()).unwrap();
+    assert!(mfa.verify_totp_code(ada, &code).await.unwrap());
+    assert!(!mfa.verify_totp_code(ada, &code).await.unwrap());
+    assert!(!mfa
+        .consume_backup_code(ada, "ABCD-EFGH-1235")
+        .await
+        .unwrap());
+    assert!(mfa
+        .consume_backup_code(ada, "ABCD-EFGH-1234")
+        .await
+        .unwrap());
+    assert!(!mfa
+        .consume_backup_code(ada, "ABCD-EFGH-1234")
+        .await
+        .unwrap());
+
+    // Again: the used code does not come back.
+    assert!(!import(ada, Some(secret), &hashes).await.unwrap());
+    assert_eq!(mfa.count_unused_backup_codes(ada).await.unwrap(), 1);
+
+    assert!(mfa.delete_backup_codes(ada).await.unwrap());
+    assert!(!mfa.delete_backup_codes(ada).await.unwrap());
+    assert!(!mfa
+        .consume_backup_code(ada, "ZZZZ-YYYY-9999")
+        .await
+        .unwrap());
+    assert!(mfa.is_totp_enabled(ada).await.unwrap());
+}
+
+pub async fn recovery_codes_without_totp_outlive_enrolling_one(stores: &Stores) {
+    let (bob, org_id) = user_in_org(stores, "codes-only@acme.test").await;
+    let mfa = stores.mfa.clone();
+    let hashes = recovery_code_hashes(&["ABCDEFGH1234", "ZZZZYYYY9999"]);
+    let imported = mfa.import_second_factor(org_id, bob, None, &hashes).await;
+    assert!(imported.unwrap());
+    assert!(!mfa.is_totp_enabled(bob).await.unwrap());
+    assert!(mfa
+        .consume_backup_code(bob, "ABCD-EFGH-1234")
+        .await
+        .unwrap());
+
+    let enrollment = mfa.enroll_totp(org_id, bob).await.unwrap();
+    assert_eq!(mfa.count_unused_backup_codes(bob).await.unwrap(), 1);
+    let code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
+    mfa.confirm_totp_enrollment(bob, &code).await.unwrap();
+    assert!(mfa.is_totp_enabled(bob).await.unwrap());
+    assert!(mfa
+        .consume_backup_code(bob, "ZZZZ-YYYY-9999")
+        .await
+        .unwrap());
 }

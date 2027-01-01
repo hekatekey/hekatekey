@@ -117,6 +117,8 @@ async fn open_keycloak_import() -> Option<(ImportStores, TestDb)> {
     let stores = ImportStores {
         importer: storage.keycloak_importer.expect("PostgreSQL has one"),
         keycloak: storage.keycloak.expect("PostgreSQL has it"),
+        mfa: storage.mfa,
+        webauthn: storage.webauthn,
     };
     Some((stores, db))
 }

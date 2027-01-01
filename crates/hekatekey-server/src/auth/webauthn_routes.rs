@@ -34,10 +34,10 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oidc::{acr_for, amr_for_passkey};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::webauthn::{
-    build_authentication_options, build_registration_options, generate_challenge, normalize_label,
-    parse_client_data_json, verify_authentication, verify_registration, AuthenticationResponse,
-    NewWebAuthnCredential, RegistrationResponse, RelyingParty, WebAuthnChallenge,
-    WebAuthnChallengeKind, WebAuthnCredential, WebAuthnError,
+    build_authentication_options, build_registration_options, generate_challenge, is_handle_of,
+    normalize_label, parse_client_data_json, verify_authentication, verify_registration,
+    AuthenticationResponse, NewWebAuthnCredential, RegistrationResponse, RelyingParty,
+    WebAuthnChallenge, WebAuthnChallengeKind, WebAuthnCredential, WebAuthnError,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -428,6 +428,7 @@ pub async fn register_passkey_finish(
             sign_count: verified.sign_count,
             transports: verified.transports.clone(),
             label,
+            passwordless: true,
             backup_eligible: verified.backup_eligible,
             backup_state: verified.backup_state,
         })
@@ -676,6 +677,10 @@ pub async fn login_passkey_finish(
         return Err(unauthorized("invalid passkey assertion"));
     };
 
+    if !credential.passwordless {
+        return Err(unauthorized("invalid passkey assertion"));
+    }
+
     if let Some(expected_account) = challenge.account_id {
         if credential.account_id != expected_account {
             return Err(unauthorized("invalid passkey assertion"));
@@ -685,7 +690,7 @@ pub async fn login_passkey_finish(
         let Ok(handle_bytes) = URL_SAFE_NO_PAD.decode(handle_b64.trim()) else {
             return Err(unauthorized("invalid passkey assertion"));
         };
-        if handle_bytes != credential.account_id.as_bytes() {
+        if !is_handle_of(&handle_bytes, credential.account_id) {
             return Err(unauthorized("invalid passkey assertion"));
         }
     }

@@ -41,6 +41,7 @@ pub async fn removing_a_passkey_ends_the_sign_ins_begun(stores: &PasskeyStores) 
         sign_count: 0,
         transports: Vec::new(),
         label: "Laptop".to_string(),
+        passwordless: true,
         backup_eligible: false,
         backup_state: false,
     };

@@ -562,7 +562,26 @@ pub(crate) async fn create_user_who_must(
     create_user_with_account_policy(ctx, body, required_actions, true).await
 }
 
-/// Self-registration may create only a new global account, never link one.
+/// The hash of the password `body` has, checked as [`create_user`] does, for a
+/// User who must have something else before a password.
+pub(crate) async fn hash_password_of_new(
+    ctx: &Ctx,
+    body: &Value,
+) -> Result<Option<String>, ScimError> {
+    let input = user_input(normalize(ResourceKind::User, body)?)?;
+    let email = account_email(&input, ctx.user_name_is_email)?;
+    let holder = Holder::Member {
+        org_id: ctx.caller.org_id,
+        user_name: Some(&input.user_name),
+        email: email.as_deref(),
+    };
+    match &input.password {
+        Some(password) => Ok(Some(hash_new_password(ctx, holder, password).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Create only a new global account, never link one.
 pub(crate) async fn create_user_who_must_be_new(
     ctx: &Ctx,
     body: &Value,

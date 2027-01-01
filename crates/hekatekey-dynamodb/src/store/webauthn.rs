@@ -74,6 +74,8 @@ fn credential_from(item: &Item) -> Result<WebAuthnCredential, Error> {
         sign_count: item.int("sign_count")? as u32,
         transports: item.strings("transports")?,
         label: item.str("label")?.to_string(),
+        // Absent: registered here, before there was another kind.
+        passwordless: item.opt_bool("passwordless")?.unwrap_or(true),
         backup_eligible: item.flag("backup_eligible")?,
         backup_state: item.flag("backup_state")?,
         created_at: item.time("created_at")?,
@@ -181,6 +183,7 @@ impl WebAuthnStore for DynamoWebAuthnStore {
             .with("sign_count", i64::from(credential.sign_count))
             .with("transports", credential.transports.as_slice())
             .with("label", credential.label.as_str())
+            .with("passwordless", credential.passwordless)
             .with("backup_eligible", credential.backup_eligible)
             .with("backup_state", credential.backup_state)
             .with("created_at", created_at);

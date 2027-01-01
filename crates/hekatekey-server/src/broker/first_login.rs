@@ -42,6 +42,7 @@ use super::account::{self, Protocol, Voucher};
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::AMR_FEDERATED;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::mfa_routes;
 use crate::auth::routes::SignedIn;
 use crate::auth::sign_in_name;
 use crate::keycloak::admin::organizations;
@@ -967,7 +968,13 @@ pub async fn confirm_link_page(
         Ok(creds) => creds,
         Err(e) => return internal_error("listing WebAuthn credentials", e).into_response(),
     };
-    let webauthn = if !passkeys.is_empty() {
+    let has_passkeys = !passkeys.is_empty();
+    let accepts_code = match mfa_routes::accepts_code(&state, existing_user_id, has_passkeys).await
+    {
+        Ok(accepted) => accepted,
+        Err(e) => return e.into_response(),
+    };
+    let webauthn = if has_passkeys {
         let locked =
             login_hardening::is_account_locked(&state, existing_user_id, Some(pending.org_id))
                 .await
@@ -1062,6 +1069,7 @@ pub async fn confirm_link_page(
                     "override_link": override_link,
                     "email_verification_available": email_verification_available,
                     "requires_totp": requires_totp,
+                    "accepts_code": accepts_code,
                     "webauthn": webauthn,
                 }
             })
@@ -1370,6 +1378,11 @@ pub async fn confirm_link_submit(
         Err(e) => return internal_error("listing WebAuthn credentials", e).into_response(),
     };
     let has_webauthn = !passkeys.is_empty();
+    let accepts_code = match mfa_routes::accepts_code(&state, existing_user_id, has_webauthn).await
+    {
+        Ok(accepted) => accepted,
+        Err(e) => return e.into_response(),
+    };
     if totp_enabled || has_webauthn {
         if login_hardening::enforce_rate_limit(&state, "mfa", &client_ctx)
             .await
@@ -1488,12 +1501,10 @@ pub async fn confirm_link_submit(
                     .metadata(json!({ "method": "webauthn", "via": "confirm_link" })),
             )
             .await;
-        } else if totp_enabled {
+        } else if accepts_code {
             let code = field("code").trim();
             let verified_mfa =
-                match crate::auth::mfa_routes::check_second_factor(&state, existing_user_id, code)
-                    .await
-                {
+                match mfa_routes::check_second_factor(&state, existing_user_id, code).await {
                     Ok(method) => method,
                     Err(e) => return e.into_response(),
                 };

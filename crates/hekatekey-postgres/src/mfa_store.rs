@@ -12,13 +12,14 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_second_factors::mfa_to_store;
 use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
 use hekatekey_identity::session::Proof;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 pub struct PgMfaStore {
@@ -54,6 +55,61 @@ impl PgMfaStore {
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
+}
+
+/// Add backup codes, given as hashes, to those of `user_id`.
+async fn insert_backup_codes(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    hashes: &[String],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<Uuid> = hashes.iter().map(|_| Uuid::now_v7()).collect();
+    sqlx::query(
+        "INSERT INTO hekatekey_mfa_backup_codes (code_id, user_id, code_hash) \
+         SELECT code_id, $2, code_hash FROM unnest($1::uuid[], $3::text[]) AS c (code_id, code_hash)",
+    )
+    .bind(ids)
+    .bind(user_id)
+    .bind(hashes)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether `user_id` has an enrollment, confirmed or not.
+pub(crate) async fn is_enrolled(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM hekatekey_mfa WHERE user_id = $1)")
+        .bind(user_id)
+        .fetch_one(conn)
+        .await
+}
+
+/// Store the second factor `user_id` had on another server, whose secret is
+/// `stored` as this one keeps it. Returns whether they had none here.
+pub(crate) async fn insert_imported(
+    conn: &mut PgConnection,
+    (org_id, user_id): (Uuid, Uuid),
+    (stored, confirmed): (&str, bool),
+    backup_code_hashes: &[String],
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
+         VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END) ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(org_id)
+    .bind(stored)
+    .bind(confirmed)
+    .execute(&mut *conn)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    insert_backup_codes(conn, user_id, backup_code_hashes).await?;
+    Ok(true)
 }
 
 #[async_trait]
@@ -360,18 +416,9 @@ impl MfaStore for PgMfaStore {
             .await
             .map_err(db_err)?;
 
-        for code_hash in &hashes {
-            sqlx::query(
-                "INSERT INTO hekatekey_mfa_backup_codes (code_id, user_id, code_hash) \
-                 VALUES ($1, $2, $3)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(user_id)
-            .bind(code_hash)
-            .execute(&mut *tx)
+        insert_backup_codes(&mut tx, user_id, &hashes)
             .await
             .map_err(db_err)?;
-        }
         crate::session_store::end_sign_ins(&mut tx, user_id)
             .await
             .map_err(db_err)?;
@@ -446,5 +493,57 @@ impl MfaStore for PgMfaStore {
         .map_err(db_err)?;
         let unused: i64 = row.try_get("unused").map_err(db_err)?;
         Ok(unused.clamp(0, u32::MAX as i64) as u32)
+    }
+
+    #[tracing::instrument(skip(self, totp_secret_base32, backup_code_hashes), fields(%org_id, %user_id))]
+    async fn import_second_factor(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        totp_secret_base32: Option<&str>,
+        backup_code_hashes: &[String],
+    ) -> Result<bool, Error> {
+        let own = mfa_to_store(totp_secret_base32, !backup_code_hashes.is_empty())?;
+        let Some(own) = own else {
+            return Ok(false);
+        };
+        let sealed = self.seeds.seal(user_id, &own.secret_base32)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
+        let imported = insert_imported(
+            &mut tx,
+            (org_id, user_id),
+            (&sealed, own.confirmed),
+            backup_code_hashes,
+        )
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(imported)
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn delete_backup_codes(&self, user_id: Uuid) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
+        let deleted = sqlx::query(
+            "DELETE FROM hekatekey_mfa_backup_codes WHERE user_id = $1 AND used_at IS NULL",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if deleted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        crate::session_store::end_sign_ins(&mut tx, user_id)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 }

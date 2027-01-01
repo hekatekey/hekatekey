@@ -279,6 +279,8 @@ async fn open_keycloak_import() -> Option<(ImportStores, Guard)> {
     let stores = ImportStores {
         importer: Arc::new(FirestoreKeycloakImporter::new(test.db.clone())),
         keycloak: Arc::new(FirestoreKeycloakStore::new(test.db.clone())),
+        mfa: Arc::new(FirestoreMfaStore::new(test.db.clone())),
+        webauthn: Arc::new(FirestoreWebAuthnStore::new(test.db.clone())),
     };
     Some((stores, Guard(test)))
 }

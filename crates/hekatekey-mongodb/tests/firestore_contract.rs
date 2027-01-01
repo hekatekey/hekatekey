@@ -219,6 +219,8 @@ async fn open_keycloak_import() -> Option<(ImportStores, Guard)> {
                 .keycloak_importer
                 .clone()
                 .expect("keycloak importer store"),
+            mfa: storage.mfa.clone(),
+            webauthn: storage.webauthn.clone(),
             keycloak: storage.keycloak.clone().expect("keycloak store"),
         },
         guard,

@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::credentials;
 use super::federated_identity::{
     optional_string_field, resolve_provider, validate_external_value, ResolvedProvider,
 };
@@ -1135,6 +1136,8 @@ pub(super) async fn create(
         }
         aliases.extend(password.temporary.then(|| UPDATE_PASSWORD.to_string()));
     }
+    let second_factors = user::second_factors(&body)?;
+    credentials::check_importable(&state, &second_factors).await?;
     let actions = realm_actions(&state, realm.org_id).await?;
     let demanded = user::demandable(&actions, &aliases, &[])?;
     required_actions::check_offered(&state, &demanded).await?;
@@ -1147,22 +1150,43 @@ pub(super) async fn create(
         None => None,
     };
     let ctx = admin.scim(&state, &realm, client).await?;
-    let outcome = service::create_user_who_must(&ctx, &scim, &demanded)
-        .await
-        .map_err(|e| conflict(e.into()))?;
+    // A password comes after the second factors: the user never signs in
+    // without them.
+    if !second_factors.is_empty() && scim.get("password").is_some() {
+        prehashed_password = service::hash_password_of_new(&ctx, &scim).await?;
+        if let Some(user) = scim.as_object_mut() {
+            user.remove("password");
+        }
+    }
+    let outcome = if second_factors.is_empty() && prehashed_password.is_none() {
+        service::create_user_who_must(&ctx, &scim, &demanded).await
+    } else {
+        service::create_user_who_must_be_new(&ctx, &scim, &demanded).await
+    }
+    .map_err(|e| conflict(e.into()))?;
     let user_id = outcome
         .resource
         .get("id")
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| KcError::internal("creating a user", "no id in the result"))?;
-    if let Some(hash) = prehashed_password {
-        state
-            .storage
-            .credentials
-            .set_password_hash(user_id, &hash, 0, None)
-            .await
-            .map_err(db("storing imported password hash"))?;
+    let stored = async {
+        credentials::import(&state, realm.org_id, user_id, &second_factors).await?;
+        if let Some(hash) = &prehashed_password {
+            let credentials = &state.storage.credentials;
+            credentials
+                .set_password_hash(user_id, hash, 0, None)
+                .await
+                .map_err(db("storing imported password hash"))?;
+        }
+        Ok::<_, KcError>(())
+    };
+    if let Err(e) = stored.await {
+        // Somebody else registered the passkey meanwhile, or the store failed.
+        if let Err(undo) = service::delete_user(&ctx, &user_id.to_string(), None).await {
+            tracing::error!(%user_id, error = ?undo, "a user without its credentials was left");
+        }
+        return Err(e);
     }
     required_actions::audit(&state, &admin, realm.org_id, user_id, &demanded, &[]).await;
     required_actions::report_waiting(&state, &admin, realm.org_id, user_id, &demanded).await?;

@@ -428,6 +428,7 @@ async fn a_session_that_proves_no_more_changes_no_credential() {
         sign_count: 0,
         transports: Vec::new(),
         label: "one".into(),
+        passwordless: true,
         backup_eligible: false,
         backup_state: false,
     });

@@ -1,10 +1,12 @@
 //! `/admin/realms/{realm}/users/{id}/credentials[/{credentialId}]`: a
-//! member's password and TOTP as Keycloak `CredentialRepresentation`s
-//! (`UserResource.java:960-1040`). Secrets never leave the server: like
-//! Keycloak, only the credential's metadata is listed.
+//! member's password, TOTP, passkeys and recovery codes as Keycloak
+//! `CredentialRepresentation`s (`UserResource.java:960-1040`). Secrets never
+//! leave the server: like Keycloak, only the credential's metadata is listed.
 //!
-//! A credential id is derived from the account and the credential type,
-//! so it stays the same until the credential is removed. Removing one
+//! A passkey has an id of its own. That of another credential is derived from
+//! the account and the credential type, so it stays the same until the
+//! credential is removed. A passkey is `webauthn-passwordless` when it signs in
+//! without a password, as every one registered here does. Removing one
 //! changes the account itself, which other organizations may share: only
 //! the organization that created the account (or a platform operator)
 //! may.
@@ -12,8 +14,15 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::user::SecondFactors;
+use hekatekey_identity::keycloak_second_factors::{
+    RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
+};
+use hekatekey_identity::webauthn::WebAuthnCredential;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -57,6 +66,8 @@ fn algorithm(hash: &str) -> (&str, i64) {
 struct Stored {
     password: Option<(String, DateTime<Utc>)>,
     otp: Option<DateTime<Utc>>,
+    passkeys: Vec<WebAuthnCredential>,
+    recovery_codes: u32,
 }
 
 async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
@@ -65,9 +76,23 @@ async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
         .credential_dates(user_id)
         .await
         .map_err(db("reading a user's credentials"))?;
+    let passkeys = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user_id)
+        .await
+        .map_err(db("reading a user's passkeys"))?;
+    let recovery_codes = state
+        .hardening
+        .mfa
+        .count_unused_backup_codes(user_id)
+        .await
+        .map_err(db("counting a user's recovery codes"))?;
     Ok(Stored {
         password: dates.password,
         otp: dates.totp_confirmed_at,
+        passkeys,
+        recovery_codes,
     })
 }
 
@@ -100,6 +125,29 @@ fn representations(user_id: Uuid, stored: &Stored) -> Vec<Value> {
                 "algorithm": "HmacSHA1"
             }).to_string(),
             "priority": 20
+        }));
+    }
+    for passkey in &stored.passkeys {
+        out.push(json!({
+            "id": passkey.id,
+            "type": if passkey.passwordless { WEBAUTHN_PASSWORDLESS } else { WEBAUTHN },
+            "userLabel": passkey.label,
+            "createdDate": millis(passkey.created_at),
+            "credentialData": json!({
+                "credentialId": STANDARD.encode(&passkey.credential_id),
+                "counter": passkey.sign_count,
+                "credentialPublicKey": URL_SAFE_NO_PAD.encode(&passkey.public_key_cose),
+                "transports": passkey.transports
+            }).to_string(),
+            "priority": 30
+        }));
+    }
+    if stored.recovery_codes > 0 {
+        out.push(json!({
+            "id": credential_id(user_id, RECOVERY_CODES),
+            "type": RECOVERY_CODES,
+            "credentialData": json!({ "remaining": stored.recovery_codes }).to_string(),
+            "priority": 40
         }));
     }
     out
@@ -137,6 +185,10 @@ pub(super) async fn delete(
         "password"
     } else if stored.otp.is_some() && wanted == credential_id(user.user_id, "otp") {
         "otp"
+    } else if stored.passkeys.iter().any(|passkey| passkey.id == wanted) {
+        WEBAUTHN
+    } else if stored.recovery_codes > 0 && wanted == credential_id(user.user_id, RECOVERY_CODES) {
+        RECOVERY_CODES
     } else {
         return Err(not_found());
     };
@@ -148,9 +200,30 @@ pub(super) async fn delete(
              nothing outside it relies on",
         ));
     }
-    match kind {
-        "password" => state.credentials.delete_password_hash(user.user_id).await?,
-        _ => state.hardening.mfa.disable_totp(user.user_id).await?,
+    let removed = match kind {
+        "password" => {
+            state.credentials.delete_password_hash(user.user_id).await?;
+            true
+        }
+        WEBAUTHN => {
+            let passkeys = &state.storage.webauthn;
+            passkeys.delete_credential(user.user_id, wanted).await?
+        }
+        RECOVERY_CODES => {
+            state
+                .hardening
+                .mfa
+                .delete_backup_codes(user.user_id)
+                .await?
+        }
+        _ => {
+            state.hardening.mfa.disable_totp(user.user_id).await?;
+            true
+        }
+    };
+    if !removed {
+        // Somebody else was first.
+        return Err(not_found());
     }
     end_all_sessions(&state, user.user_id).await?;
     tracing::info!(org_id = %realm.org_id, user_id = %user.user_id, kind, actor = %admin.principal.audit_id(), "keycloak admin: credential removed");
@@ -164,6 +237,67 @@ pub(super) async fn delete(
         )
         .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether [`import`] could store `own` for a new user, asked before there is
+/// one.
+pub(super) async fn check_importable(state: &HekatekeyState, own: &SecondFactors) -> KcResult<()> {
+    let seals = own.totp_secret_base32.is_some() || !own.recovery_code_hashes.is_empty();
+    if seals && state.is_sealed() {
+        return Err(KcError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server is sealed; unseal it before creating a user with an otp credential or \
+             recovery codes",
+        ));
+    }
+    for passkey in &own.passkeys {
+        let id = &passkey.credential_id;
+        let taken = state
+            .storage
+            .webauthn
+            .get_credential_by_credential_id(id)
+            .await
+            .map_err(db("looking a passkey up"))?;
+        if taken.is_some() {
+            return Err(passkey_taken());
+        }
+    }
+    Ok(())
+}
+
+fn passkey_taken() -> KcError {
+    KcError::conflict("a webauthn credential is registered to another account")
+}
+
+/// Give the user just created the second factors `own`.
+pub(super) async fn import(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    own: &SecondFactors,
+) -> KcResult<()> {
+    let totp = own
+        .totp_secret_base32
+        .as_ref()
+        .map(|secret| secret.as_str());
+    state
+        .hardening
+        .mfa
+        .import_second_factor(org_id, user_id, totp, &own.recovery_code_hashes)
+        .await
+        .map_err(db("storing imported second factors"))?;
+    for passkey in &own.passkeys {
+        let stored = state
+            .storage
+            .webauthn
+            .create_credential(passkey.for_account(user_id))
+            .await;
+        stored.map_err(|e| match e.status_code() {
+            400 => passkey_taken(),
+            _ => db("storing an imported passkey")(e),
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
