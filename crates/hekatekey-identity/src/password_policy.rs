@@ -103,6 +103,28 @@ pub enum PasswordPolicyViolation {
     BreachedInHibp { count: u64 },
 }
 
+impl PasswordPolicyViolation {
+    /// Keycloak's standard password policy message key.
+    pub fn keycloak_message_key(&self) -> &'static str {
+        match self {
+            Self::TooShort { .. } => "invalidPasswordMinLengthMessage",
+            Self::TooLong { .. } => "invalidPasswordMaxLengthMessage",
+            Self::CommonlyBreached | Self::BreachedInHibp { .. } => {
+                "invalidPasswordBlacklistedMessage"
+            }
+        }
+    }
+
+    /// Positional parameters matching Keycloak's `PolicyError.getParameters()`.
+    pub fn keycloak_params(&self) -> Vec<String> {
+        match self {
+            Self::TooShort { required, .. } => vec![required.to_string()],
+            Self::TooLong { max, .. } => vec![max.to_string()],
+            Self::CommonlyBreached | Self::BreachedInHibp { .. } => Vec::new(),
+        }
+    }
+}
+
 impl From<PasswordPolicyViolation> for Error {
     fn from(v: PasswordPolicyViolation) -> Self {
         Error::invalid("password", v.to_string())

@@ -35,6 +35,7 @@ pub struct PasswordRules {
     expires_after_days: Option<i64>,
     common_passwords: bool,
     max_auth_age: Option<i64>,
+    recovery_codes_warning_threshold: Option<u32>,
     without_effect: Vec<String>,
     unreadable: bool,
 }
@@ -80,6 +81,48 @@ pub enum RuleViolation {
          operator has to correct it"
     )]
     Unreadable,
+}
+
+impl RuleViolation {
+    /// Keycloak's standard password policy message key (`PolicyError.getMessage()`).
+    pub fn keycloak_message_key(&self) -> &'static str {
+        match self {
+            Self::TooShort(_) => "invalidPasswordMinLengthMessage",
+            Self::TooLong(_) => "invalidPasswordMaxLengthMessage",
+            Self::Digits(_) => "invalidPasswordMinDigitsMessage",
+            Self::LowerCase(_) => "invalidPasswordMinLowerCaseMessage",
+            Self::UpperCase(_) => "invalidPasswordMinUpperCaseMessage",
+            Self::SpecialChars(_) => "invalidPasswordMinSpecialCharsMessage",
+            Self::UserName => "invalidPasswordNotUsernameMessage",
+            Self::ContainsUserName => "invalidPasswordNotContainsUsernameMessage",
+            Self::Email => "invalidPasswordNotEmailMessage",
+            Self::Pattern => "invalidPasswordRegexPatternMessage",
+            Self::Common => "invalidPasswordBlacklistedMessage",
+            Self::History(_) => "invalidPasswordHistoryMessage",
+            Self::Age(_) => "invalidPasswordMinAgeMessage",
+            Self::Unreadable => "invalidPasswordGenericMessage",
+        }
+    }
+
+    /// Positional parameters corresponding to Keycloak's `PolicyError.getParameters()`.
+    pub fn keycloak_params(&self) -> Vec<String> {
+        match self {
+            Self::TooShort(n)
+            | Self::TooLong(n)
+            | Self::Digits(n)
+            | Self::LowerCase(n)
+            | Self::UpperCase(n)
+            | Self::SpecialChars(n)
+            | Self::History(n) => vec![n.to_string()],
+            Self::Age(days) => vec![days.to_string()],
+            Self::UserName
+            | Self::ContainsUserName
+            | Self::Email
+            | Self::Pattern
+            | Self::Common
+            | Self::Unreadable => Vec::new(),
+        }
+    }
 }
 
 fn number(name: &str, config: Option<&str>, default: i64, max: i64) -> Result<i64, String> {
@@ -192,8 +235,36 @@ impl PasswordRules {
                 self.common_passwords = true;
                 self.without_effect(name, config.unwrap_or_default());
             }
-            "hashAlgorithm" | "hashIterations" | "recoveryCodesWarningThreshold" => {
+            "hashAlgorithm" => {
+                let alg = config.map(str::trim).unwrap_or_default();
+                let lower = alg.to_ascii_lowercase();
+                match lower.as_str() {
+                    "" | "argon2" => {
+                        // Argon2id is always in force natively.
+                    }
+                    "pbkdf2-sha256" | "pbkdf2-sha512" => {
+                        // Accepted for Keycloak compatibility; new hashes always use Argon2id
+                        // and imported PBKDF2 hashes are upgraded on first sign-in.
+                        self.without_effect(name, &lower);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Invalid config for {name}: unsupported or weak algorithm"
+                        ));
+                    }
+                }
+            }
+            "hashIterations" => {
+                let iterations = number(name, config, 210_000, 5_000_000)?;
+                if iterations == 0 {
+                    return Err(format!("Invalid config for {name}: from 1 to 5000000"));
+                }
+                // New hashes always enforce deployment Argon2id cost parameters.
                 self.without_effect(name, config.unwrap_or_default());
+            }
+            "recoveryCodesWarningThreshold" => {
+                let threshold = number(name, config, 4, 100)?;
+                self.recovery_codes_warning_threshold = Some(u32::try_from(threshold).unwrap_or(4));
             }
             _ => return Err("Password policy not found".to_string()),
         }
@@ -205,7 +276,9 @@ impl PasswordRules {
         if name == "hashAlgorithm" && matches!(config.trim(), "" | "argon2") {
             return;
         }
-        self.without_effect.push(name.to_string());
+        if !self.without_effect.iter().any(|existing| existing == name) {
+            self.without_effect.push(name.to_string());
+        }
     }
 
     /// The rules accepted and not acted on: passwords are always hashed with
@@ -320,6 +393,12 @@ impl PasswordRules {
     /// How old, in seconds, a sign-in may be to change the password.
     pub fn max_auth_age(&self) -> Option<i64> {
         self.max_auth_age
+    }
+
+    /// Remaining recovery code threshold at or below which a low-codes warning
+    /// is emitted (`recoveryCodesWarningThreshold`).
+    pub fn recovery_codes_warning_threshold(&self) -> Option<u32> {
+        self.recovery_codes_warning_threshold
     }
 }
 
@@ -557,5 +636,107 @@ mod tests {
         );
         assert_eq!(inert("hashAlgorithm(argon2)"), Vec::<String>::new());
         assert_eq!(inert("passwordBlacklist(top.txt)"), ["passwordBlacklist"]);
+        assert_eq!(
+            inert("recoveryCodesWarningThreshold(3)"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            PasswordRules::parse("recoveryCodesWarningThreshold(3)")
+                .unwrap()
+                .recovery_codes_warning_threshold(),
+            Some(3)
+        );
+        assert_eq!(
+            PasswordRules::parse("recoveryCodesWarningThreshold")
+                .unwrap()
+                .recovery_codes_warning_threshold(),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn weak_hash_algorithms_and_bad_iterations_are_refused() {
+        for bad in [
+            "hashAlgorithm(md5)",
+            "hashAlgorithm(sha1)",
+            "hashAlgorithm(pbkdf2)",
+            "hashAlgorithm(plaintext)",
+            "hashAlgorithm(unknown)",
+            "hashIterations(0)",
+            "hashIterations(-5)",
+            "hashIterations(many)",
+            "hashIterations(9999999)",
+            "recoveryCodesWarningThreshold(-1)",
+            "recoveryCodesWarningThreshold(101)",
+        ] {
+            assert!(
+                PasswordRules::parse(bad).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_violations_map_to_keycloak_message_keys_and_params() {
+        assert_eq!(
+            RuleViolation::TooShort(12).keycloak_message_key(),
+            "invalidPasswordMinLengthMessage"
+        );
+        assert_eq!(RuleViolation::TooShort(12).keycloak_params(), vec!["12"]);
+        assert_eq!(
+            RuleViolation::TooLong(64).keycloak_message_key(),
+            "invalidPasswordMaxLengthMessage"
+        );
+        assert_eq!(RuleViolation::TooLong(64).keycloak_params(), vec!["64"]);
+        assert_eq!(
+            RuleViolation::Digits(2).keycloak_message_key(),
+            "invalidPasswordMinDigitsMessage"
+        );
+        assert_eq!(
+            RuleViolation::LowerCase(1).keycloak_message_key(),
+            "invalidPasswordMinLowerCaseMessage"
+        );
+        assert_eq!(
+            RuleViolation::UpperCase(1).keycloak_message_key(),
+            "invalidPasswordMinUpperCaseMessage"
+        );
+        assert_eq!(
+            RuleViolation::SpecialChars(1).keycloak_message_key(),
+            "invalidPasswordMinSpecialCharsMessage"
+        );
+        assert_eq!(
+            RuleViolation::UserName.keycloak_message_key(),
+            "invalidPasswordNotUsernameMessage"
+        );
+        assert_eq!(
+            RuleViolation::ContainsUserName.keycloak_message_key(),
+            "invalidPasswordNotContainsUsernameMessage"
+        );
+        assert_eq!(
+            RuleViolation::Email.keycloak_message_key(),
+            "invalidPasswordNotEmailMessage"
+        );
+        assert_eq!(
+            RuleViolation::Pattern.keycloak_message_key(),
+            "invalidPasswordRegexPatternMessage"
+        );
+        assert_eq!(
+            RuleViolation::Common.keycloak_message_key(),
+            "invalidPasswordBlacklistedMessage"
+        );
+        assert_eq!(
+            RuleViolation::History(3).keycloak_message_key(),
+            "invalidPasswordHistoryMessage"
+        );
+        assert_eq!(RuleViolation::History(3).keycloak_params(), vec!["3"]);
+        assert_eq!(
+            RuleViolation::Age(30).keycloak_message_key(),
+            "invalidPasswordMinAgeMessage"
+        );
+        assert_eq!(RuleViolation::Age(30).keycloak_params(), vec!["30"]);
+        assert_eq!(
+            RuleViolation::Unreadable.keycloak_message_key(),
+            "invalidPasswordGenericMessage"
+        );
     }
 }

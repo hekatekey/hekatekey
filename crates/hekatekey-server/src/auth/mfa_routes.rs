@@ -685,13 +685,34 @@ pub async fn verify_mfa(
         return Err(invalid());
     }
 
+    let mut verified_meta = serde_json::json!({ "method": method });
+    if method == "backup_code" {
+        if let Ok(settings) = auth.org_settings(org_id).await {
+            if let Some(threshold) = settings.password_rules.recovery_codes_warning_threshold() {
+                if let Ok(remaining) = auth.hardening.mfa.count_unused_backup_codes(user_id).await {
+                    if remaining <= threshold {
+                        tracing::warn!(
+                            user_id = %user_id,
+                            org_id = %org_id,
+                            remaining,
+                            threshold,
+                            "remaining recovery codes at or below realm recoveryCodesWarningThreshold"
+                        );
+                        verified_meta["lowRecoveryCodes"] = serde_json::json!(true);
+                        verified_meta["recoveryCodesRemaining"] = serde_json::json!(remaining);
+                        verified_meta["warningThreshold"] = serde_json::json!(threshold);
+                    }
+                }
+            }
+        }
+    }
     record(
         auth,
         client
             .event(AuditEventType::MfaVerified)
             .org(org_id)
             .actor_user(user_id)
-            .metadata(serde_json::json!({ "method": method })),
+            .metadata(verified_meta),
     )
     .await;
     let signed_in = SignedIn::by_password(Some(method), held);

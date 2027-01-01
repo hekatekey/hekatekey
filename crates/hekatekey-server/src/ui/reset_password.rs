@@ -87,7 +87,9 @@ fn text_of(locale: super::i18n::Locale, key: &str) -> String {
 
 async fn allowed_here(state: &HekatekeyState, org: Option<Uuid>) -> Result<bool, crate::ApiError> {
     match org {
-        Some(org_id) => Ok(state.org_settings(org_id).await?.reset_password_allowed),
+        Some(org_id) => {
+            crate::auth::password_reset_routes::self_service_reset_allowed(state, org_id).await
+        }
         None => Ok(true),
     }
 }
