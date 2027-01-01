@@ -91,9 +91,12 @@
   {% if action.alias == "TERMS_AND_CONDITIONS" %}
     <button class="ws-button ws-button-secondary" id="kc-decline" type="submit" name="cancel" value="on" formnovalidate>{{ t["action.decline"] }}</button>
     <button class="ws-button" id="kc-accept" type="submit" name="accept" value="on">{{ t["action.accept"] }}</button>
+  {% elif action.alias == "VERIFY_EMAIL" %}
+    <button class="ws-button ws-action-primary" id="kc-submit" type="submit">{{ t["action.submit"] }}</button>
+    {% if action.initiated %}<button class="ws-button ws-button-secondary ws-action-cancel" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>{% endif %}
+    <button class="ws-button ws-button-secondary ws-action-secondary" id="email-resend" type="submit" name="resend" value="on" formnovalidate>{{ t["action.email_resend"] }}</button>
   {% else %}
     {% if action.initiated %}<button class="ws-button ws-button-secondary" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>{% endif %}
-    {% if action.alias == "VERIFY_EMAIL" %}<button class="ws-button ws-button-secondary" id="email-resend" type="submit" name="resend" value="on" formnovalidate>{{ t["action.email_resend"] }}</button>{% endif %}
     <button class="ws-button" id="kc-submit" type="submit"{% if action.alias == "delete_account" %} name="confirm" value="on"{% endif %}>{% if action.alias == "delete_account" %}{{ t["action.delete_confirm"] }}{% else %}{{ t["action.submit"] }}{% endif %}</button>
   {% endif %}
   </div>

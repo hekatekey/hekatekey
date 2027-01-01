@@ -43,8 +43,8 @@ use hekatekey_identity::keycloak_representation::client::{
 use hekatekey_identity::keycloak_representation::{flag, mapper};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, MapperContainer};
 use hekatekey_identity::oauth_client::{
-    generate_client_secret, ClientMetadata, ClientSource, NewOAuthClient, OAuthClient,
-    TokenEndpointAuthMethod,
+    generate_client_id, generate_client_secret, ClientMetadata, ClientSource, NewOAuthClient,
+    OAuthClient, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::saml::keycloak::is_saml;
@@ -608,20 +608,28 @@ async fn make(
     }
     if !is_valid_client_id(&keycloak_id) {
         return Err(KcError::bad_request(
-            "clientId: 1 to 255 characters of letters, digits and - . _ ~ :",
+            "clientId: 1 to 255 safe URI characters (letters, digits, - . _ ~ : / without \
+             traversal, query, fragment or percent-encoding)",
         ));
     }
     let exists = || KcError::conflict(format!("Client {keycloak_id} already exists"));
     if BUILT_IN_CLIENTS.contains(&keycloak_id.as_str()) {
         return Err(exists());
     }
-    let client_id = hekatekey_client_id(&realm.name, &keycloak_id);
+    let unaliased_same = match state.oauth.store.get(&keycloak_id).await? {
+        Some(other) if other.org_id == Some(realm.org_id) => state
+            .keycloak()
+            .keycloak_client_id(realm.org_id, &other.client_id)
+            .await?
+            .is_none(),
+        _ => false,
+    };
     if state
         .keycloak()
         .hekatekey_client_id(realm.org_id, &keycloak_id)
         .await?
         .is_some()
-        || state.oauth.store.get(&client_id).await?.is_some()
+        || unaliased_same
         || state
             .saml
             .store
@@ -631,6 +639,15 @@ async fn make(
     {
         return Err(exists());
     }
+    let deterministic = hekatekey_client_id(&realm.name, &keycloak_id);
+    // If an earlier client originally created under this `clientId` was since
+    // renamed to another alias, keep its internal id untouched and mint a
+    // fresh internal id so the freed `clientId` can be reclaimed cleanly.
+    let client_id = if state.oauth.store.get(&deterministic).await?.is_some() {
+        generate_client_id()
+    } else {
+        deterministic
+    };
     let protocol_mappers = mapper::given(&body)?;
     admin.check_mappers(&[], protocol_mappers.as_deref().unwrap_or_default())?;
     let all_scopes = scopes::all(&state, &realm).await?;
@@ -712,7 +729,7 @@ async fn make(
         None
     };
     service_accounts::check_name(&keycloak_id)?;
-    service_accounts::check(&state, &realm, &keycloak_id, &metadata).await?;
+    service_accounts::check(&state, &realm, &keycloak_id, None, &metadata).await?;
     if service_accounts::is_enabled(&metadata) {
         check_default_role(&state, &admin, &realm).await?;
     }
@@ -819,13 +836,45 @@ pub(super) async fn update(
     }
     let client = client_to_change(&state, &admin, &realm, &id).await?;
     let ids = ClientIds::load(&state, &realm).await?;
-    if let Some(wanted) = body.get("clientId").and_then(Value::as_str) {
-        if wanted != ids.of(&client.client_id) {
-            return Err(KcError::not_implemented(
-                "a client's clientId cannot change: create a new client",
-            ));
+    let current_keycloak_id = ids.of(&client.client_id).to_string();
+    let mut renamed_to: Option<String> = None;
+    if let Some(raw_wanted) = body.get("clientId").and_then(Value::as_str) {
+        let wanted = raw_wanted.trim();
+        if wanted != current_keycloak_id {
+            if !is_valid_client_id(wanted) {
+                return Err(KcError::bad_request(
+                    "clientId: 1 to 255 safe URI characters (letters, digits, - . _ ~ : / \
+                     without traversal, query, fragment or percent-encoding)",
+                ));
+            }
+            service_accounts::check_name(wanted)?;
+            let exists = || KcError::conflict(format!("Client {wanted} already exists"));
+            if BUILT_IN_CLIENTS.contains(&wanted) {
+                return Err(exists());
+            }
+            let taken_kc = state
+                .keycloak()
+                .hekatekey_client_id(realm.org_id, wanted)
+                .await?
+                .is_some_and(|other| other != client.client_id);
+            let taken_oauth = state.oauth.store.get(wanted).await?.is_some_and(|other| {
+                other.org_id == Some(realm.org_id)
+                    && other.client_id != client.client_id
+                    && ids.of(&other.client_id) == wanted
+            });
+            let taken_saml = state
+                .saml
+                .store
+                .get_service_provider_by_entity_id(realm.org_id, wanted)
+                .await?
+                .is_some();
+            if taken_kc || taken_oauth || taken_saml {
+                return Err(exists());
+            }
+            renamed_to = Some(wanted.to_string());
         }
     }
+    let effective_keycloak_id = renamed_to.as_deref().unwrap_or(&current_keycloak_id);
     let enabled = flag(&body, "enabled").unwrap_or(client.enabled);
     let had_authorization = authz::is_enabled(&state, &client.client_id).await?;
     let mut body = body;
@@ -916,9 +965,28 @@ pub(super) async fn update(
         return Err(KcError::forbidden());
     }
     // Before anything is written.
-    service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
+    service_accounts::check(
+        &state,
+        &realm,
+        effective_keycloak_id,
+        Some(&client.client_id),
+        &metadata,
+    )
+    .await?;
     if service_accounts::is_enabled(&metadata) && !service_accounts::is_enabled(&client.metadata) {
         check_default_role(&state, &admin, &realm).await?;
+    }
+    // Atomically claim the new clientId BEFORE rotating or mutating secrets
+    // so a concurrent rename collision aborts cleanly with 409 Conflict
+    // without touching the existing client secret.
+    if let Some(new_id) = &renamed_to {
+        if !state
+            .keycloak()
+            .set_keycloak_client_id(realm.org_id, new_id, &client.client_id)
+            .await?
+        {
+            return Err(KcError::conflict(format!("Client {new_id} already exists")));
+        }
     }
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
@@ -1009,7 +1077,7 @@ pub(super) async fn update(
     )
     .await;
     let inert = keycloak_realm::client_without_effect(&body);
-    log_without_effect("client", ids.of(&client.client_id), &inert);
+    log_without_effect("client", effective_keycloak_id, &inert);
     let response = StatusCode::NO_CONTENT.into_response();
     Ok(without_effect(response, &inert))
 }

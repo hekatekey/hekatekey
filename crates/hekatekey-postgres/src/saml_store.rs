@@ -593,8 +593,12 @@ async fn check_client_name(
         || sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM hekatekey_keycloak_clients \
                             WHERE org_id = $1 AND keycloak_client_id = $2) \
-                 OR EXISTS (SELECT 1 FROM hekatekey_oauth_clients \
-                            WHERE org_id = $1 AND client_id = $2)",
+                 OR EXISTS (SELECT 1 FROM hekatekey_oauth_clients c \
+                            WHERE c.org_id = $1 AND c.client_id = $2 \
+                              AND NOT EXISTS ( \
+                                  SELECT 1 FROM hekatekey_keycloak_clients k \
+                                   WHERE k.client_id = c.client_id \
+                              ))",
         )
         .bind(org_id)
         .bind(entity_id)

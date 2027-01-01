@@ -294,6 +294,9 @@ body.ws-body {
 }
 
 .ws-actions .ws-button { flex: 1; }
+.ws-actions .ws-action-cancel { order: 1; }
+.ws-actions .ws-action-secondary { order: 2; }
+.ws-actions .ws-action-primary { order: 3; }
 
 /* Alerts */
 .ws-alert {

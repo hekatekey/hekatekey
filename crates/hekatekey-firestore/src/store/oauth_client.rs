@@ -126,13 +126,29 @@ pub(super) async fn delete_client(
         Err(e) => return Err(e),
     }
     let org = org_id.to_string();
-    name_value(&[&org, client_id])
-        .release(tx, client_id)
-        .await?;
-    if let Some(kc_id) = client.opt_text("keycloak_client_id")? {
-        if kc_id != client_id {
-            name_value(&[&org, &kc_id]).release(tx, client_id).await?;
-        }
+    let current_name = client
+        .opt_text("keycloak_client_id")?
+        .unwrap_or_else(|| client_id.to_string());
+    if name_value(&[&org, &current_name])
+        .owner_in(tx)
+        .await?
+        .as_deref()
+        == Some(client_id)
+    {
+        name_value(&[&org, &current_name])
+            .release(tx, client_id)
+            .await?;
+    }
+    if current_name != client_id
+        && name_value(&[&org, client_id])
+            .owner_in(tx)
+            .await?
+            .as_deref()
+            == Some(client_id)
+    {
+        name_value(&[&org, client_id])
+            .release(tx, client_id)
+            .await?;
     }
     if let Some(token) = client.opt_text("registration_token_hash")? {
         registration_value(&[&token]).release(tx, client_id).await?;

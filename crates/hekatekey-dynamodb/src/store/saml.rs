@@ -81,7 +81,7 @@ pub(crate) fn saml_sp_key(org_id: Uuid, id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("SAMLSP#{id}"))
 }
 
-fn sp_entity_sentinel<'a>(parts: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn sp_entity_sentinel<'a>(parts: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "SAML_SP_ENTITY",
         value: parts,

@@ -179,21 +179,42 @@ pub async fn set_keycloak_client_id(
 ) -> Result<bool, Error> {
     lock_client_names(tx, org_id).await?;
     own_client(&mut **tx, org_id, client_id).await?;
-    let written = sqlx::query(
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM hekatekey_saml_service_providers \
+             WHERE org_id = $1 AND entity_id = $2 \
+         ) OR EXISTS ( \
+            SELECT 1 FROM hekatekey_keycloak_clients \
+             WHERE org_id = $1 AND keycloak_client_id = $2 AND client_id <> $3 \
+         ) OR EXISTS ( \
+            SELECT 1 FROM hekatekey_oauth_clients c \
+             WHERE c.org_id = $1 AND c.client_id = $2 AND c.client_id <> $3 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM hekatekey_keycloak_clients k WHERE k.client_id = c.client_id \
+               ) \
+         )",
+    )
+    .bind(org_id)
+    .bind(keycloak_client_id)
+    .bind(client_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if taken {
+        return Ok(false);
+    }
+    sqlx::query(
         "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) \
-         SELECT $1, $2, $3 WHERE NOT EXISTS ( \
-            SELECT 1 FROM hekatekey_saml_service_providers WHERE org_id = $1 AND entity_id = $2) \
-         ON CONFLICT (org_id, keycloak_client_id) DO UPDATE SET client_id = EXCLUDED.client_id \
-         WHERE hekatekey_keycloak_clients.client_id = EXCLUDED.client_id",
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (client_id) DO UPDATE SET keycloak_client_id = EXCLUDED.keycloak_client_id",
     )
     .bind(org_id)
     .bind(keycloak_client_id)
     .bind(client_id)
     .execute(&mut **tx)
     .await
-    .map_err(db_err)?
-    .rows_affected();
-    Ok(written == 1)
+    .map_err(db_err)?;
+    Ok(true)
 }
 
 /// Not found unless `client_id` is an OAuth client of the organization.

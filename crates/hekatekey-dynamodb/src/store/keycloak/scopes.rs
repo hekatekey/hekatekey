@@ -11,6 +11,7 @@ use hekatekey_identity::role::{normalize_role, Role};
 use uuid::Uuid;
 
 use super::super::oauth_client::{client_key, policy_key};
+use super::super::saml::sp_entity_sentinel;
 use super::super::{
     from_json, in_live_org, lost_race, now, opt_from_json, org_key, org_pk, query_org, to_json,
     MAX_RACES,
@@ -1160,8 +1161,23 @@ impl DynamoKeycloakStore {
             let org = org_id.to_string();
             let new_value = [org.as_str(), keycloak_client_id];
             let new_name = keycloak_client_name(&new_value);
+            let saml_entity = sp_entity_sentinel(&new_value);
             let old_value = [org.as_str(), previous.unwrap_or(client_id)];
             let old_name = keycloak_client_name(&old_value);
+            let other_item = if keycloak_client_id != client_id {
+                let item = self.table.get(client_key(keycloak_client_id)).await?;
+                if let Some(other) = &item {
+                    if other.opt_uuid("org_id")? == Some(org_id) {
+                        let other_kc = other.opt_str("keycloak_client_id")?;
+                        if other_kc.is_none() || other_kc == Some(keycloak_client_id) {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Some(item)
+            } else {
+                None
+            };
             let update =
                 Expr::new("SET v = v + :one, keycloak_client_id = :name, updated_at = :now")
                     .value(":one", 1)
@@ -1174,17 +1190,46 @@ impl DynamoKeycloakStore {
                 update,
                 Some(Expr::at_revision(client.revision()?)),
             );
-            let mut claim = None;
-            if keycloak_client_id != client_id {
-                claim = Some(new_name.claim(&self.table, &mut tx, client_id));
-            }
+            let claim = if keycloak_client_id != client_id {
+                new_name.claim(&self.table, &mut tx, client_id)
+            } else {
+                // Even when renaming back to this client's own internal id,
+                // refuse if another client currently holds the alias sentinel.
+                new_name.check_absent(&self.table, &mut tx)
+            };
+            let saml_check = saml_entity.check_absent(&self.table, &mut tx);
+            let other_check = match other_item {
+                Some(None) => Some(tx.check(
+                    &self.table,
+                    client_key(keycloak_client_id),
+                    Expr::absent(),
+                )),
+                Some(Some(other)) if other.opt_uuid("org_id")? != Some(org_id) => Some(tx.check(
+                    &self.table,
+                    client_key(keycloak_client_id),
+                    Expr::new("attribute_not_exists(pk) OR org_id <> :org").value(":org", org_id),
+                )),
+                Some(Some(_)) => Some(tx.check(
+                    &self.table,
+                    client_key(keycloak_client_id),
+                    Expr::new(
+                        "attribute_not_exists(pk) OR (attribute_exists(keycloak_client_id) AND keycloak_client_id <> :target)",
+                    )
+                    .value(":target", keycloak_client_id),
+                )),
+                None => None,
+            };
             if previous.is_some_and(|old| old != client_id) {
                 old_name.release(&self.table, &mut tx, client_id);
             }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(true),
-                Err(e) if claim.is_some_and(|index| e.failed_at(index)) => return Ok(false),
-                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(e) if e.failed_at(claim) || e.failed_at(saml_check) => return Ok(false),
+                Err(e)
+                    if e.failed_at(changed) || other_check.is_some_and(|idx| e.failed_at(idx)) =>
+                {
+                    backoff(attempt).await
+                }
                 Err(e) => return Err(e.unexpected("set Keycloak client id")),
             }
         }

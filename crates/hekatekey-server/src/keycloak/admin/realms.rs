@@ -235,8 +235,15 @@ fn set_policies(
     match body.get(PASSWORD_POLICY) {
         None | Some(Value::Null) => {}
         Some(Value::String(policy)) => {
-            PasswordRules::parse(policy).map_err(KcError::bad_request)?;
-            own.password_policy = Some(policy.trim().to_string()).filter(|p| !p.is_empty());
+            let normalized = policy.trim();
+            let unchanged = own
+                .password_policy
+                .as_deref()
+                .is_some_and(|prev| prev.trim() == normalized);
+            if !unchanged {
+                PasswordRules::parse(policy).map_err(KcError::bad_request)?;
+                own.password_policy = Some(normalized.to_string()).filter(|p| !p.is_empty());
+            }
         }
         Some(_) => {
             return Err(KcError::bad_request(format!("{PASSWORD_POLICY}: a string")));
@@ -502,7 +509,7 @@ fn changed_settings(
             return Err(KcError::forbidden());
         }
         settings
-            .validate()
+            .validate_against(Some(before))
             .map_err(|e| KcError::bad_request(format!("{:?}", e.0)))?;
     }
     Ok(settings)

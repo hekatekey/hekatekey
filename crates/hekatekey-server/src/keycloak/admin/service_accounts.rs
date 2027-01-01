@@ -235,11 +235,13 @@ pub(super) fn check_name(keycloak_id: &str) -> KcResult<()> {
 }
 
 /// Before a client `keycloak_id` is written: its service account's username
-/// is free.
+/// is free. Pass `current_client_id = Some(&client.client_id)` on update so
+/// a case-only rename does not collide with this client's own service account.
 pub(super) async fn check(
     state: &HekatekeyState,
     realm: &Realm,
     keycloak_id: &str,
+    current_client_id: Option<&str>,
     metadata: &ClientMetadata,
 ) -> KcResult<()> {
     if !is_enabled(metadata) {
@@ -250,12 +252,12 @@ pub(super) async fn check(
         .await?
         .iter()
         .any(|r| r.user_name().eq_ignore_ascii_case(&wanted));
-    // `clientId`s are case-sensitive and usernames are not.
-    let ids = ClientIds::load(state, realm).await?;
+    // `clientId`s are case-sensitive and usernames are not; match by internal
+    // client_id so a case-only rename never collides with its own account.
     let another = all(state, realm)
         .await?
         .iter()
-        .any(|a| a.username == wanted && ids.of(&a.client_id) != keycloak_id);
+        .any(|a| a.username == wanted && current_client_id != Some(a.client_id.as_str()));
     if taken || another {
         return Err(KcError::conflict(format!(
             "User {wanted} already exists: the client's service account needs the username"
@@ -264,8 +266,9 @@ pub(super) async fn check(
     Ok(())
 }
 
-/// `client`'s service account, made now if it has none yet. `None` for a
-/// client without the grant, and for an agent's: it acts as the agent.
+/// `client`'s service account, made now if it has none yet (and synced to
+/// `service-account-<clientId>` after a client rename). `None` for a client
+/// without the grant, and for an agent's: it acts as the agent.
 pub(crate) async fn ensure(
     state: &HekatekeyState,
     client: &OAuthClient,
@@ -276,7 +279,16 @@ pub(crate) async fn ensure(
     if !is_enabled(&client.metadata) {
         return Ok(None);
     }
-    if let Some(account) = store.client_service_account(&client.client_id).await? {
+    let name = store
+        .keycloak_client_id(org_id, &client.client_id)
+        .await?
+        .unwrap_or_else(|| client.client_id.clone());
+    let wanted_username = service_account_username(&name);
+    if let Some(mut account) = store.client_service_account(&client.client_id).await? {
+        if account.username != wanted_username {
+            account.username = wanted_username;
+            store.update_service_account(&account).await?;
+        }
         return Ok(Some(account));
     }
     if state
@@ -287,14 +299,10 @@ pub(crate) async fn ensure(
     {
         return Ok(None);
     }
-    let name = store
-        .keycloak_client_id(org_id, &client.client_id)
-        .await?
-        .unwrap_or_else(|| client.client_id.clone());
     let account = ServiceAccount {
         user_id: client_subject_uuid(&client.client_id),
         client_id: client.client_id.clone(),
-        username: service_account_username(&name),
+        username: wanted_username,
         enabled: true,
         first_name: None,
         last_name: None,

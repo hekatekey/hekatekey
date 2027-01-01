@@ -269,7 +269,22 @@ pub async fn check_session_origins(
         Ok(org_id) => org_id,
         Err(e) => return e.into_response(),
     };
-    let client = if is_metadata_document_client_id(&query.client_id) {
+    let resolved_id = match crate::keycloak::client_ids::resolve(&query.client_id).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to resolve client id for check_session_origins");
+            return crate::ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to resolve client",
+            )
+            .into_response();
+        }
+    };
+    let client = if let Some(resolved) = resolved_id {
+        crate::clients::lookup_client(&state, &resolved, org_id)
+            .await
+            .ok()
+    } else if is_metadata_document_client_id(&query.client_id) {
         let settings = match org_id {
             Some(org) => state.org_settings(org).await,
             None => state.global_settings().await,

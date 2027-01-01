@@ -68,22 +68,21 @@ pub(crate) async fn named_in(client_id: &str, claimed: Option<&str>) -> Result<S
     Ok(client_id.to_string())
 }
 
-/// Whether `client_id` has a form Hekatekey gives a meaning of its own in an
-/// access token's `client_id` claim: an OAuth client's id, an API key's, the
-/// first-party session client or a metadata document URL.
-fn is_native(client_id: &str) -> bool {
+/// Whether `client_id` has a form Hekatekey gives a reserved meaning of its
+/// own in an access token's `client_id` claim: an OAuth client's internal id,
+/// an API key's id, or the first-party session client.
+fn is_reserved_native(client_id: &str) -> bool {
     looks_like_client_id(client_id)
         || client_id == FIRST_PARTY_CLIENT_ID
-        || is_metadata_document_client_id(client_id)
         || Uuid::parse_str(client_id).is_ok()
 }
 
 /// The `client_id` claim of an access token for client `client_id`: the
-/// [`published`] id, except a `clientId` that would read back as something
-/// else ([`from_claim`]).
+/// [`published`] id (including realm-registered URL `clientId`s), except an id
+/// whose shape would collide with a reserved native identifier ([`from_claim`]).
 pub(crate) async fn claim(client_id: &str) -> Result<String, Error> {
     let published = published(client_id).await?;
-    Ok(if is_native(&published) {
+    Ok(if is_reserved_native(&published) {
         client_id.to_string()
     } else {
         published
@@ -91,12 +90,20 @@ pub(crate) async fn claim(client_id: &str) -> Result<String, Error> {
 }
 
 /// The Hekatekey id behind the `client_id` claim of a verified access token
-/// ([`claim`] reversed). `None`: the realm has no such client any more.
+/// ([`claim`] reversed). Realm-registered URL `clientId`s resolve to their
+/// client before falling back to CIMD metadata document URLs.
+/// `None`: the realm has no such client any more.
 pub(crate) async fn from_claim(claimed: &str) -> Result<Option<String>, Error> {
-    if super::current().is_none() || is_native(claimed) {
+    if super::current().is_none() || is_reserved_native(claimed) {
         return Ok(Some(claimed.to_string()));
     }
-    resolve(claimed).await
+    if let Some(resolved) = resolve(claimed).await? {
+        return Ok(Some(resolved));
+    }
+    if is_metadata_document_client_id(claimed) {
+        return Ok(Some(claimed.to_string()));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -108,13 +115,18 @@ mod tests {
         for native in [
             "wsc_AAAAAAAAAAAAAAAAAAAAAA",
             FIRST_PARTY_CLIENT_ID,
-            "https://app.example.test/client.json",
             "6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f",
         ] {
-            assert!(is_native(native), "{native}");
+            assert!(is_reserved_native(native), "{native}");
         }
-        for keycloak in ["acme-web", "wsc_web", "hekatekey", "account"] {
-            assert!(!is_native(keycloak), "{keycloak}");
+        for keycloak in [
+            "acme-web",
+            "wsc_web",
+            "hekatekey",
+            "account",
+            "https://app.example.test/client.json",
+        ] {
+            assert!(!is_reserved_native(keycloak), "{keycloak}");
         }
     }
 

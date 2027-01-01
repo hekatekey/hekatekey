@@ -172,19 +172,27 @@ pub(crate) async fn update<'e>(
     executor: impl PgExecutor<'e>,
     account: &ServiceAccount,
 ) -> Result<(), Error> {
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE hekatekey_keycloak_service_accounts \
-         SET enabled = $2, first_name = $3, last_name = $4, attributes = $5 WHERE user_id = $1",
+         SET username = $2, enabled = $3, first_name = $4, last_name = $5, attributes = $6 \
+         WHERE user_id = $1",
     )
     .bind(account.user_id)
+    .bind(&account.username)
     .bind(account.enabled)
     .bind(&account.first_name)
     .bind(&account.last_name)
     .bind(&account.attributes)
     .execute(executor)
-    .await
-    .map_err(db_err)?;
-    Ok(())
+    .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(Error::Conflict(format!(
+            "User {} already exists",
+            account.username
+        ))),
+        Err(e) => Err(db_err(e)),
+    }
 }
 
 pub(crate) async fn delete<'e>(
