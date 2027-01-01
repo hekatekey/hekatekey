@@ -675,5 +675,215 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
             ),
             annotations: ToolAnnotations::read_only(),
         },
+
+        // ── 9. Offline PQC / OAuth Inspection & AI Agent Lifecycle (6) ──────
+        ToolDefinition {
+            name: "hekatekey_inspect_token",
+            description: "Offline decode and security audit of a HekateKey / OAuth 2.1 JWT access token or DPoP proof. Extracts `sub`, nested RFC 8693 `act` delegation chain, DPoP/mTLS sender constraints (`cnf.jkt`/`cnf.x5t#S256`), `ML-DSA-65`/`ML-DSA-87` post-quantum status, scopes, expiration, and least-privilege warnings without making network calls.",
+            input_schema: schema(
+                json!({
+                    "token": { "type": "string", "description": "Compact JWS token (optionally prefixed with `Bearer ` or `DPoP `)." }
+                }),
+                &["token"],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_compute_jwk_thumbprint",
+            description: "Offline RFC 7638 SHA-256 JWK thumbprint (`kid`) calculator for public `EC`, `RSA`, `OKP`, and post-quantum `AKP` (`ML-DSA-65`/`ML-DSA-87`) JWKs. Strictly rejects any private key member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`, `seed`).",
+            input_schema: schema(
+                json!({
+                    "jwk": { "type": "object", "description": "Public JWK object (`kty`: `EC`, `RSA`, `OKP`, or `AKP`)." }
+                }),
+                &["jwk"],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_check_discovery",
+            description: "Fetch and audit OIDC Discovery (`/.well-known/openid-configuration`), OAuth 2.0 Authorization Server Metadata (`/.well-known/oauth-authorization-server`), or RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`) on the configured server URL, summarizing `ML-DSA-65`/`ML-DSA-87` PQC support, DPoP, PAR, and CIBA endpoints. Note: `protected-resource` (RFC 9728) targets an OAuth Resource Server (such as a service using `hekatekey-resource`), not the HekateKey Authorization Server itself.",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Optional realm name. When omitted, audits the root metadata endpoint." },
+                    "kind": { "type": "string", "enum": ["oidc", "oauth", "protected-resource"], "description": "Well-known metadata document kind (default: `oidc`). Use `protected-resource` only when `HEKATEKEY_URL` points to an RFC 9728 OAuth Resource Server." }
+                }),
+                &[],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_list_agents",
+            description: "List sponsor-bound AI agent principals registered in the current organization (`GET /organizations/current/agents`). Requires a signed-in user/admin OAuth access token (`CurrentUser`; `wsk_` API keys return `403`).",
+            input_schema: schema(json!({}), &[]),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_register_agent",
+            description: "Register a new sponsor-bound AI agent principal with public keys only (`private_key_jwt` + DPoP by default), hard allowed scopes, and RFC 8707 allowed resources (`POST /organizations/current/agents`). Rejects any JWK containing private key members before sending. Requires a signed-in user/admin OAuth access token (`CurrentUser`; `wsk_` API keys return `403`).",
+            input_schema: schema(
+                json!({
+                    "name": { "type": "string", "description": "Human-readable agent name." },
+                    "jwks": { "type": "object", "description": "Public JWK Set (`{\"keys\": [...]}`) with 1 to 10 public keys." },
+                    "description": { "type": "string", "description": "Optional description (up to 1000 characters)." },
+                    "sponsorUserId": { "type": "string", "description": "Optional UUID of the active human sponsor in the organization (defaults to the signed-in caller)." },
+                    "scopes": { "type": "array", "items": { "type": "string" }, "description": "Hard maximum allowed scopes." },
+                    "resources": { "type": "array", "items": { "type": "string" }, "description": "Hard maximum allowed RFC 8707 target resource URLs." },
+                    "mayActFor": { "type": "string", "enum": ["none", "sponsor", "members"], "description": "Delegation policy (default: `sponsor`)." },
+                    "dpopBoundAccessTokens": { "type": "boolean", "description": "Require DPoP sender-constrained access tokens (default: true)." },
+                    "expiresAt": { "type": "string", "description": "Optional RFC 3339 expiry timestamp (at most 1 year ahead; default 90 days)." }
+                }),
+                &["name", "jwks"],
+            ),
+            annotations: ToolAnnotations::mutating(false),
+        },
+        ToolDefinition {
+            name: "hekatekey_disable_agent",
+            description: "Trigger the irreversible one-way HekateKey kill switch for an AI agent (`POST /organizations/current/agents/{agentId}/disable`). Immediately revokes delegated chains and emits CAEP/RISC SSF events. Requires a signed-in user/admin OAuth access token (`CurrentUser`; `wsk_` API keys return `403`).",
+            input_schema: schema(
+                json!({
+                    "agentId": { "type": "string", "description": "UUID of the AI agent to permanently disable." },
+                    "reason": { "type": "string", "description": "Audit reason recorded to the security log and SSF event (up to 500 characters)." }
+                }),
+                &["agentId", "reason"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+
+        // ── 10. Additional Admin REST Operations (10) ───────────────────────
+        ToolDefinition {
+            name: "hekatekey_whoami",
+            description: "Return the authenticated administrator's console identity, realm access roles, and `createRealm` permission (`GET /admin/{realm}/console/whoami`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Console realm segment (default: `master`)." },
+                    "currentRealm": { "type": "string", "description": "Optional target realm query parameter (`?currentRealm=...`)." }
+                }),
+                &[],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_list_default_groups",
+            description: "List default groups automatically assigned to new users in a realm (`GET /admin/realms/{realm}/default-groups`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." }
+                }),
+                &["realm"],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_add_default_group",
+            description: "Add an existing group to a realm's default groups (`PUT /admin/realms/{realm}/default-groups/{groupId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "groupId": { "type": "string", "description": "Group UUID." }
+                }),
+                &["realm", "groupId"],
+            ),
+            annotations: ToolAnnotations::mutating(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_remove_default_group",
+            description: "Remove a group from a realm's default groups (`DELETE /admin/realms/{realm}/default-groups/{groupId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "groupId": { "type": "string", "description": "Group UUID." }
+                }),
+                &["realm", "groupId"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_test_smtp_connection",
+            description: "Test an SMTP server configuration by sending a probe email to the signed-in administrator (`POST /admin/realms/{realm}/testSMTPConnection`). Passwords are never echoed back. Requires a signed-in user/admin OAuth access token with an email address (`CurrentUser`; `wsk_` API keys return `403`/`500`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "host": { "type": "string", "description": "SMTP server hostname." },
+                    "port": { "type": "string", "description": "Optional SMTP port (e.g., `587` or `465`)." },
+                    "from": { "type": "string", "description": "Sender email address." },
+                    "fromDisplayName": { "type": "string", "description": "Optional sender display name." },
+                    "replyTo": { "type": "string", "description": "Optional reply-to email address." },
+                    "replyToDisplayName": { "type": "string", "description": "Optional reply-to display name." },
+                    "envelopeFrom": { "type": "string", "description": "Optional SMTP envelope return path." },
+                    "ssl": { "type": "boolean", "description": "Use implicit TLS (SMTPS)." },
+                    "starttls": { "type": "boolean", "description": "Require STARTTLS upgrade." },
+                    "auth": { "type": "boolean", "description": "Authenticate with username and password." },
+                    "user": { "type": "string", "description": "Optional SMTP username." },
+                    "password": { "type": "string", "description": "Optional SMTP password (use `**********` to test the stored realm password)." }
+                }),
+                &["realm", "host", "from"],
+            ),
+            annotations: ToolAnnotations::mutating(false),
+        },
+        ToolDefinition {
+            name: "hekatekey_partial_import",
+            description: "Import roles, groups, clients, users, or identity providers into an existing realm (`POST /admin/realms/{realm}/partialImport`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Target realm name." },
+                    "ifResourceExists": { "type": "string", "enum": ["FAIL", "SKIP", "OVERWRITE"], "description": "Conflict policy when a resource already exists (default: `FAIL`)." },
+                    "representation": { "type": "object", "description": "Keycloak PartialImportRepresentation JSON object." }
+                }),
+                &["realm", "representation"],
+            ),
+            annotations: ToolAnnotations::destructive(false),
+        },
+        ToolDefinition {
+            name: "hekatekey_create_client_scope",
+            description: "Create an OIDC, SAML, or dynamic/parameterized client scope in a realm (`POST /admin/realms/{realm}/client-scopes`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "name": { "type": "string", "description": "Unique client scope name." },
+                    "description": { "type": "string", "description": "Optional description." },
+                    "protocol": { "type": "string", "enum": ["openid-connect", "saml"], "description": "Scope protocol (default: `openid-connect`)." },
+                    "attributes": { "type": "object", "description": "Optional string-valued scope attributes (e.g., `is.dynamic.scope`, `dynamic.scope.regexp`, `include.in.token.scope`)." }
+                }),
+                &["realm", "name"],
+            ),
+            annotations: ToolAnnotations::mutating(false),
+        },
+        ToolDefinition {
+            name: "hekatekey_delete_client_scope",
+            description: "Permanently delete a client scope from a realm (`DELETE /admin/realms/{realm}/client-scopes/{scopeId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "scopeId": { "type": "string", "description": "Client scope UUID." }
+                }),
+                &["realm", "scopeId"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_delete_identity_provider",
+            description: "Permanently delete an OIDC or SAML identity provider and its mappers from a realm (`DELETE /admin/realms/{realm}/identity-provider/instances/{alias}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "alias": { "type": "string", "description": "Identity provider alias." }
+                }),
+                &["realm", "alias"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_rotate_client_secret",
+            description: "Rotate a confidential OAuth client's secret (`POST /admin/realms/{realm}/clients/{clientUuid}/client-secret`) or drop a previously rotated grace secret immediately (`DELETE .../client-secret/rotated` when `invalidateRotatedOnly` is true).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "clientUuid": { "type": "string", "description": "Client UUID." },
+                    "invalidateRotatedOnly": { "type": "boolean", "description": "When true, immediately revoke the old rotated secret grace hash instead of generating a new secret (default: false)." }
+                }),
+                &["realm", "clientUuid"],
+            ),
+            annotations: ToolAnnotations::destructive(false),
+        },
     ]
 }

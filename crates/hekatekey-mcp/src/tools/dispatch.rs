@@ -1,12 +1,17 @@
 //! Execution dispatcher for all Hekatekey MCP tools.
 
+use chrono::Utc;
 use serde_json::{json, Map, Value};
 
 use crate::client::AdminClient;
 use crate::error::McpError;
 use crate::security::validate_path_segment;
 
-use super::{opt_bool, opt_object, opt_segment, opt_str, push_pagination, req_segment, req_str};
+use super::offline;
+use super::{
+    opt_bool, opt_object, opt_segment, opt_str, opt_str_array, push_pagination, req_segment,
+    req_str,
+};
 
 pub(super) async fn execute(
     client: &AdminClient,
@@ -554,7 +559,337 @@ pub(super) async fn execute(
                 .await
         }
 
+        // ── 9. Offline PQC / OAuth Inspection & AI Agent Lifecycle ──────────
+        "hekatekey_inspect_token" => {
+            let token = req_str(args, "token")?;
+            offline::inspect_token(token, Utc::now().timestamp())
+        }
+        "hekatekey_compute_jwk_thumbprint" => {
+            let jwk = args.get("jwk").ok_or_else(|| McpError::InvalidArgument {
+                field: "jwk".into(),
+                reason: "required JSON object".into(),
+            })?;
+            offline::compute_jwk_thumbprint(jwk)
+        }
+        "hekatekey_check_discovery" => check_discovery(client, args).await,
+        "hekatekey_list_agents" => client.get_json("/organizations/current/agents", &[]).await,
+        "hekatekey_register_agent" => register_agent(client, args).await,
+        "hekatekey_disable_agent" => {
+            let agent_id = req_segment(args, "agentId")?;
+            let reason = req_str(args, "reason")?.trim();
+            if reason.is_empty() {
+                return Err(McpError::InvalidArgument {
+                    field: "reason".into(),
+                    reason: "required non-empty string".into(),
+                });
+            }
+            if reason.len() > 500 {
+                return Err(McpError::InvalidArgument {
+                    field: "reason".into(),
+                    reason: "must be at most 500 bytes".into(),
+                });
+            }
+            client
+                .post_json(
+                    &format!("/organizations/current/agents/{agent_id}/disable"),
+                    &[],
+                    Some(json!({ "reason": reason })),
+                )
+                .await
+        }
+
+        // ── 10. Additional Admin REST Operations ────────────────────────────
+        "hekatekey_whoami" => {
+            let realm = match opt_segment(args, "realm")? {
+                Some(r) => r,
+                None => "master".to_string(),
+            };
+            let mut query = Vec::new();
+            push_opt_str(args, "currentRealm", "currentRealm", &mut query)?;
+            client
+                .get_json(&format!("/admin/{realm}/console/whoami"), &query)
+                .await
+        }
+        "hekatekey_list_default_groups" => {
+            let realm = req_segment(args, "realm")?;
+            client
+                .get_json(&format!("/admin/realms/{realm}/default-groups"), &[])
+                .await
+        }
+        "hekatekey_add_default_group" => {
+            let realm = req_segment(args, "realm")?;
+            let group_id = req_segment(args, "groupId")?;
+            client
+                .put_json(
+                    &format!("/admin/realms/{realm}/default-groups/{group_id}"),
+                    &[],
+                    None,
+                )
+                .await
+        }
+        "hekatekey_remove_default_group" => {
+            let realm = req_segment(args, "realm")?;
+            let group_id = req_segment(args, "groupId")?;
+            client
+                .delete_json(
+                    &format!("/admin/realms/{realm}/default-groups/{group_id}"),
+                    &[],
+                )
+                .await
+        }
+        "hekatekey_test_smtp_connection" => test_smtp_connection(client, args).await,
+        "hekatekey_partial_import" => {
+            let realm = req_segment(args, "realm")?;
+            let policy = opt_str(args, "ifResourceExists")?.unwrap_or("FAIL");
+            if !matches!(policy, "FAIL" | "SKIP" | "OVERWRITE") {
+                return Err(McpError::InvalidArgument {
+                    field: "ifResourceExists".into(),
+                    reason: "must be `FAIL`, `SKIP`, or `OVERWRITE`".into(),
+                });
+            }
+            let mut payload = req_object(args, "representation")?.clone();
+            payload.insert("ifResourceExists".into(), Value::String(policy.into()));
+            client
+                .post_json(
+                    &format!("/admin/realms/{realm}/partialImport"),
+                    &[],
+                    Some(Value::Object(payload)),
+                )
+                .await
+        }
+        "hekatekey_create_client_scope" => {
+            let realm = req_segment(args, "realm")?;
+            let name = req_str(args, "name")?;
+            let protocol = opt_str(args, "protocol")?.unwrap_or("openid-connect");
+            if !matches!(protocol, "openid-connect" | "saml") {
+                return Err(McpError::InvalidArgument {
+                    field: "protocol".into(),
+                    reason: "must be `openid-connect` or `saml`".into(),
+                });
+            }
+            let mut body = Map::new();
+            body.insert("name".into(), Value::String(name.into()));
+            body.insert("protocol".into(), Value::String(protocol.into()));
+            copy_opt_str(args, &mut body, "description")?;
+            if let Some(attrs) = opt_object(args, "attributes")? {
+                body.insert("attributes".into(), Value::Object(attrs.clone()));
+            }
+            client
+                .post_json(
+                    &format!("/admin/realms/{realm}/client-scopes"),
+                    &[],
+                    Some(Value::Object(body)),
+                )
+                .await
+        }
+        "hekatekey_delete_client_scope" => {
+            let realm = req_segment(args, "realm")?;
+            let scope_id = req_segment(args, "scopeId")?;
+            client
+                .delete_json(
+                    &format!("/admin/realms/{realm}/client-scopes/{scope_id}"),
+                    &[],
+                )
+                .await
+        }
+        "hekatekey_delete_identity_provider" => {
+            let realm = req_segment(args, "realm")?;
+            let alias = req_segment(args, "alias")?;
+            client
+                .delete_json(
+                    &format!("/admin/realms/{realm}/identity-provider/instances/{alias}"),
+                    &[],
+                )
+                .await
+        }
+        "hekatekey_rotate_client_secret" => {
+            let realm = req_segment(args, "realm")?;
+            let client_uuid = req_segment(args, "clientUuid")?;
+            let invalidate_rotated_only = opt_bool(args, "invalidateRotatedOnly")?.unwrap_or(false);
+            if invalidate_rotated_only {
+                client
+                    .delete_json(
+                        &format!(
+                            "/admin/realms/{realm}/clients/{client_uuid}/client-secret/rotated"
+                        ),
+                        &[],
+                    )
+                    .await
+            } else {
+                client
+                    .post_json(
+                        &format!("/admin/realms/{realm}/clients/{client_uuid}/client-secret"),
+                        &[],
+                        None,
+                    )
+                    .await
+            }
+        }
+
         other => Err(McpError::UnknownTool(other.to_string())),
+    }
+}
+
+async fn check_discovery(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let kind = opt_str(args, "kind")?.unwrap_or("oidc");
+    let suffix = match kind {
+        "oidc" => "/.well-known/openid-configuration",
+        "oauth" => "/.well-known/oauth-authorization-server",
+        "protected-resource" => "/.well-known/oauth-protected-resource",
+        _ => {
+            return Err(McpError::InvalidArgument {
+                field: "kind".into(),
+                reason: "must be `oidc`, `oauth`, or `protected-resource`".into(),
+            });
+        }
+    };
+    let path = match opt_segment(args, "realm")? {
+        Some(realm) => format!("/realms/{realm}{suffix}"),
+        None => suffix.to_string(),
+    };
+    let doc = client.get_public_json(&path, &[]).await?;
+    let obj = doc.as_object();
+    let pqc_algs: Vec<String> = obj
+        .and_then(|m| m.get("id_token_signing_alg_values_supported"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|alg| {
+                    alg.get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("ML-DSA"))
+                })
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let dpop_algs = obj
+        .and_then(|m| m.get("dpop_signing_alg_values_supported"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    Ok(json!({
+        "url": format!("{}{}", client.base_url(), path),
+        "kind": kind,
+        "issuer": obj.and_then(|m| m.get("issuer")).cloned().unwrap_or(Value::Null),
+        "post_quantum_algs": pqc_algs,
+        "dpop_algs": dpop_algs,
+        "par_endpoint": obj
+            .and_then(|m| m.get("pushed_authorization_request_endpoint"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "ciba_endpoint": obj
+            .and_then(|m| m.get("backchannel_authentication_endpoint"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "authorization_servers": obj
+            .and_then(|m| m.get("authorization_servers"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        "raw": doc,
+    }))
+}
+
+async fn register_agent(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let name = req_str(args, "name")?.trim();
+    if name.is_empty() {
+        return Err(McpError::InvalidArgument {
+            field: "name".into(),
+            reason: "required non-empty string".into(),
+        });
+    }
+    let jwks = args.get("jwks").ok_or_else(|| McpError::InvalidArgument {
+        field: "jwks".into(),
+        reason: "required public JWK Set object".into(),
+    })?;
+    // Strictly validate public JWKS (and reject any private key material) before sending.
+    offline::validate_public_jwks(jwks)?;
+
+    let scopes = opt_str_array(args, "scopes")?;
+    let resources = opt_str_array(args, "resources")?;
+    let may_act_for = opt_str(args, "mayActFor")?.unwrap_or("sponsor");
+    if !matches!(may_act_for, "none" | "sponsor" | "members") {
+        return Err(McpError::InvalidArgument {
+            field: "mayActFor".into(),
+            reason: "must be `none`, `sponsor`, or `members`".into(),
+        });
+    }
+    let dpop = opt_bool(args, "dpopBoundAccessTokens")?.unwrap_or(true);
+
+    let mut payload = Map::new();
+    payload.insert("name".into(), Value::String(name.into()));
+    payload.insert("scopes".into(), json!(scopes));
+    payload.insert("resources".into(), json!(resources));
+    payload.insert("mayActFor".into(), Value::String(may_act_for.into()));
+    payload.insert("dpopBoundAccessTokens".into(), Value::Bool(dpop));
+    payload.insert("jwks".into(), jwks.clone());
+    copy_opt_str(args, &mut payload, "description")?;
+    copy_opt_str(args, &mut payload, "sponsorUserId")?;
+    copy_opt_str(args, &mut payload, "expiresAt")?;
+
+    client
+        .post_json(
+            "/organizations/current/agents",
+            &[],
+            Some(Value::Object(payload)),
+        )
+        .await
+}
+
+async fn test_smtp_connection(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let realm = req_segment(args, "realm")?;
+    let host = req_str(args, "host")?;
+    let from = req_str(args, "from")?;
+
+    let mut payload = Map::new();
+    payload.insert("host".into(), Value::String(host.into()));
+    payload.insert("from".into(), Value::String(from.into()));
+    for key in [
+        "port",
+        "fromDisplayName",
+        "replyTo",
+        "replyToDisplayName",
+        "envelopeFrom",
+        "user",
+        "password",
+    ] {
+        copy_opt_str(args, &mut payload, key)?;
+    }
+    for key in ["ssl", "starttls", "auth"] {
+        if let Some(flag) = opt_bool(args, key)? {
+            payload.insert(key.into(), Value::String(flag.to_string()));
+        }
+    }
+
+    let result = client
+        .post_json(
+            &format!("/admin/realms/{realm}/testSMTPConnection"),
+            &[],
+            Some(Value::Object(payload)),
+        )
+        .await;
+
+    match result {
+        Ok(_) => Ok(json!({ "ok": true, "host": host, "from": from })),
+        Err(err) => Err(match err {
+            McpError::Api { status, .. } => McpError::Api {
+                status,
+                message: format!("SMTP connection test failed (HTTP {status})"),
+            },
+            McpError::Transport(_) => {
+                McpError::Transport("SMTP connection test transport error".into())
+            }
+            other => other,
+        }),
     }
 }
 

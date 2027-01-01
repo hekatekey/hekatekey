@@ -407,11 +407,11 @@ async fn full_stdio_lifecycle_and_admin_tools_with_bearer() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26" }
+            "params": { "protocolVersion": "2025-11-25" }
         }),
     )
     .await;
-    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init["result"]["serverInfo"]["name"], "hekatekey-mcp");
 
     // 2. notifications/initialized (emits no response)
@@ -438,7 +438,7 @@ async fn full_stdio_lifecycle_and_admin_tools_with_bearer() {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     )
     .await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 47);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 63);
 
     // 5. health + discovery
     let health = tool_json(
@@ -652,10 +652,18 @@ async fn full_stdio_lifecycle_and_admin_tools_with_bearer() {
     );
     assert_eq!(uma[0]["name"], "Orders");
 
-    let unknown = rpc_roundtrip(
+    let prompts = rpc_roundtrip(
         &mut writer,
         &mut reader,
         json!({ "jsonrpc": "2.0", "id": 16, "method": "prompts/list" }),
+    )
+    .await;
+    assert_eq!(prompts["result"]["prompts"][0]["name"], "audit_agent_token");
+
+    let unknown = rpc_roundtrip(
+        &mut writer,
+        &mut reader,
+        json!({ "jsonrpc": "2.0", "id": 17, "method": "unknown/method" }),
     )
     .await;
     assert_eq!(unknown["error"]["code"], ERR_METHOD_NOT_FOUND);

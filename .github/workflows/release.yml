@@ -239,6 +239,7 @@ jobs:
             org.opencontainers.image.url=https://hekatekey.dev
             org.opencontainers.image.source=https://github.com/hekatekey/hekatekey
             org.opencontainers.image.licenses=Apache-2.0
+            io.modelcontextprotocol.server.name=io.github.hekatekey/hekatekey-mcp
           outputs: type=image,name=ghcr.io/hekatekey/hekatekey,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
