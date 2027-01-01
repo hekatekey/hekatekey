@@ -51,9 +51,9 @@ const MAX_ALIAS_LEN: usize = 255;
 const MAX_DESC_LEN: usize = 1024;
 const MAX_FLOW_DEPTH: usize = 8;
 
-const COMBINED_X509_PASSWORD_ERR: &str =
-    "Combining REQUIRED X.509 authentication with REQUIRED password authentication in the same flow or subflow is not supported";
-const INVALID_FLOW_GRAPH_ERR: &str =
+pub const COMBINED_X509_PASSWORD_ERR: &str =
+    "Combining REQUIRED X.509 authentication with REQUIRED password or passkey authentication, or placing X.509/password/passkey in a CONDITIONAL subflow with X.509, is not supported";
+pub const INVALID_FLOW_GRAPH_ERR: &str =
     "Authentication flow contains a missing, cyclic, or excessively nested active subflow";
 
 /// Normalized custom flows, referenced authenticator configs, and flow bindings
@@ -167,16 +167,47 @@ fn validate_config_entry(
     Ok((alias, cleaned))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FlowAuthSummary {
-    has_active_x509: bool,
-    has_active_password: bool,
-    requires_x509: bool,
-    requires_password: bool,
-    allows_x509_without_password: bool,
-    allows_password_without_x509: bool,
-    has_combined_required: bool,
-    has_invalid_subflow: bool,
+pub fn sort_executions_by_priority(executions: &mut Vec<Value>) {
+    let mut indexed: Vec<(i64, usize, Value)> = executions
+        .drain(..)
+        .enumerate()
+        .map(|(i, exec)| {
+            let prio = exec
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or((i as i64 + 1) * 10);
+            (prio, i, exec)
+        })
+        .collect();
+    indexed.sort_by_key(|(prio, i, _)| (*prio, *i));
+    *executions = indexed.into_iter().map(|(_, _, exec)| exec).collect();
+}
+
+pub fn config_id_of(execution: &Value) -> Option<&str> {
+    execution
+        .get("authenticatorConfig")
+        .or_else(|| execution.get("authenticationConfig"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowAuthSummary {
+    pub has_active_x509: bool,
+    pub has_active_password: bool,
+    pub has_active_passkey: bool,
+    pub requires_x509: bool,
+    pub requires_password: bool,
+    pub requires_passkey: bool,
+    pub allows_x509_alone: bool,
+    pub allows_password_without_x509: bool,
+    pub allows_passkey_without_x509: bool,
+    pub has_conditional_password_or_passkey: bool,
+    pub has_combined_required: bool,
+    pub has_invalid_subflow: bool,
+    /// `Some(config_id)` for the first reachable X.509 execution along an
+    /// `allows_x509_alone` branch (`Some(None)` if it uses default config).
+    pub x509_config_id: Option<Option<String>>,
 }
 
 fn is_password_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
@@ -190,12 +221,17 @@ fn is_password_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
     }
 }
 
-fn summarize_x509_flow_rec(
+fn is_passkey_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
+    x509_provider != "direct-grant-auth-x509-username"
+        && provider == "webauthn-authenticator-passwordless"
+}
+
+pub fn summarize_x509_flow_rec(
     flows: &[Value],
     current_flow: &Value,
     x509_provider: &str,
     depth: usize,
-    visited: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
 ) -> FlowAuthSummary {
     if depth > MAX_FLOW_DEPTH {
         return FlowAuthSummary {
@@ -209,7 +245,7 @@ fn summarize_x509_flow_rec(
             ..FlowAuthSummary::default()
         };
     };
-    if !visited.insert(flow_id.to_string()) {
+    if !visiting.insert(flow_id.to_string()) {
         return FlowAuthSummary {
             has_invalid_subflow: true,
             ..FlowAuthSummary::default()
@@ -221,31 +257,18 @@ fn summarize_x509_flow_rec(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    execs.sort_by_key(|e| e.get("priority").and_then(Value::as_i64).unwrap_or(0));
+    sort_executions_by_priority(&mut execs);
 
-    let mut req_has_x509 = false;
-    let mut req_has_password = false;
-    let mut req_requires_x509 = false;
-    let mut req_requires_password = false;
-    let mut req_has_combined = false;
-    let mut req_has_invalid_subflow = false;
-
-    let mut alt_has_x509 = false;
-    let mut alt_has_password = false;
-    let mut alt_any_allows_x509_without_pw = false;
-    let mut alt_any_allows_pw_without_x509 = false;
-    let mut alt_all_require_x509 = true;
-    let mut alt_all_require_password = true;
-    let mut alt_count = 0usize;
-    let mut alt_has_combined = false;
-    let mut alt_has_invalid_subflow = false;
+    let mut required_children = Vec::new();
+    let mut alternative_children = Vec::new();
+    let mut conditional_children = Vec::new();
 
     for exec in execs {
         let req = exec
             .get("requirement")
             .and_then(Value::as_str)
             .unwrap_or("DISABLED");
-        if !matches!(req, "REQUIRED" | "ALTERNATIVE" | "CONDITIONAL") {
+        if req == "DISABLED" {
             continue;
         }
         let is_subflow = exec
@@ -255,7 +278,7 @@ fn summarize_x509_flow_rec(
             .unwrap_or(false)
             || exec.get("flowId").and_then(Value::as_str).is_some();
 
-        let item = if is_subflow {
+        let child = if is_subflow {
             let sub = exec
                 .get("flowId")
                 .and_then(Value::as_str)
@@ -265,8 +288,8 @@ fn summarize_x509_flow_rec(
                         .find(|f| f.get("id").and_then(Value::as_str) == Some(sub_id))
                 });
             match sub {
-                Some(sub_flow) => {
-                    summarize_x509_flow_rec(flows, sub_flow, x509_provider, depth + 1, visited)
+                Some(sub) => {
+                    summarize_x509_flow_rec(flows, sub, x509_provider, depth + 1, visiting)
                 }
                 None => FlowAuthSummary {
                     has_invalid_subflow: true,
@@ -274,85 +297,203 @@ fn summarize_x509_flow_rec(
                 },
             }
         } else {
-            let provider = exec
+            let Some(provider) = exec
                 .get("providerId")
                 .or_else(|| exec.get("authenticator"))
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            if provider == x509_provider {
-                FlowAuthSummary {
-                    has_active_x509: true,
-                    requires_x509: true,
-                    allows_x509_without_password: true,
-                    ..FlowAuthSummary::default()
-                }
-            } else if is_password_provider_for_x509(provider, x509_provider) {
-                FlowAuthSummary {
-                    has_active_password: true,
-                    requires_password: true,
-                    allows_password_without_x509: true,
-                    ..FlowAuthSummary::default()
-                }
-            } else {
-                FlowAuthSummary::default()
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let is_x509 = provider == x509_provider;
+            let is_pwd = is_password_provider_for_x509(provider, x509_provider);
+            let is_passkey = is_passkey_provider_for_x509(provider, x509_provider);
+            FlowAuthSummary {
+                has_active_x509: is_x509,
+                has_active_password: is_pwd,
+                has_active_passkey: is_passkey,
+                requires_x509: is_x509,
+                requires_password: is_pwd,
+                requires_passkey: is_passkey,
+                allows_x509_alone: is_x509,
+                allows_password_without_x509: is_pwd,
+                allows_passkey_without_x509: is_passkey,
+                has_conditional_password_or_passkey: false,
+                has_combined_required: false,
+                has_invalid_subflow: false,
+                x509_config_id: is_x509.then(|| config_id_of(&exec).map(str::to_string)),
             }
         };
 
-        if req == "REQUIRED" {
-            req_has_x509 |= item.has_active_x509;
-            req_has_password |= item.has_active_password;
-            req_requires_x509 |= item.requires_x509;
-            req_requires_password |= item.requires_password;
-            req_has_combined |= item.has_combined_required;
-            req_has_invalid_subflow |= item.has_invalid_subflow;
-        } else if req == "ALTERNATIVE" {
-            alt_count += 1;
-            alt_has_x509 |= item.has_active_x509;
-            alt_has_password |= item.has_active_password;
-            alt_any_allows_x509_without_pw |= item.allows_x509_without_password;
-            alt_any_allows_pw_without_x509 |= item.allows_password_without_x509;
-            alt_all_require_x509 &= item.requires_x509;
-            alt_all_require_password &= item.requires_password;
-            alt_has_combined |= item.has_combined_required;
-            alt_has_invalid_subflow |= item.has_invalid_subflow;
-        } else {
-            // CONDITIONAL subflow/execution.
-            req_has_x509 |= item.has_active_x509;
-            req_has_password |= item.has_active_password;
-            req_has_combined |= item.has_combined_required;
-            req_has_invalid_subflow |= item.has_invalid_subflow;
+        match req {
+            "REQUIRED" => required_children.push(child),
+            "ALTERNATIVE" => alternative_children.push(child),
+            "CONDITIONAL" => conditional_children.push(child),
+            _ => {}
         }
     }
 
-    visited.remove(flow_id);
+    visiting.remove(flow_id);
 
-    let has_active_x509 = req_has_x509 || alt_has_x509;
-    let has_active_password = req_has_password || alt_has_password;
-    let requires_x509 = req_requires_x509 || (alt_count > 0 && alt_all_require_x509);
-    let requires_password = req_requires_password || (alt_count > 0 && alt_all_require_password);
-    let has_combined_required = req_has_combined
-        || alt_has_combined
-        || (req_requires_x509 && req_requires_password)
-        || (req_requires_x509 && alt_count > 0 && alt_all_require_password)
-        || (req_requires_password && alt_count > 0 && alt_all_require_x509);
+    let all_children = required_children
+        .iter()
+        .chain(alternative_children.iter())
+        .chain(conditional_children.iter());
+    let child_combined = all_children.clone().any(|c| c.has_combined_required);
+    let has_invalid_subflow = all_children.clone().any(|c| c.has_invalid_subflow);
 
-    let allows_x509_without_password = !requires_password
-        && ((req_requires_x509 && (alt_count == 0 || !alt_all_require_password))
-            || (!req_requires_password && alt_any_allows_x509_without_pw));
-    let allows_password_without_x509 = !requires_x509
-        && ((req_requires_password && (alt_count == 0 || !alt_all_require_x509))
-            || (!req_requires_x509 && alt_any_allows_pw_without_x509));
+    // Follow Keycloak's DefaultAuthenticationFlow semantics: when a flow or
+    // subflow contains any REQUIRED execution/subflow, ALTERNATIVE siblings at
+    // that exact level are ignored and cannot satisfy the flow on their own.
+    let has_required = !required_children.is_empty();
+    let effective_primary = if has_required {
+        &required_children
+    } else {
+        &alternative_children
+    };
+
+    let cond_has_x509 = conditional_children.iter().any(|c| c.has_active_x509);
+    let cond_has_pwd_or_pk = conditional_children.iter().any(|c| {
+        c.has_active_password || c.has_active_passkey || c.has_conditional_password_or_passkey
+    });
+    let has_conditional_password_or_passkey = cond_has_pwd_or_pk
+        || effective_primary
+            .iter()
+            .any(|c| c.has_conditional_password_or_passkey);
+
+    let has_active_x509 = effective_primary.iter().any(|c| c.has_active_x509) || cond_has_x509;
+    let has_active_password = effective_primary.iter().any(|c| c.has_active_password)
+        || conditional_children.iter().any(|c| c.has_active_password);
+    let has_active_passkey = effective_primary.iter().any(|c| c.has_active_passkey)
+        || conditional_children.iter().any(|c| c.has_active_passkey);
+
+    let (req_x509, req_pwd, req_passkey) = if has_required {
+        (
+            required_children.iter().any(|c| c.requires_x509),
+            required_children.iter().any(|c| c.requires_password),
+            required_children.iter().any(|c| c.requires_passkey),
+        )
+    } else if !alternative_children.is_empty() {
+        (
+            alternative_children.iter().all(|c| c.requires_x509),
+            alternative_children.iter().all(|c| c.requires_password),
+            alternative_children.iter().all(|c| c.requires_passkey),
+        )
+    } else {
+        (false, false, false)
+    };
+
+    let has_combined_required = child_combined
+        || (req_x509 && (req_pwd || req_passkey))
+        || cond_has_x509
+        || (has_active_x509 && has_conditional_password_or_passkey);
+
+    let (allows_x509_alone, allows_password_without_x509, allows_passkey_without_x509) =
+        if has_combined_required || has_invalid_subflow {
+            (false, false, false)
+        } else if has_required {
+            (
+                !req_pwd && !req_passkey && required_children.iter().any(|c| c.allows_x509_alone),
+                !req_x509
+                    && !req_passkey
+                    && required_children
+                        .iter()
+                        .any(|c| c.allows_password_without_x509),
+                !req_x509
+                    && !req_pwd
+                    && required_children
+                        .iter()
+                        .any(|c| c.allows_passkey_without_x509),
+            )
+        } else {
+            (
+                alternative_children.iter().any(|c| c.allows_x509_alone),
+                alternative_children
+                    .iter()
+                    .any(|c| c.allows_password_without_x509),
+                alternative_children
+                    .iter()
+                    .any(|c| c.allows_passkey_without_x509),
+            )
+        };
+
+    let x509_config_id = if allows_x509_alone {
+        effective_primary
+            .iter()
+            .filter(|c| c.allows_x509_alone)
+            .find_map(|c| c.x509_config_id.clone())
+    } else {
+        None
+    };
 
     FlowAuthSummary {
         has_active_x509,
         has_active_password,
-        requires_x509,
-        requires_password,
-        allows_x509_without_password,
+        has_active_passkey,
+        requires_x509: req_x509,
+        requires_password: req_pwd,
+        requires_passkey: req_passkey,
+        allows_x509_alone,
         allows_password_without_x509,
+        allows_passkey_without_x509,
+        has_conditional_password_or_passkey,
         has_combined_required,
-        has_invalid_subflow: req_has_invalid_subflow || alt_has_invalid_subflow,
+        has_invalid_subflow,
+        x509_config_id,
     }
+}
+
+pub fn summarize_x509_flow(
+    flows: &[Value],
+    root_alias: &str,
+    x509_provider: &str,
+) -> Option<FlowAuthSummary> {
+    let root = flows
+        .iter()
+        .find(|f| f.get("alias").and_then(Value::as_str) == Some(root_alias))?;
+    let mut visiting = HashSet::new();
+    Some(summarize_x509_flow_rec(
+        flows,
+        root,
+        x509_provider,
+        0,
+        &mut visiting,
+    ))
+}
+
+pub fn validate_x509_flow_combination(
+    flows: &[Value],
+    root_alias: &str,
+    x509_provider: &str,
+) -> Result<(), String> {
+    if let Some(summary) = summarize_x509_flow(flows, root_alias, x509_provider) {
+        if summary.has_invalid_subflow {
+            return Err(INVALID_FLOW_GRAPH_ERR.to_string());
+        }
+        if summary.has_combined_required {
+            return Err(COMBINED_X509_PASSWORD_ERR.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_all_x509_flow_combinations(flows: &[Value]) -> Result<(), String> {
+    for flow in flows {
+        for x509_provider in [
+            "auth-x509-client-username-form",
+            "direct-grant-auth-x509-username",
+        ] {
+            let mut visiting = HashSet::new();
+            let summary = summarize_x509_flow_rec(flows, flow, x509_provider, 0, &mut visiting);
+            if summary.has_invalid_subflow {
+                return Err(INVALID_FLOW_GRAPH_ERR.to_string());
+            }
+            if summary.has_combined_required {
+                return Err(COMBINED_X509_PASSWORD_ERR.to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_flow_graph_rec(
@@ -936,6 +1077,50 @@ mod tests {
         assert!(
             errs.iter().any(|e| e.contains("Combining REQUIRED X.509")),
             "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn refuses_required_x509_with_required_passkey_and_conditional_x509() {
+        let passkey_body: Map<String, Value> = serde_json::from_value(json!({
+            "browserFlow": "x509-plus-passkey",
+            "authenticationFlows": [{
+                "alias": "x509-plus-passkey",
+                "providerId": "basic-flow",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "authenticator": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                    { "authenticator": "webauthn-authenticator-passwordless", "requirement": "REQUIRED", "priority": 20 }
+                ]
+            }]
+        }))
+        .unwrap();
+        let errs =
+            plan_imported_flows("acme", &passkey_body, |_, _| false, |_, _| false).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("Combining REQUIRED X.509")),
+            "{errs:?}"
+        );
+
+        let cond_body: Map<String, Value> = serde_json::from_value(json!({
+            "browserFlow": "cond-x509",
+            "authenticationFlows": [{
+                "alias": "cond-x509",
+                "providerId": "basic-flow",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "authenticator": "auth-x509-client-username-form", "requirement": "CONDITIONAL", "priority": 10 }
+                ]
+            }]
+        }))
+        .unwrap();
+        let cond_errs =
+            plan_imported_flows("acme", &cond_body, |_, _| false, |_, _| false).unwrap_err();
+        assert!(
+            cond_errs
+                .iter()
+                .any(|e| e.contains("Combining REQUIRED X.509")),
+            "{cond_errs:?}"
         );
     }
 

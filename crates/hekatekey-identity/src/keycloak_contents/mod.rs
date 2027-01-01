@@ -658,6 +658,15 @@ impl Reader<'_> {
                 if cid == "account" {
                     continue;
                 }
+                if cid == REALM_MANAGEMENT {
+                    if !arr.is_empty() {
+                        self.refused.invalid(
+                            "defaultRole",
+                            "realm-management roles cannot be added to defaultRole composites",
+                        );
+                    }
+                    continue;
+                }
                 let mut valid = Vec::new();
                 for val in arr {
                     let Some(name) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -668,12 +677,7 @@ impl Reader<'_> {
                         continue;
                     };
                     let key = (Some(cid.clone()), name.to_string());
-                    let is_admin_role =
-                        cid == REALM_MANAGEMENT && AdminRole::ALL.iter().any(|r| r.name() == name);
-                    if !is_admin_role
-                        && !self.roles.contains_key(&key)
-                        && !self.known_roles.contains(&key)
-                    {
+                    if !self.roles.contains_key(&key) && !self.known_roles.contains(&key) {
                         self.refused.invalid(
                             "defaultRole",
                             &format!("no role {name} of client {cid} in the representation"),

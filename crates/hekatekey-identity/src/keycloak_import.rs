@@ -3219,6 +3219,28 @@ fn plan_identity_provider_mappers(export: &RealmExport, report: &mut Report) -> 
     out
 }
 
+fn is_valid_org_redirect_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 4000 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => match parsed.host() {
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 fn plan_organizations(export: &RealmExport, report: &mut Report) -> Vec<NewOrganization> {
     let mut out = Vec::new();
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
@@ -3263,11 +3285,7 @@ fn plan_organizations(export: &RealmExport, report: &mut Report) -> Vec<NewOrgan
             .get("redirectUrl")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 4000
-                    && (s.starts_with("https://") || s.starts_with("http://localhost"))
-            })
+            .filter(|s| is_valid_org_redirect_url(s))
             .map(str::to_string);
         let mut domains = Vec::new();
         if let Some(raw_domains) = obj.get("domains").and_then(Value::as_array) {
@@ -4398,6 +4416,34 @@ mod tests {
             }),
             "expected finding naming saml_assertion_consumer_url_post, got: {:?}",
             plan.findings
+        );
+    }
+
+    #[test]
+    fn organization_redirect_url_rejects_localhost_prefix_spoofing() {
+        let realm = export(serde_json::json!({
+            "realm": "acme",
+            "organizations": [
+                { "name": "Spoof", "alias": "spoof", "redirectUrl": "http://localhost.evil/cb" },
+                { "name": "Loopback", "alias": "loopback", "redirectUrl": "http://localhost:3000/cb" },
+                { "name": "Ipv4Loop", "alias": "ipv4loop", "redirectUrl": "http://127.0.0.1:8080/cb" },
+                { "name": "HttpsOrg", "alias": "httpsorg", "redirectUrl": "https://example.com/cb" }
+            ]
+        }));
+        let plan = plan_import(&realm, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(plan.organizations.len(), 4);
+        assert_eq!(plan.organizations[0].redirect_url, None);
+        assert_eq!(
+            plan.organizations[1].redirect_url.as_deref(),
+            Some("http://localhost:3000/cb")
+        );
+        assert_eq!(
+            plan.organizations[2].redirect_url.as_deref(),
+            Some("http://127.0.0.1:8080/cb")
+        );
+        assert_eq!(
+            plan.organizations[3].redirect_url.as_deref(),
+            Some("https://example.com/cb")
         );
     }
 }

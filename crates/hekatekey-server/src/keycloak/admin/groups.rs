@@ -10,6 +10,7 @@ use axum::Json;
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::group::Group;
+use hekatekey_identity::keycloak_admin_roles::AdminRoles;
 use hekatekey_identity::keycloak_representation::group;
 use hekatekey_identity::keycloak_storage::{DEFAULT_GROUPS_DOC_FIELD, MAX_DEFAULT_GROUPS};
 use serde::Deserialize;
@@ -294,7 +295,15 @@ async fn create_or_move(
                 admin.check_grants(realm, &group_grants(state, realm.org_id, old_parent).await?)?;
             }
             if let Some(new_parent) = parent {
-                admin.check_grants(realm, &group_grants(state, realm.org_id, new_parent).await?)?;
+                let new_parent_grants = group_grants(state, realm.org_id, new_parent).await?;
+                admin.check_grants(realm, &new_parent_grants)?;
+                if existing.parent_group_id != parent
+                    && !AdminRoles::among(realm.org_id, &new_parent_grants).is_empty()
+                    && subtree_contains_default_group(state, realm.org_id, existing.group_id)
+                        .await?
+                {
+                    admin.check_vouching()?;
+                }
             }
             let attributes = group::attributes(&body)?;
             let description = group::description(&body)?;
@@ -654,6 +663,44 @@ async fn prune_default_groups(
     Ok(())
 }
 
+/// Stored default group UUIDs for `org_id`.
+pub(super) async fn default_group_ids(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<Uuid>> {
+    let doc = state.keycloak().realm_document(org_id).await?;
+    Ok(default_group_ids_of(&doc))
+}
+
+/// Whether `root_group_id` itself or any descendant group under it is currently
+/// registered as a realm default group.
+pub(super) async fn subtree_contains_default_group(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    root_group_id: Uuid,
+) -> KcResult<bool> {
+    let defaults = default_group_ids(state, org_id).await?;
+    if defaults.is_empty() {
+        return Ok(false);
+    }
+    if defaults.contains(&root_group_id) {
+        return Ok(true);
+    }
+    let all = state.storage.groups.list_groups_for_org(org_id).await?;
+    let mut subtree: HashSet<Uuid> = HashSet::from([root_group_id]);
+    loop {
+        let before = subtree.len();
+        for g in &all {
+            if g.parent_group_id
+                .is_some_and(|parent| subtree.contains(&parent))
+            {
+                subtree.insert(g.group_id);
+            }
+        }
+        if subtree.len() == before {
+            break;
+        }
+    }
+    Ok(defaults.iter().any(|id| subtree.contains(id)))
+}
+
 /// Live default groups for `org_id` as `(path, Group)` in stored order.
 async fn resolved_default_groups(
     state: &HekatekeyState,
@@ -725,9 +772,9 @@ pub(super) async fn validate_default_group_paths(
                 )));
             }
             let grants = group_grants(state, realm.org_id, group.group_id).await?;
-            if !grants.is_empty() {
+            admin.check_grants(realm, &grants)?;
+            if !AdminRoles::among(realm.org_id, &grants).is_empty() {
                 admin.check_vouching()?;
-                admin.check_grants(realm, &grants)?;
             }
             next_ids.push(group.group_id);
         }
@@ -830,9 +877,9 @@ pub(super) async fn add_default_group(
     let realm = admin.realm(&state, &realm).await?;
     let (_, group) = find(&state, &realm, &group_id).await?;
     let grants = group_grants(&state, realm.org_id, group.group_id).await?;
-    if !grants.is_empty() {
+    admin.check_grants(&realm, &grants)?;
+    if !AdminRoles::among(realm.org_id, &grants).is_empty() {
         admin.check_vouching()?;
-        admin.check_grants(&realm, &grants)?;
     }
     let target = group.group_id;
     state

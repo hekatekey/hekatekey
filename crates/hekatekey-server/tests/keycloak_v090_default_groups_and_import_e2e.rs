@@ -501,6 +501,82 @@ async fn post_admin_realms_imports_all_p0_entities_and_refuses_unsafe_flows_and_
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
 
+    // (a2) combined REQUIRED X.509 + REQUIRED passkey flow -> 400
+    let (status, body) = send(
+        app,
+        bearer(
+            "POST",
+            "/admin/realms",
+            tok,
+            Some(json!({
+                "realm": "bad-x509-pk-realm",
+                "enabled": true,
+                "browserFlow": "x509-plus-pk",
+                "authenticationFlows": [{
+                    "alias": "x509-plus-pk",
+                    "providerId": "basic-flow",
+                    "topLevel": true,
+                    "authenticationExecutions": [
+                        { "authenticator": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                        { "authenticator": "webauthn-authenticator-passwordless", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                }]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
+    // (a3) CONDITIONAL X.509 flow -> 400
+    let (status, body) = send(
+        app,
+        bearer(
+            "POST",
+            "/admin/realms",
+            tok,
+            Some(json!({
+                "realm": "bad-x509-cond-realm",
+                "enabled": true,
+                "browserFlow": "x509-cond",
+                "authenticationFlows": [{
+                    "alias": "x509-cond",
+                    "providerId": "basic-flow",
+                    "topLevel": true,
+                    "authenticationExecutions": [
+                        { "authenticator": "auth-x509-client-username-form", "requirement": "CONDITIONAL", "priority": 10 }
+                    ]
+                }]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
+    // (a4) realm-management role in defaultRole.composites -> 400
+    let (status, body) = send(
+        app,
+        bearer(
+            "POST",
+            "/admin/realms",
+            tok,
+            Some(json!({
+                "realm": "bad-default-role-rm",
+                "enabled": true,
+                "defaultRole": {
+                    "name": "default-roles-bad-default-role-rm",
+                    "composite": true,
+                    "composites": {
+                        "client": {
+                            "realm-management": ["view-users"]
+                        }
+                    }
+                }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+
     // (b) cyclic subflow -> 400
     let (status, body) = send(
         app,
@@ -1166,4 +1242,249 @@ async fn cli_realm_import_persists_disabled_client_secret_jwt_device_ciba_and_re
     .await;
     assert_eq!(consents.as_array().unwrap().len(), 1);
     assert_eq!(consents[0]["clientId"], "disabled-jwt-app");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_groups_enforce_vouching_on_post_marking_role_grant_and_move() {
+    let Some(world) = world("kc_dg_vouching").await else {
+        return;
+    };
+    let app = &world.app;
+    let tok = &world.owner.api;
+    let realm = "acme";
+
+    // Create a service account client holding `realm-management/realm-admin`
+    // (a limited caller: passes `check_grants` for all realm-management roles
+    // but fails `check_vouching`).
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/clients"),
+            tok,
+            Some(json!({
+                "clientId": "limited-sa",
+                "secret": "test-limited-sa-secret",
+                "standardFlowEnabled": false,
+                "serviceAccountsEnabled": true
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, sa_clients) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/clients?clientId=limited-sa"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    let sa_client_id = sa_clients[0]["id"].as_str().unwrap();
+    let (_, sa_user) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/clients/{sa_client_id}/service-account-user"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    let sa_user_id = sa_user["id"].as_str().unwrap();
+
+    let (_, rm_clients) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/clients?clientId=realm-management"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    let rm_id = rm_clients[0]["id"].as_str().unwrap();
+    let (_, rm_admin_role) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/clients/{rm_id}/roles/realm-admin"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    let (_, view_users_role) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/clients/{rm_id}/roles/view-users"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/users/{sa_user_id}/role-mappings/clients/{rm_id}"),
+            tok,
+            Some(json!([rm_admin_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Mint an access token for `limited-sa`.
+    let token_resp = raw_send(
+        reqwest::Client::new()
+            .post(app.url(&format!("/realms/{realm}/protocol/openid-connect/token")))
+            .basic_auth("limited-sa", Some("test-limited-sa-secret"))
+            .form(&[("grant_type", "client_credentials")]),
+    )
+    .await;
+    assert_eq!(token_resp.status, 200, "{}", token_resp.text);
+    let limited_token = token_resp.body["access_token"].as_str().unwrap();
+    let limited = hekatekey_server::testing::scim::bearer(limited_token);
+
+    // Create `/plain`, `/parent` -> `/parent/child`, and privileged `/priv` (holding `view-users`).
+    for name in ["plain", "parent", "priv"] {
+        let (status, _) = send(
+            app,
+            bearer(
+                "POST",
+                &format!("/admin/realms/{realm}/groups"),
+                tok,
+                Some(json!({ "name": name })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (_, all_groups) = send(
+        app,
+        bearer("GET", &format!("/admin/realms/{realm}/groups"), tok, None),
+    )
+    .await;
+    let gid_of = |name: &str| {
+        all_groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let plain_id = gid_of("plain");
+    let parent_id = gid_of("parent");
+    let priv_id = gid_of("priv");
+
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/groups/{parent_id}/children"),
+            tok,
+            Some(json!({ "name": "child" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, children) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/groups/{parent_id}/children"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    let child_id = children[0]["id"].as_str().unwrap().to_string();
+
+    // Operator grants `view-users` to `/priv`.
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/groups/{priv_id}/role-mappings/clients/{rm_id}"),
+            tok,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Limited admin marks empty `/plain` and `/parent/child` as default groups -> allowed (204).
+    for id in [&plain_id, &child_id] {
+        let (status, _) = send(
+            app,
+            bearer(
+                "PUT",
+                &format!("/admin/realms/{realm}/default-groups/{id}"),
+                &limited,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // (a) Limited admin CANNOT add `view-users` directly to default group `/plain` -> 403!
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/groups/{plain_id}/role-mappings/clients/{rm_id}"),
+            &limited,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (b) Limited admin CANNOT add `view-users` to ancestor `/parent` of default group `/parent/child` -> 403!
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/groups/{parent_id}/role-mappings/clients/{rm_id}"),
+            &limited,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (c) Limited admin CANNOT move default group `/plain` under privileged `/priv` -> 403!
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/groups/{priv_id}/children"),
+            &limited,
+            Some(json!({ "id": plain_id, "name": "plain" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (d) Limited admin CANNOT mark already-privileged `/priv` as a default group -> 403!
+    let (status, _) = send(
+        app,
+        bearer(
+            "PUT",
+            &format!("/admin/realms/{realm}/default-groups/{priv_id}"),
+            &limited,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
