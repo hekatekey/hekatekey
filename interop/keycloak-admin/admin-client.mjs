@@ -465,6 +465,238 @@ await step("organizations.addMember / listMembers / getMember / memberOrganizati
 await step("organizations.delMember", () => kc.organizations.delMember({ orgId: organization?.id, userId: alice?.id }));
 await step("organizations.delById", () => kc.organizations.delById({ id: organization?.id }));
 
+// v0.9.0 Admin REST parity: whoAmI, cache, SAML & dynamic scopes, URL clientId
+// rename, stock client protection, User Profile validators, passwordPolicy,
+// resetCredentialsFlow, and X.509 authenticator flow config.
+await step("whoAmI.find (master + currentRealm)", async () => {
+  const who = await kc.whoAmI.find({ realm: "master", currentRealm: realm });
+  must(who && who.realm === "master", JSON.stringify(who));
+  must(who.createRealm === true, `createRealm ${who.createRealm}`);
+  must(typeof who.userId === "string" && who.userId.length > 0, "userId");
+  must(typeof who.displayName === "string" && who.displayName.length > 0, "displayName");
+  must(Array.isArray(who.realm_access?.master) && who.realm_access.master.includes("admin"), JSON.stringify(who.realm_access));
+  must(Array.isArray(who.realm_access?.[realm]), JSON.stringify(who.realm_access));
+});
+
+await step("cache.clearRealmCache", () => kc.cache.clearRealmCache({ realm }));
+await step("cache.clearUserCache", () => kc.cache.clearUserCache({ realm }));
+await step("cache.clearKeysCache", () => kc.cache.clearKeysCache({ realm }));
+
+const samlScope = await step("clientScopes.create SAML scope + protocol mapper", async () => {
+  await kc.clientScopes.create({
+    name: "interop-saml-scope",
+    protocol: "saml",
+    description: "SAML attribute scope",
+    attributes: { "include.in.token.scope": "true" },
+  });
+  const s = await kc.clientScopes.findOneByName({ name: "interop-saml-scope" });
+  must(s && s.protocol === "saml", JSON.stringify(s));
+  await kc.clientScopes.addProtocolMapper(
+    { id: s.id },
+    {
+      name: "saml-dept",
+      protocol: "saml",
+      protocolMapper: "saml-hardcoded-attribute-mapper",
+      config: {
+        "attribute.name": "department",
+        "attribute.value": "engineering",
+        "attribute.nameformat": "Basic",
+      },
+    },
+  );
+  const mappers = await kc.clientScopes.listProtocolMappers({ id: s.id });
+  must(mappers.some((m) => m.name === "saml-dept"), JSON.stringify(mappers));
+  return s;
+});
+await step("clientScopes.del SAML scope", () => kc.clientScopes.del({ id: samlScope?.id }));
+
+const dynScope = await step("clientScopes.create dynamic/parameterized scope", async () => {
+  await kc.clientScopes.create({
+    name: "interop-dyn",
+    protocol: "openid-connect",
+    description: "Dynamic scope",
+    attributes: {
+      "is.dynamic.scope": "true",
+      "dynamic.scope.regexp": "interop-dyn:*",
+      "include.in.token.scope": "true",
+    },
+  });
+  const s = await kc.clientScopes.findOneByName({ name: "interop-dyn" });
+  must(s?.attributes?.["is.dynamic.scope"] === "true", JSON.stringify(s));
+  must(s?.attributes?.["dynamic.scope.regexp"] === "interop-dyn:*", JSON.stringify(s));
+  return s;
+});
+await step("clientScopes.del dynamic scope", () => kc.clientScopes.del({ id: dynScope?.id }));
+
+const urlClient = await step("clients.create URL clientId", async () => {
+  const created = await kc.clients.create({
+    clientId: "https://sp.interop.test/app",
+    publicClient: true,
+    standardFlowEnabled: true,
+    redirectUris: ["https://sp.interop.test/cb"],
+  });
+  const [found] = await kc.clients.find({ clientId: "https://sp.interop.test/app" });
+  must(found && found.id === created.id && found.clientId === "https://sp.interop.test/app", JSON.stringify(found));
+  return created;
+});
+await step("clients.update atomic URL clientId rename", async () => {
+  const current = await kc.clients.findOne({ id: urlClient?.id });
+  await kc.clients.update(
+    { id: urlClient?.id },
+    { ...current, clientId: "https://sp.interop.test/app-v2" },
+  );
+  const [after] = await kc.clients.find({ clientId: "https://sp.interop.test/app-v2" });
+  must(after && after.id === urlClient?.id, JSON.stringify(after));
+  const old = await kc.clients.find({ clientId: "https://sp.interop.test/app" });
+  must(old.length === 0, JSON.stringify(old));
+});
+await step("clients.update rename to built-in stock clientId is 409", async () => {
+  const current = await kc.clients.findOne({ id: urlClient?.id });
+  try {
+    await kc.clients.update({ id: urlClient?.id }, { ...current, clientId: "account" });
+  } catch (e) {
+    must(e?.response?.status === 409, `expected 409, got ${e?.response?.status}`);
+    return;
+  }
+  throw new Error("rename onto built-in clientId succeeded");
+});
+await step("clients.update built-in stock client is refused (400)", async () => {
+  const [acct] = await kc.clients.find({ clientId: "account" });
+  must(acct?.id, "account client missing");
+  try {
+    await kc.clients.update({ id: acct.id }, { ...acct, name: "Hijacked" });
+  } catch (e) {
+    must(e?.response?.status === 400, `expected 400, got ${e?.response?.status}`);
+    return;
+  }
+  throw new Error("mutating built-in stock client succeeded");
+});
+await step("clients.del URL client", () => kc.clients.del({ id: urlClient?.id }));
+
+await step("users.updateProfile adds validators for department", async () => {
+  const p = await kc.users.getProfile();
+  const dept = p.attributes.find((a) => a.name === "department");
+  must(dept, "department attribute missing");
+  dept.validations = {
+    length: { min: 3, max: 20 },
+    options: { options: ["eng", "ops", "sales"] },
+  };
+  await kc.users.updateProfile(p);
+});
+await step("users.update rejects invalid User Profile attribute (400)", async () => {
+  const current = await kc.users.findOne({ id: alice?.id });
+  try {
+    await kc.users.update(
+      { id: alice?.id },
+      { ...current, attributes: { ...(current.attributes ?? {}), department: ["invalid-dept"] } },
+    );
+  } catch (e) {
+    must(e?.response?.status === 400, `expected 400, got ${e?.response?.status}`);
+    return;
+  }
+  throw new Error("invalid User Profile attribute accepted");
+});
+await step("users.update accepts valid User Profile attribute", async () => {
+  const current = await kc.users.findOne({ id: alice?.id });
+  await kc.users.update(
+    { id: alice?.id },
+    { ...current, attributes: { ...(current.attributes ?? {}), department: ["eng"] } },
+  );
+  const after = await kc.users.findOne({ id: alice?.id });
+  must(after?.attributes?.department?.[0] === "eng", JSON.stringify(after?.attributes));
+});
+
+await step("realms.update passwordPolicy + registrationAllowed=false", async () => {
+  await kc.realms.update(
+    { realm },
+    { passwordPolicy: "length(12) and upperCase(1) and digits(1)", registrationAllowed: false },
+  );
+  const r = await kc.realms.findOne({ realm });
+  must(r.passwordPolicy === "length(12) and upperCase(1) and digits(1)", `passwordPolicy ${r.passwordPolicy}`);
+  must(r.registrationAllowed === false, `registrationAllowed ${r.registrationAllowed}`);
+});
+await step("users.resetPassword rejects weak password under passwordPolicy (400)", async () => {
+  try {
+    await kc.users.resetPassword({
+      id: alice?.id,
+      credential: { type: "password", value: "short", temporary: false },
+    });
+  } catch (e) {
+    must(e?.response?.status === 400, `expected 400, got ${e?.response?.status}`);
+    return;
+  }
+  throw new Error("weak password accepted under passwordPolicy");
+});
+await step("users.resetPassword accepts compliant password under passwordPolicy", () =>
+  kc.users.resetPassword({
+    id: alice?.id,
+    credential: { type: "password", value: "StrongPolicy123!", temporary: false },
+  }),
+);
+await step("authenticationManagement copy reset credentials flow + bind resetCredentialsFlow", async () => {
+  await kc.authenticationManagement.copyFlow({
+    flow: "reset credentials",
+    newName: "interop-reset-flow",
+  });
+  await kc.realms.update({ realm }, { resetCredentialsFlow: "interop-reset-flow" });
+  const r = await kc.realms.findOne({ realm });
+  must(r.resetCredentialsFlow === "interop-reset-flow", `resetCredentialsFlow ${r.resetCredentialsFlow}`);
+  await kc.realms.update({ realm }, { resetCredentialsFlow: "reset credentials", passwordPolicy: "" });
+  const flows = await kc.authenticationManagement.getFlows();
+  const custom = flows.find((f) => f.alias === "interop-reset-flow");
+  must(custom?.id, "interop-reset-flow missing");
+  await kc.authenticationManagement.deleteFlow({ flowId: custom.id });
+});
+
+await step("authenticationManagement clients flow exposes client-x509", async () => {
+  const execs = await kc.authenticationManagement.getExecutions({ flow: "clients" });
+  must(execs.some((e) => e.providerId === "client-x509"), JSON.stringify(execs));
+});
+await step("clients.create client-x509 validated against deployment mTLS policy", async () => {
+  try {
+    const created = await kc.clients.create({
+      clientId: `${realm}-x509`,
+      publicClient: false,
+      standardFlowEnabled: false,
+      serviceAccountsEnabled: true,
+      clientAuthenticatorType: "client-x509",
+      attributes: { "x509.subjectdn": "CN=interop-mtls" },
+    });
+    const rep = await kc.clients.findOne({ id: created.id });
+    must(rep?.clientAuthenticatorType === "client-x509", JSON.stringify(rep));
+    await kc.clients.del({ id: created.id });
+  } catch (e) {
+    // When mTLS is not enabled on the server, client-x509 is cleanly rejected with 400.
+    must(e?.response?.status === 400, `expected 201 or 400, got ${e?.response?.status}`);
+  }
+});
+await step("authenticationManagement X.509 execution + authenticator config CRUD", async () => {
+  await kc.authenticationManagement.copyFlow({ flow: "browser", newName: "interop-x509-browser" });
+  await kc.authenticationManagement.addExecutionToFlow({
+    flow: "interop-x509-browser",
+    provider: "auth-x509-client-username-form",
+  });
+  const execs = await kc.authenticationManagement.getExecutions({ flow: "interop-x509-browser" });
+  const x509 = execs.find((e) => e.providerId === "auth-x509-client-username-form");
+  must(x509?.id, JSON.stringify(execs));
+  const cfg = await kc.authenticationManagement.createConfig({
+    id: x509.id,
+    alias: "interop-x509-cfg",
+    config: {
+      "x509-cert-auth.mapping-source-selection": "Match SubjectDN",
+      "x509-cert-auth.regular-expression": "CN=(.*?)(?:,|$)",
+      "x509-cert-auth.mapper-selection": "Username or Email",
+    },
+  });
+  must(cfg?.id, JSON.stringify(cfg));
+  const got = await kc.authenticationManagement.getConfig({ id: cfg.id });
+  must(got?.alias === "interop-x509-cfg", JSON.stringify(got));
+  await kc.authenticationManagement.delConfig({ id: cfg.id });
+  const flows = await kc.authenticationManagement.getFlows();
+  const xflow = flows.find((f) => f.alias === "interop-x509-browser");
+  await kc.authenticationManagement.deleteFlow({ flowId: xflow.id });
+});
+
 // cleanup
 await step("roles.delByName", () => kc.roles.delByName({ name: "reader" }));
 await step("groups.del", () => kc.groups.del({ id: staff?.id }));

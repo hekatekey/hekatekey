@@ -672,6 +672,24 @@ fn flow_representation(all_flows: &[Value], flow: &Value, configs: &[Value]) -> 
     Value::Object(out)
 }
 
+/// Project the stored `authenticationFlows` array into Keycloak's strict
+/// `AuthenticationFlowRepresentation` / `AuthenticationExecutionExportRepresentation`
+/// shape so `GET /admin/realms/{realm}` matches Keycloak's Jackson schema.
+pub(super) fn project_realm_flows(stored: &Map<String, Value>) -> Option<Value> {
+    let flows = stored.get(FIELD).and_then(Value::as_array)?;
+    let configs = stored
+        .get(CONFIG_FIELD)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    Some(Value::Array(
+        flows
+            .iter()
+            .map(|flow| flow_representation(flows, flow, configs))
+            .collect(),
+    ))
+}
+
 fn execution_info_list(
     flows: &[Value],
     configs: &[Value],

@@ -277,9 +277,11 @@ pub(super) async fn add_provider(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    body: String,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    let text = body.trim();
+    let body = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
     let (raw_alias, auto_redirect) = provider_body(&body)?;
     let alias = known_provider(&state, realm.org_id, &raw_alias).await?;
     state

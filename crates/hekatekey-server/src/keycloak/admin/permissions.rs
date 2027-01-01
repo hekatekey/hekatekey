@@ -71,7 +71,7 @@ const MANAGE_AUTHORIZATION: &[AdminRole] = &[ManageAuthorization, ManageClients]
 pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
     let path = path.strip_suffix('/').unwrap_or(path);
     let read = method == Method::GET || method == Method::HEAD;
-    if path == "/admin/serverinfo" {
+    if path == "/admin/serverinfo" || path == "/admin/{realm}/console/whoami" {
         return Some(Need::AnyRole);
     }
     if path == "/admin/realms" {
