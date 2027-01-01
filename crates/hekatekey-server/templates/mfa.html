@@ -4,14 +4,16 @@
 <h1 class="ws-title">{{ t["mfa.heading"] }}</h1>
 <p class="ws-subtitle">{{ t["mfa.help"] }}</p>
 {% if form.error %}<div class="ws-alert" role="alert" id="mfa-error">{{ form.error }}</div>{% endif %}
+{% if otp_mfa_pending %}<p class="ws-note" id="mfa-otp-sent">{{ t["mfa.otp_sent"] }} <strong>{{ otp_mfa_pending.recipient }}</strong> ({{ otp_mfa_pending.label or otp_mfa_pending.channel }}).</p>{% endif %}
 <form class="ws-form" method="post" action="{{ urls.action }}">
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  {% if totp %}
+  {% if totp or otp_mfa_pending %}
   <div class="ws-field">
     <label class="ws-label" for="code">{{ t["mfa.code"] }}</label>
     <input class="ws-input ws-input-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"{% if not webauthn %} required{% endif %} autofocus{% if form.error %} aria-invalid="true" aria-describedby="mfa-error"{% endif %}>
   </div>
+  {% if otp_mfa_pending and not totp %}<input type="hidden" name="channel" value="{{ otp_mfa_pending.channel }}">{% endif %}
   <button class="ws-button" id="mfa-submit" type="submit">{{ t["mfa.submit"] }}</button>
   {% endif %}
   {% if webauthn %}
@@ -23,7 +25,18 @@
   <input type="hidden" id="signature" name="signature" value="">
   <input type="hidden" id="user-handle" name="user-handle" value="">
   <input type="hidden" id="method" name="method" value="">
-  <button class="ws-button{% if totp %} ws-button-secondary{% endif %}" id="mfa-webauthn-submit" type="submit" name="webauthn" value="on">{{ t["mfa.webauthn"] }}</button>
+  <button class="ws-button{% if totp or otp_mfa_pending %} ws-button-secondary{% endif %}" id="mfa-webauthn-submit" type="submit" name="webauthn" value="on">{{ t["mfa.webauthn"] }}</button>
   {% endif %}
 </form>
+{% if otp_mfa_channels and urls.otp_mfa_send %}
+<div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>
+{% for ch in otp_mfa_channels %}
+<form class="ws-form" method="post" action="{{ urls.otp_mfa_send }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="channel" value="{{ ch.channel }}">
+  <button class="ws-button ws-button-secondary" id="mfa-otp-send-{{ ch.channel }}" type="submit">{{ t["mfa.otp_send"] }} {{ ch.label or ch.channel }} ({{ ch.recipient }})</button>
+</form>
+{% endfor %}
+{% endif %}
 {% endblock %}

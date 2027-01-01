@@ -1,0 +1,39 @@
+{% extends "base_builtin.html" %}
+{% block title %}{{ t["otp.title"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title">{{ t["otp.heading"] }}</h1>
+{% if client %}<p class="ws-subtitle">{{ t["login.continue_to"] }} <strong>{{ client.name }}</strong></p>{% endif %}
+{% if form.error %}<div class="ws-alert" role="alert" id="otp-error">{{ form.error }}</div>{% endif %}
+{% if otp_pending %}
+<p class="ws-subtitle" id="otp-sent-notice">{{ t["otp.verify_help"] }} <strong id="otp-recipient">{{ otp_pending.recipient }}</strong> ({{ otp_pending.label or otp_pending.channel }}).</p>
+<form class="ws-form" id="otp-verify-form" method="post" action="{{ urls.verify_action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="ws-field">
+    <label class="ws-label" for="code">{{ t["otp.code"] }}</label>
+    <input class="ws-input ws-input-code" id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" required autofocus{% if form.error %} aria-invalid="true" aria-describedby="otp-error"{% endif %}>
+  </div>
+  <button class="ws-button" id="otp-verify-submit" type="submit">{{ t["otp.verify"] }}</button>
+</form>
+{% else %}
+<p class="ws-subtitle">{{ t["otp.help"] }}</p>
+<form class="ws-form" id="otp-send-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="ws-field">
+    <label class="ws-label" for="channel">{{ t["otp.channel"] }}</label>
+    <select class="ws-input" id="channel" name="channel" required>
+      {% for ch in otp_channels %}
+      <option value="{{ ch.channel }}"{% if selected_channel == ch.channel %} selected{% endif %}>{{ ch.label }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="identifier">{{ t["otp.identifier"] }}</label>
+    <input class="ws-input" id="identifier" name="identifier" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus value="{{ form.identifier or '' }}"{% if form.error %} aria-invalid="true" aria-describedby="otp-error"{% endif %}>
+  </div>
+  <button class="ws-button" id="otp-send-submit" type="submit">{{ t["otp.send"] }}</button>
+</form>
+{% endif %}
+{% if urls.restart %}<p class="ws-note"><a id="otp-back-link" href="{{ urls.restart }}">{{ t["otp.back"] }}</a></p>{% endif %}
+{% endblock %}

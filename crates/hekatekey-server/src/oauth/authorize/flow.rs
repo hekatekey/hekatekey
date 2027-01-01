@@ -892,7 +892,30 @@ pub(crate) async fn advance(
             .await
             .map_err(|e| crate::internal_error("reading WebAuthn credentials", e))?
             .is_empty();
-        if totp || has_passkeys {
+        let primary_amr = identity
+            .amr
+            .first()
+            .filter(|m| m.as_str() == "otp")
+            .cloned();
+        let primary_otp_channel = flow
+            .interaction
+            .as_ref()
+            .and_then(|i| i.state.authenticated.as_ref())
+            .and_then(|done| done.primary_otp_channel);
+        let has_otp_mfa = if totp || has_passkeys {
+            false
+        } else {
+            !super::super::otp::eligible_mfa_otp_channels(
+                state,
+                Some(org_id),
+                identity.user_id,
+                primary_amr.as_deref(),
+                primary_otp_channel,
+            )
+            .await?
+            .is_empty()
+        };
+        if totp || has_passkeys || has_otp_mfa {
             if prompt_none {
                 return Err(error(
                     flow,
@@ -959,6 +982,8 @@ pub(crate) async fn advance(
                 challenge_hash: hash,
                 federated_org: identity.federated_org,
                 evidence: Some(evidence),
+                primary_amr,
+                primary_otp_channel,
             };
             if let Some(interaction) = flow.interaction.as_mut() {
                 interaction.state.authenticated = None;

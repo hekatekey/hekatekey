@@ -4947,6 +4947,148 @@
         }
       }
     },
+    "/auth/profile/phone/send-code": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Send a one-time verification code via SMS, WhatsApp, or Telegram to prove\nownership of a phone number before marking `phoneNumberVerified = true` on\nthe caller's OIDC profile. Requires a direct (non-federated,\nnon-impersonated) session and re-authentication (`currentPassword` for\npassword accounts, or authentication within 5 minutes for passwordless\naccounts).",
+        "operationId": "send_phone_verification_code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PhoneVerifySendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Verification code sent (or non-enumerating dummy response if number is already claimed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhoneVerifySendResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unsupported channel or invalid E.164 phone number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in or invalid currentPassword",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Federated/impersonated session, disabled account, or stale passwordless session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/profile/phone/verify-code": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Confirm a phone verification code sent by `POST /auth/profile/phone/send-code`.\nConsumes the verification token atomically (`jwt_replay`) and sets\n`phoneNumber` + `phoneNumberVerified = true` on the signed-in user's profile.",
+        "operationId": "verify_phone_verification_code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PhoneVerifyConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Phone number verified and saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid, expired, or already-used token or wrong code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Phone number is already verified on another account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many verification attempts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/auth/saml-signing-keys": {
       "get": {
         "tags": [
@@ -5768,6 +5910,144 @@
         ]
       }
     },
+    "/interaction/{id}/mfa/otp/send": {
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Send a second-factor one-time code over an eligible channel (`email`, `sms`, `whatsapp`, `telegram`).",
+        "operationId": "post_mfa_otp_send",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "{csrf, channel: \"email\"|\"sms\"|\"whatsapp\"|\"telegram\"}",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated MFA state with `otpPending`"
+          },
+          "400": {
+            "description": "Channel not eligible, expired challenge, or bad CSRF"
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/interaction/{id}/otp/send": {
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Send a passwordless one-time login code over `email`, `sms`, `whatsapp`, or `telegram`.",
+        "operationId": "post_otp_send",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "{csrf, channel: \"email\"|\"sms\"|\"whatsapp\"|\"telegram\", identifier}",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Anti-enumerating OTP challenge response (`step: \"otp_verify\"`, redacted recipient)"
+          },
+          "400": {
+            "description": "Unsupported channel, invalid identifier, or bad CSRF"
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/interaction/{id}/otp/verify": {
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Verify a passwordless login one-time code and advance the interaction.",
+        "operationId": "post_otp_verify",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "{csrf, code}",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new state (as GET)"
+          },
+          "400": {
+            "description": "Invalid, expired, or exhausted code"
+          },
+          "429": {
+            "description": "Too many attempts"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/interaction/{id}/{step}": {
       "post": {
         "tags": [
@@ -6209,6 +6489,97 @@
         "responses": {
           "303": {
             "description": "To the next step, or back to the form with an error"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/login/broker-verify-link": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: display the email account-link confirmation page\n(`idp-email-verification` / `IdpVerifyAccountLink`).",
+        "operationId": "verify_link_page",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "description": "The signed single-use account-link verification token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmation page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid, expired, or ineligible token",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: atomically consume an `IdpVerifyAccountLink` action\ntoken, link the external identity (replacing any prior link when confirmed),\nand resume the matching browser interaction (or render a standalone\nconfirmation without minting a session).",
+        "operationId": "verify_link_submit",
+        "requestBody": {
+          "description": "token, optional confirm_override",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Account linked (no standalone session issued)",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Resumes the active OAuth interaction with the linked federated session"
+          },
+          "400": {
+            "description": "Invalid, expired, replayed, or unconfirmed override token",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -6969,6 +7340,95 @@
         }
       }
     },
+    "/oauth/login/otp": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Hosted passwordless one-time code sign-in page (`GET /oauth/login/otp`).",
+        "operationId": "otp_login_page",
+        "parameters": [
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The OTP login page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Request a passwordless one-time code from the hosted page (`POST /oauth/login/otp`).",
+        "operationId": "otp_login_send",
+        "requestBody": {
+          "description": "interaction, csrf, channel, identifier",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "To the OTP code verification view, or back with an error"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/oauth/login/otp/verify": {
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Verify a passwordless one-time code from the hosted page (`POST /oauth/login/otp/verify`).",
+        "operationId": "otp_login_verify",
+        "requestBody": {
+          "description": "interaction, csrf, code",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "To the next OIDC step, or back with an error"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/oauth/logout": {
       "get": {
         "tags": [
@@ -7105,6 +7565,34 @@
           },
           "400": {
             "description": "Expired or not this browser's request"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/oauth/mfa/otp/send": {
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Request a second-factor OTP code from the hosted MFA page (`POST /oauth/mfa/otp/send`).",
+        "operationId": "mfa_otp_send",
+        "requestBody": {
+          "description": "interaction, csrf, channel",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "Back to /login/mfa with OTP pending or error"
           }
         },
         "security": [
@@ -15551,6 +16039,81 @@
           "stepUpRequired": {
             "type": "boolean",
             "description": "Whether approving needs a stronger or a newer sign-in than this\nsession's (use `approveUrl` in a browser then)."
+          }
+        }
+      },
+      "PhoneVerifyConfirmRequest": {
+        "type": "object",
+        "description": "Request body for `POST /auth/profile/phone/verify-code`.",
+        "required": [
+          "verificationToken",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The 6-digit one-time passcode delivered over SMS, WhatsApp, or Telegram."
+          },
+          "verificationToken": {
+            "type": "string",
+            "description": "Token returned by `POST /auth/profile/phone/send-code`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PhoneVerifySendRequest": {
+        "type": "object",
+        "description": "Request body for `POST /auth/profile/phone/send-code`.\n\nDeliberately implements a redacted `Debug` because it may carry\n`current_password`.",
+        "required": [
+          "channel",
+          "phoneNumber"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "Delivery channel: `\"sms\"`, `\"whatsapp\"`, or `\"telegram\"`."
+          },
+          "currentPassword": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Account's current password (required when the account has a local\npassword; passwordless accounts instead require a fresh direct session\nauthenticated within the last 5 minutes)."
+          },
+          "phoneNumber": {
+            "type": "string",
+            "description": "Phone number in E.164 format (e.g. `\"+5511999991234\"`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PhoneVerifySendResponse": {
+        "type": "object",
+        "description": "Response body for `POST /auth/profile/phone/send-code`.",
+        "required": [
+          "verificationToken",
+          "channel",
+          "phoneNumber",
+          "expiresIn"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "Channel used to deliver the verification code."
+          },
+          "expiresIn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Token lifetime in seconds.",
+            "minimum": 0
+          },
+          "phoneNumber": {
+            "type": "string",
+            "description": "Redacted recipient phone number."
+          },
+          "verificationToken": {
+            "type": "string",
+            "description": "Signed single-use verification token to submit alongside the 6-digit code."
           }
         }
       },

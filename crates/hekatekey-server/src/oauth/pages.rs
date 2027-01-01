@@ -5,7 +5,7 @@
 //! CSRF token, does its step and redirects (303) to whatever comes next —
 //! another page, or the client.
 //!
-//! The operations themselves ([`login`], [`second_factor`],
+//! The operations themselves ([`login`], [`super::otp::verify_second_factor`],
 //! [`pick_organization`], [`decide_consent`]) are shared with the headless
 //! JSON API, so both surfaces enforce the same rules: the per-address rate
 //! limit, the account lockout (a locked account answers like a wrong
@@ -20,13 +20,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, MfaChallenge,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::{amr_for, amr_for_passkey};
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::otp_channel::OtpPurpose;
 use hekatekey_identity::webauthn::{
     build_authentication_options, generate_challenge, verify_authentication,
     AuthenticationResponse, WebAuthnChallengeKind, WebAuthnError,
@@ -176,6 +176,8 @@ pub(crate) async fn login(
             challenge_hash: hash,
             federated_org,
             evidence: Some(evidence),
+            primary_amr: None,
+            primary_otp_channel: None,
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -184,6 +186,7 @@ pub(crate) async fn login(
             amr: signed_in_by(amr_for(None), federated_org),
             federated_org,
             evidence: Some(evidence),
+            primary_otp_channel: None,
         });
     }
     interaction::save(state, interaction).await?;
@@ -195,108 +198,6 @@ fn signed_in_by(amr: Vec<String>, directory: Option<Uuid>) -> Vec<String> {
         Some(_) => vouched_by_directory(amr),
         None => amr,
     }
-}
-
-/// Second-factor step: a TOTP code (replay-protected) or a backup code,
-/// against the pending single-use challenge.
-pub(crate) async fn second_factor(
-    state: &HekatekeyState,
-    client_ctx: &ClientContext,
-    interaction: &mut Interaction,
-    code: &str,
-) -> Result<Outcome, ApiError> {
-    if login_hardening::enforce_rate_limit(state, "mfa", client_ctx)
-        .await
-        .is_some()
-    {
-        return Ok(Outcome::RateLimited);
-    }
-    let Some(pending) = interaction.state.pending_second_factor.clone() else {
-        return Ok(Outcome::Refused("mfa.error.expired"));
-    };
-    let challenges = &state.hardening.challenges;
-    let expire = |interaction: &mut Interaction| {
-        interaction.state.pending_second_factor = None;
-    };
-    let holds = match pending.evidence {
-        Some(evidence) => evidence.holds(state, pending.user_id, None).await?,
-        None => false,
-    };
-    let challenge = challenges
-        .find_open_challenge(&pending.challenge_hash, Utc::now())
-        .await
-        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?;
-    if !holds {
-        crate::auth::evidence::record_ended(state, client_ctx, pending.user_id, None).await;
-    }
-    let Some(challenge) = challenge.filter(|_| holds) else {
-        expire(interaction);
-        interaction::save(state, interaction).await?;
-        return Ok(Outcome::Refused("mfa.error.expired"));
-    };
-    let _turn = login_hardening::turn(state, pending.user_id).await;
-    let at = Some(challenge.org_id);
-    if login_hardening::is_account_locked(state, pending.user_id, at).await? {
-        let _ = challenges
-            .consume_challenge(challenge.challenge_id, Utc::now())
-            .await;
-        expire(interaction);
-        interaction::save(state, interaction).await?;
-        return Ok(Outcome::Refused("login.error.rate_limited"));
-    }
-    let Some(method) =
-        crate::auth::mfa_routes::check_second_factor(state, pending.user_id, code).await?
-    else {
-        let _ = challenges
-            .record_failed_attempt(challenge.challenge_id)
-            .await;
-        login_hardening::record_credential_failure(
-            state,
-            pending.user_id,
-            Some(challenge.org_id),
-            hekatekey_identity::lockout::FailedFactor::Second,
-            client_ctx,
-        )
-        .await;
-        login_hardening::record(
-            state,
-            client_ctx
-                .event(AuditEventType::MfaFailed)
-                .org(challenge.org_id)
-                .target_user(pending.user_id)
-                .metadata(json!({ "method": SecondFactorCode::classify(code).method() })),
-        )
-        .await;
-        return Ok(Outcome::Refused("mfa.error.code"));
-    };
-    if !challenges
-        .consume_challenge(challenge.challenge_id, Utc::now())
-        .await
-        .map_err(|e| crate::internal_error("completing an MFA challenge", e))?
-    {
-        expire(interaction);
-        interaction::save(state, interaction).await?;
-        return Ok(Outcome::Refused("mfa.error.expired"));
-    }
-    login_hardening::record(
-        state,
-        client_ctx
-            .event(AuditEventType::MfaVerified)
-            .org(challenge.org_id)
-            .actor_user(pending.user_id)
-            .metadata(json!({ "method": method })),
-    )
-    .await;
-    interaction.state.pending_second_factor = None;
-    interaction.state.authenticated = Some(Authenticated {
-        user_id: pending.user_id,
-        auth_time: Utc::now(),
-        amr: signed_in_by(amr_for(Some(method)), pending.federated_org),
-        federated_org: pending.federated_org,
-        evidence: pending.evidence,
-    });
-    interaction::save(state, interaction).await?;
-    Ok(Outcome::Advanced)
 }
 
 /// Organization step: remember the choice (the flow re-checks it is one of
@@ -606,7 +507,14 @@ pub(crate) async fn render_step_page(
     let message = flash_text(locale, flash.as_deref(), &[&global.text, &own.text]);
     let mut context = page_context(state, &interaction, &client, locale, path).await;
     let more = extra(&interaction);
-    if let (Some(base), Value::Object(more)) = (context.as_object_mut(), more) {
+    if let (Some(base), Value::Object(mut more)) = (context.as_object_mut(), more) {
+        if let Some(Value::Object(extra_urls)) = more.remove("urls") {
+            if let Some(base_urls) = base.get_mut("urls").and_then(Value::as_object_mut) {
+                base_urls.extend(extra_urls);
+            } else {
+                base.insert("urls".into(), Value::Object(extra_urls));
+            }
+        }
         base.extend(more);
     }
     if let Some(form) = context.get_mut("form").and_then(Value::as_object_mut) {
@@ -782,6 +690,9 @@ pub async fn login_page(
         }
         None => false,
     };
+    let otp_login_url = (login_methods.password_enabled
+        && !state.otp_sender.enabled_channels().is_empty())
+    .then(|| format!("{base}/oauth/login/otp?interaction={}", interaction.id));
     let change_user_url = format!("{base}/login?interaction={}&restart_user=1", interaction.id);
     render_step_page(
         &state,
@@ -825,6 +736,7 @@ pub async fn login_page(
                 "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
                 "org_discovery": org_discovery,
+                "otp_login_url": otp_login_url,
                 "reset_password_url": reset_password_url,
                 "registration_url": registration_url,
             })
@@ -832,6 +744,208 @@ pub async fn login_page(
         StatusCode::OK,
     )
     .await
+}
+
+/// Hosted passwordless one-time code sign-in page (`GET /oauth/login/otp`).
+#[utoipa::path(get, path = "/oauth/login/otp", security(()), tag = "oauth",
+    params(("interaction" = String, Query, description = "The interaction id")),
+    responses((status = 200, description = "The OTP login page", content_type = "text/html", body = String)))]
+pub async fn otp_login_page(
+    State(state): State<HekatekeyState>,
+    headers: HeaderMap,
+    Query(query): Query<InteractionQuery>,
+) -> Response {
+    let mut interaction = match load_or_expired(&state, &headers, &query).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let enabled_channels = state.otp_sender.enabled_channels();
+    if enabled_channels.is_empty() {
+        return back_to(&state, &mut interaction, "/login", "otp.error.channel").await;
+    }
+    let realm_org = match authorize::client_of(&state, &interaction.state.request).await {
+        Ok(client) => match super::resources::client_policy(&state, &client).await {
+            Ok(policy) => crate::keycloak::current()
+                .map(|r| r.org_id)
+                .or_else(|| client.org_id.filter(|_| !policy.all_organizations)),
+            Err(e) => return e.into_response(),
+        },
+        Err(e) => return e.into_response(),
+    };
+    match super::otp::otp_login_allowed(&state, realm_org).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return back_to(&state, &mut interaction, "/login", "otp.error.channel").await;
+        }
+        Err(e) => return e.into_response(),
+    }
+    let locale = locale_of(&headers, &interaction);
+    let strings = i18n::strings(locale, &[]);
+    let channel_label = |ch| {
+        strings
+            .get(super::otp::channel_label_key(ch))
+            .cloned()
+            .unwrap_or_else(|| ch.as_str().to_string())
+    };
+    let channels: Vec<Value> = enabled_channels
+        .iter()
+        .map(|&ch| {
+            json!({
+                "channel": ch.as_str(),
+                "label": channel_label(ch),
+            })
+        })
+        .collect();
+    let base = render::base_path(&state).await;
+    let verify_action = format!("{base}/oauth/login/otp/verify");
+    let selected_channel = enabled_channels
+        .first()
+        .map(|c| c.as_str())
+        .unwrap_or("email");
+    render_step_page(
+        &state,
+        &headers,
+        interaction,
+        Page::OtpLogin,
+        "/oauth/login/otp",
+        move |interaction| {
+            let otp_pending = interaction
+                .state
+                .otp_challenge
+                .as_ref()
+                .filter(|c| c.purpose == OtpPurpose::Login && c.is_active(Utc::now()))
+                .map(|c| {
+                    let label = strings
+                        .get(super::otp::channel_label_key(c.channel))
+                        .cloned()
+                        .unwrap_or_else(|| c.channel.as_str().to_string());
+                    json!({
+                        "channel": c.channel.as_str(),
+                        "label": label,
+                        "recipient": super::otp::redacted_recipient(c.channel, &c.recipient),
+                    })
+                });
+            json!({
+                "form": {
+                    "identifier": interaction.state.login_name,
+                },
+                "otp_channels": channels,
+                "selected_channel": selected_channel,
+                "otp_pending": otp_pending,
+                "urls": {
+                    "verify_action": verify_action,
+                },
+            })
+        },
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// Request a passwordless one-time code from the hosted page (`POST /oauth/login/otp`).
+#[utoipa::path(post, path = "/oauth/login/otp", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "interaction, csrf, channel, identifier"),
+    responses((status = 303, description = "To the OTP code verification view, or back with an error")))]
+pub async fn otp_login_send(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = form(&body);
+    let mut interaction = match posted_interaction(&state, &headers, &params).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let raw_channel = params.get("channel").ok().flatten().unwrap_or_default();
+    let identifier = params.get("identifier").ok().flatten().unwrap_or_default();
+    let channel = match super::otp::parse_channel(raw_channel) {
+        Ok(c) => c,
+        Err(_) => {
+            return back_to(
+                &state,
+                &mut interaction,
+                "/oauth/login/otp",
+                "otp.error.channel",
+            )
+            .await;
+        }
+    };
+    let locale = locale_of(&headers, &interaction);
+    match super::otp::send_login_otp(
+        &state,
+        &client_ctx,
+        &mut interaction,
+        channel,
+        identifier,
+        locale,
+    )
+    .await
+    {
+        Ok(super::otp::OtpSendOutcome::Sent { .. }) => {
+            let base = render::base_path(&state).await;
+            super::see_other(&format!(
+                "{base}/oauth/login/otp?interaction={}",
+                interaction.id
+            ))
+        }
+        Ok(super::otp::OtpSendOutcome::BadRequest(key)) => {
+            back_to(&state, &mut interaction, "/oauth/login/otp", key).await
+        }
+        Ok(super::otp::OtpSendOutcome::RateLimited) => {
+            back_to(
+                &state,
+                &mut interaction,
+                "/oauth/login/otp",
+                "login.error.rate_limited",
+            )
+            .await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Verify a passwordless one-time code from the hosted page (`POST /oauth/login/otp/verify`).
+#[utoipa::path(post, path = "/oauth/login/otp/verify", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "interaction, csrf, code"),
+    responses((status = 303, description = "To the next OIDC step, or back with an error")))]
+pub async fn otp_login_verify(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = form(&body);
+    let mut interaction = match posted_interaction(&state, &headers, &params).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let code = params
+        .get("code")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string();
+    match super::otp::verify_login_otp(&state, &client_ctx, &mut interaction, &code).await {
+        Ok(Outcome::Advanced) => {
+            authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+        }
+        Ok(Outcome::Refused(key)) => {
+            back_to(&state, &mut interaction, "/oauth/login/otp", key).await
+        }
+        Ok(Outcome::RateLimited) => {
+            back_to(
+                &state,
+                &mut interaction,
+                "/oauth/login/otp",
+                "login.error.rate_limited",
+            )
+            .await
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn login_webauthn_context(
@@ -1103,6 +1217,8 @@ async fn login_passkey(
             challenge_hash: hash,
             federated_org: None,
             evidence: Some(evidence),
+            primary_amr: None,
+            primary_otp_channel: None,
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -1111,6 +1227,7 @@ async fn login_passkey(
             amr: amr_for_passkey(verified.user_verified),
             federated_org: None,
             evidence: Some(evidence),
+            primary_otp_channel: None,
         });
     }
     interaction::save(state, interaction).await?;
@@ -1652,6 +1769,7 @@ pub async fn register_submit(
         amr: amr_for(None),
         federated_org: None,
         evidence: Some(evidence),
+        primary_otp_channel: None,
     });
     if let Err(e) = interaction::save(&state, &interaction).await {
         return e.into_response();
@@ -1731,33 +1849,140 @@ pub async fn mfa_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    if interaction.state.pending_second_factor.is_none() {
+    let Some(pending) = interaction.state.pending_second_factor.clone() else {
         return authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
-    }
+    };
     let webauthn = match webauthn_context(&state, &interaction).await {
         Ok(context) => context,
         Err(e) => return e.into_response(),
     };
-    let user_id = interaction
-        .state
-        .pending_second_factor
-        .as_ref()
-        .map(|pending| pending.user_id)
-        .unwrap_or_default();
+    let user_id = pending.user_id;
     let totp = match state.hardening.mfa.is_totp_enabled(user_id).await {
         Ok(enabled) => enabled,
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     };
+    let locale = locale_of(&headers, &interaction);
+    let strings = i18n::strings(locale, &[]);
+    let mfa_org = state
+        .hardening
+        .challenges
+        .find_open_challenge(&pending.challenge_hash, Utc::now())
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.org_id)
+        .or(interaction.state.organization_id);
+    let otp_mfa_channels: Vec<Value> = match super::otp::eligible_mfa_otp_channels(
+        &state,
+        mfa_org,
+        user_id,
+        pending.primary_amr.as_deref(),
+        pending.primary_otp_channel,
+    )
+    .await
+    {
+        Ok(list) => list
+            .into_iter()
+            .map(|(ch, recipient)| {
+                let label = strings
+                    .get(super::otp::channel_label_key(ch))
+                    .cloned()
+                    .unwrap_or_else(|| ch.as_str().to_string());
+                json!({
+                    "channel": ch.as_str(),
+                    "label": label,
+                    "recipient": super::otp::redacted_recipient(ch, &recipient),
+                })
+            })
+            .collect(),
+        Err(e) => return e.into_response(),
+    };
+    let base = render::base_path(&state).await;
+    let otp_mfa_send_url = format!("{base}/oauth/mfa/otp/send");
     render_step_page(
         &state,
         &headers,
         interaction,
         Page::Mfa,
         "/login/mfa",
-        move |_| json!({ "webauthn": webauthn, "totp": totp }),
+        move |interaction| {
+            let otp_mfa_pending = interaction
+                .state
+                .otp_challenge
+                .as_ref()
+                .filter(|c| c.purpose == OtpPurpose::SecondFactor && c.is_active(Utc::now()))
+                .map(|c| {
+                    let label = strings
+                        .get(super::otp::channel_label_key(c.channel))
+                        .cloned()
+                        .unwrap_or_else(|| c.channel.as_str().to_string());
+                    json!({
+                        "channel": c.channel.as_str(),
+                        "label": label,
+                        "recipient": super::otp::redacted_recipient(c.channel, &c.recipient),
+                    })
+                });
+            json!({
+                "webauthn": webauthn,
+                "totp": totp,
+                "otp_mfa_channels": otp_mfa_channels,
+                "otp_mfa_pending": otp_mfa_pending,
+                "urls": {
+                    "otp_mfa_send": otp_mfa_send_url,
+                },
+            })
+        },
         StatusCode::OK,
     )
     .await
+}
+
+/// Request a second-factor OTP code from the hosted MFA page (`POST /oauth/mfa/otp/send`).
+#[utoipa::path(post, path = "/oauth/mfa/otp/send", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "interaction, csrf, channel"),
+    responses((status = 303, description = "Back to /login/mfa with OTP pending or error")))]
+pub async fn mfa_otp_send(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = form(&body);
+    let mut interaction = match posted_interaction(&state, &headers, &params).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let raw_channel = params.get("channel").ok().flatten().unwrap_or_default();
+    let channel = match super::otp::parse_channel(raw_channel) {
+        Ok(c) => c,
+        Err(_) => {
+            return back_to(&state, &mut interaction, "/login/mfa", "otp.error.channel").await;
+        }
+    };
+    let locale = locale_of(&headers, &interaction);
+    match super::otp::send_mfa_otp(&state, &client_ctx, &mut interaction, channel, locale).await {
+        Ok(super::otp::OtpSendOutcome::Sent { .. }) => {
+            let base = render::base_path(&state).await;
+            super::see_other(&format!("{base}/login/mfa?interaction={}", interaction.id))
+        }
+        Ok(super::otp::OtpSendOutcome::BadRequest("mfa.error.expired")) => {
+            back_to(&state, &mut interaction, "/login", "mfa.error.expired").await
+        }
+        Ok(super::otp::OtpSendOutcome::BadRequest(key)) => {
+            back_to(&state, &mut interaction, "/login/mfa", key).await
+        }
+        Ok(super::otp::OtpSendOutcome::RateLimited) => {
+            back_to(
+                &state,
+                &mut interaction,
+                "/login/mfa",
+                "login.error.rate_limited",
+            )
+            .await
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn refuse_webauthn(
@@ -1925,6 +2150,7 @@ async fn webauthn_second_factor(
         amr: signed_in_by(amr_for(Some("webauthn")), pending.federated_org),
         federated_org: pending.federated_org,
         evidence: pending.evidence,
+        primary_otp_channel: None,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
@@ -1955,7 +2181,23 @@ pub async fn mfa_submit(
             .flatten()
             .unwrap_or_default()
             .to_string();
-        second_factor(&state, &client_ctx, &mut interaction, &code).await
+        let channel = match params
+            .get("channel")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(raw) => match super::otp::parse_channel(raw) {
+                Ok(c) => Some(c),
+                Err(_) => {
+                    return back_to(&state, &mut interaction, "/login/mfa", "otp.error.channel")
+                        .await;
+                }
+            },
+            None => None,
+        };
+        super::otp::verify_second_factor(&state, &client_ctx, &mut interaction, &code, channel)
+            .await
     };
     match outcome {
         Ok(Outcome::Advanced) => {

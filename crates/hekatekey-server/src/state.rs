@@ -1,7 +1,8 @@
 //! [`HekatekeyState`]: the stores, the settings cache and the unseal state
 //! every route shares.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use zeroize::Zeroizing;
 
 use hekatekey_identity::agent::AgentStore;
 use hekatekey_identity::client::ClientStore;
@@ -67,6 +68,9 @@ pub struct HekatekeyState {
     /// Seals the TOTP seeds of users that are imported. Has its key once
     /// this process is unsealed.
     pub(crate) totp_seeds: Arc<TotpSeedKeeper>,
+    /// Keyed HMAC-SHA256 secret derived from the root key for OTP challenges
+    /// and phone-verification tokens.
+    otp_hmac_key: Arc<RwLock<Option<Zeroizing<[u8; 32]>>>>,
     pub(crate) settings: Arc<SettingsCache>,
     /// The OpenID Provider: codes, consent, interactions, hosted-UI
     /// customization, and its extension seams (see [`crate::oauth`]).
@@ -138,6 +142,7 @@ impl HekatekeyState {
             agents: storage.agents.clone(),
             hardening: Arc::new(LoginHardening::with_storage(&storage)),
             totp_seeds: Arc::new(TotpSeedKeeper::default()),
+            otp_hmac_key: Arc::new(RwLock::new(None)),
             settings: Arc::new(SettingsCache::with_storage(&storage)),
             provider: Arc::new(OAuthService::with_storage(&storage)),
             oauth: Arc::new(
@@ -548,6 +553,22 @@ impl HekatekeyState {
         Ok(())
     }
 
+    /// Return the derived HMAC-SHA256 key for OTP challenges, or `503` while
+    /// this instance is still sealed.
+    pub(crate) fn otp_hmac_key(&self) -> Result<Zeroizing<[u8; 32]>, ApiError> {
+        self.otp_hmac_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|k| Zeroizing::new(**k))
+            .ok_or_else(|| {
+                ApiError::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "the server is sealed; unseal before issuing or verifying OTP codes",
+                )
+            })
+    }
+
     /// Start signing with keys protected by `root`. [`Self::unseal`] calls
     /// this after unwrapping the stored root key; a caller that obtained
     /// the root key another way (a test, a future key provider) may call it
@@ -559,6 +580,7 @@ impl HekatekeyState {
         self.dpop.install_nonce_key(root.dpop_nonce_key());
         self.hardening.mfa.install_seed_key(&root.totp_seed_key());
         self.totp_seeds.install_key(&root.totp_seed_key());
+        *self.otp_hmac_key.write().unwrap_or_else(|e| e.into_inner()) = Some(root.otp_hmac_key());
         for consumer in self.root_key_consumers.iter() {
             consumer.install_root_key(root);
         }

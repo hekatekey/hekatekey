@@ -1093,6 +1093,66 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Protegido por Hekatekey",
     ),
     ("common.other_account", "Use another account", "Usar outra conta"),
+    (
+        "login.otp",
+        "Sign in with a one-time code",
+        "Entrar com um código único",
+    ),
+    ("otp.title", "Sign in with a code", "Entrar com um código"),
+    (
+        "otp.heading",
+        "Sign in with a one-time code",
+        "Entrar com um código único",
+    ),
+    (
+        "otp.help",
+        "Choose a delivery channel and enter your email or phone number to receive a 6-digit code.",
+        "Escolha um canal e informe seu e-mail ou telefone para receber um código de 6 dígitos.",
+    ),
+    ("otp.channel", "Channel", "Canal"),
+    ("otp.channel.email", "Email", "E-mail"),
+    ("otp.channel.sms", "SMS", "SMS"),
+    ("otp.channel.whatsapp", "WhatsApp", "WhatsApp"),
+    ("otp.channel.telegram", "Telegram", "Telegram"),
+    (
+        "otp.identifier",
+        "Email or phone number",
+        "E-mail ou telefone",
+    ),
+    ("otp.send", "Send code", "Enviar código"),
+    (
+        "otp.verify_help",
+        "Enter the 6-digit code we sent to",
+        "Digite o código de 6 dígitos que enviamos para",
+    ),
+    ("otp.code", "One-time code", "Código único"),
+    ("otp.verify", "Verify and sign in", "Verificar e entrar"),
+    ("otp.back", "Back to sign in", "Voltar ao login"),
+    (
+        "otp.error.invalid",
+        "That code is invalid or has expired.",
+        "Esse código é inválido ou expirou.",
+    ),
+    (
+        "otp.error.channel",
+        "That delivery channel is not available.",
+        "Esse canal de envio não está disponível.",
+    ),
+    (
+        "otp.error.phone",
+        "Enter a valid phone number in international format (for example +15551234567).",
+        "Informe um telefone válido no formato internacional (por exemplo +5511999991234).",
+    ),
+    (
+        "mfa.otp_send",
+        "Send one-time code via",
+        "Enviar código único via",
+    ),
+    (
+        "mfa.otp_sent",
+        "A verification code was sent to",
+        "Um código de verificação foi enviado para",
+    ),
 ];
 
 /// The built-in English text of `key` (for errors answered as JSON).

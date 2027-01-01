@@ -997,6 +997,7 @@ async fn second_factor_added(
             amr: hekatekey_identity::oidc::amr_for(Some("totp")),
             federated_org: None,
             evidence: Some(renewed),
+            primary_otp_channel: None,
         });
     }
     interaction::save(state, interaction).await?;

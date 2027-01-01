@@ -149,6 +149,18 @@ impl RootKey {
         hasher.update(self.0.as_ref());
         Zeroizing::new(hasher.finalize().into())
     }
+
+    /// The secret key OTP challenges and phone-verification tokens are MACed
+    /// under: SHA-256(`hekatekey-otp-challenge-v1:` || root). Every instance
+    /// unsealed with the same root key derives the same secret, so an OTP
+    /// challenge stored by one instance can be verified by any other without
+    /// exposing offline brute-force material.
+    pub fn otp_hmac_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"hekatekey-otp-challenge-v1:");
+        hasher.update(self.0.as_ref());
+        Zeroizing::new(hasher.finalize().into())
+    }
 }
 
 impl ZeroizeOnDrop for RootKey {}
