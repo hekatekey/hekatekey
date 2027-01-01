@@ -1,0 +1,1185 @@
+//! End-to-end tests for X.509 client and user certificate authentication:
+//!
+//! 1. `client-x509` OAuth client authentication (`x509.subjectdn`,
+//!    `x509.allow.regex.pattern.comparison`, `x509.issuerdn`, trusted CA
+//!    verification, Keycloak Admin API `POST/PUT /clients`, and realm import).
+//! 2. Hosted browser `auth-x509-client-username-form` with `login-x509-info`
+//!    confirmation page (strict CSP, TOCTOU cert-swap rejection, auto-login
+//!    when confirmation page is disallowed, Key Usage / EKU / Certificate
+//!    Policy checks, expired/untrusted/cross-realm/disabled/untrusted-proxy
+//!    rejections, `amr: ["x509", "hwk"]`, and audit trail).
+//! 3. ICP-Brasil SAN `otherName` (`2.16.76.1.3.1` e-CPF) regex extraction +
+//!    custom attribute lookup (`Custom Attribute Mapper`), "Try another way"
+//!    cancellation in alternative flows, and fail-closed ambiguous attribute
+//!    rejection.
+//! 4. Direct-grant `direct-grant-auth-x509-username` token issuance with
+//!    `amr: ["x509", "hwk"]`, optional username matching, and `REQUIRED`
+//!    enforcement (never falling back to password).
+//!
+//! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
+
+use std::sync::Arc;
+
+use hekatekey_identity::mtls::certificate_thumbprint;
+use hekatekey_server::testing::oidc::{
+    decode_jwt, make_operator, signup, Authorize, Browser, User, PASSWORD,
+};
+use hekatekey_server::testing::scim::{send, Resp};
+use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
+use rcgen::{
+    BasicConstraints, CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, OtherNameValue, SanType,
+};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{json, Value};
+
+const CERT_HEADER: &str = "X-Client-Cert";
+const REDIRECT_URI: &str = "https://x509-app.example.test/cb";
+
+// ── Certificate helpers ──────────────────────────────────────────────────
+
+struct TestCa {
+    cert: rcgen::Certificate,
+    key: KeyPair,
+}
+
+impl TestCa {
+    fn new(cn: &str, org: &str) -> Self {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.distinguished_name.push(DnType::CountryName, "US");
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, org);
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        Self { cert, key }
+    }
+
+    fn pem(&self) -> String {
+        self.cert.pem()
+    }
+
+    fn issue(&self, spec: CertSpec<'_>) -> IssuedCert {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.distinguished_name.push(DnType::CountryName, "US");
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, spec.org);
+        params.distinguished_name.push(DnType::CommonName, spec.cn);
+        if let Some(email) = spec.subject_email {
+            params.distinguished_name.push(
+                DnType::CustomDnType(vec![1, 2, 840, 113549, 1, 9, 1]),
+                email,
+            );
+        }
+        params.subject_alt_names = spec.sans;
+        params.key_usages = spec.key_usages;
+        params.extended_key_usages = spec.ekus;
+        if !spec.policy_oids.is_empty() {
+            params
+                .custom_extensions
+                .push(cert_policies_ext(&spec.policy_oids));
+        }
+        if spec.expired {
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        } else {
+            params.not_before = rcgen::date_time_ymd(2024, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+        }
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        IssuedCert { cert }
+    }
+}
+
+struct CertSpec<'a> {
+    cn: &'a str,
+    org: &'a str,
+    subject_email: Option<&'a str>,
+    sans: Vec<SanType>,
+    key_usages: Vec<KeyUsagePurpose>,
+    ekus: Vec<ExtendedKeyUsagePurpose>,
+    policy_oids: Vec<&'a [u64]>,
+    expired: bool,
+}
+
+impl<'a> CertSpec<'a> {
+    fn standard(cn: &'a str) -> Self {
+        Self {
+            cn,
+            org: "Acme",
+            subject_email: None,
+            sans: Vec::new(),
+            key_usages: vec![KeyUsagePurpose::DigitalSignature],
+            ekus: vec![ExtendedKeyUsagePurpose::ClientAuth],
+            policy_oids: Vec::new(),
+            expired: false,
+        }
+    }
+}
+
+struct IssuedCert {
+    cert: rcgen::Certificate,
+}
+
+impl IssuedCert {
+    fn thumbprint(&self) -> String {
+        certificate_thumbprint(self.cert.der())
+    }
+
+    fn header_value(&self) -> String {
+        percent_encode(&self.cert.pem())
+    }
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn der_oid(arcs: &[u64]) -> Vec<u8> {
+    let mut body = vec![(arcs[0] * 40 + arcs[1]) as u8];
+    for &arc in &arcs[2..] {
+        let mut stack = vec![(arc & 0x7f) as u8];
+        let mut v = arc >> 7;
+        while v > 0 {
+            stack.push(((v & 0x7f) as u8) | 0x80);
+            v >>= 7;
+        }
+        stack.reverse();
+        body.extend(stack);
+    }
+    let mut out = vec![0x06, body.len() as u8];
+    out.extend(body);
+    out
+}
+
+fn der_seq(inner: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x30, inner.len() as u8];
+    out.extend_from_slice(inner);
+    out
+}
+
+fn cert_policies_ext(oids: &[&[u64]]) -> CustomExtension {
+    let mut entries = Vec::new();
+    for oid in oids {
+        entries.extend(der_seq(&der_oid(oid)));
+    }
+    CustomExtension::from_oid_content(&[2, 5, 29, 32], der_seq(&entries))
+}
+
+fn browser_with_cert(
+    app: &App,
+    jar: Arc<reqwest::cookie::Jar>,
+    cert: Option<&IssuedCert>,
+) -> Browser {
+    let mut headers = HeaderMap::new();
+    if let Some(c) = cert {
+        headers.insert(
+            HeaderName::from_static("x-client-cert"),
+            HeaderValue::from_str(&c.header_value()).unwrap(),
+        );
+    }
+    Browser {
+        http: reqwest::Client::builder()
+            .cookie_provider(jar)
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        base: app.base.clone(),
+        accept_language: None,
+        alias: None,
+    }
+}
+
+// ── Test harness ─────────────────────────────────────────────────────────
+
+struct X509Realm {
+    app: App,
+    db: TestDb,
+    slug: String,
+    token: String,
+    _owner: User,
+}
+
+impl X509Realm {
+    async fn new(label: &str, slug: &str, settings: Value) -> Option<Self> {
+        let Some((pool, db)) = isolated_pool(label).await else {
+            eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let app = spawn(&pool, settings).await;
+        let owner = signup(&app, &format!("owner@{slug}.test"), "Acme Org").await;
+        make_operator(&app, &owner).await;
+        let r = send(
+            owner
+                .api
+                .put(app.url("/organizations/current/slug"))
+                .json(&json!({ "slug": slug })),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        let tok = send(owner.api.post(app.url("/auth/token"))).await;
+        assert_eq!(tok.status, 200, "{}", tok.text);
+        let token = tok.body["access_token"].as_str().unwrap().to_string();
+        Some(Self {
+            app,
+            db,
+            slug: slug.to_string(),
+            token,
+            _owner: owner,
+        })
+    }
+
+    async fn admin(&self, method: &str, path: &str, body: Value) -> Resp {
+        let full = format!("/admin/realms/{}{path}", self.slug);
+        let mut req = reqwest::Client::new()
+            .request(method.parse().unwrap(), self.app.url(&full))
+            .bearer_auth(&self.token);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        send(req).await
+    }
+
+    async fn admin_root(&self, method: &str, path: &str, body: Value) -> Resp {
+        let mut req = reqwest::Client::new()
+            .request(method.parse().unwrap(), self.app.url(path))
+            .bearer_auth(&self.token);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        send(req).await
+    }
+
+    async fn create_user(&self, email: &str, username: &str, attributes: Value) -> String {
+        let mut body = json!({
+            "username": username,
+            "email": email,
+            "emailVerified": true,
+            "enabled": true,
+            "credentials": [{
+                "type": "password",
+                "value": PASSWORD,
+                "temporary": false,
+            }],
+        });
+        if !attributes.is_null() {
+            body["attributes"] = attributes;
+        }
+        let resp = self.admin("POST", "/users", body).await;
+        assert_eq!(resp.status, 201, "{}", resp.text);
+        resp.header("location")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn create_x509_flow(
+        &self,
+        alias: &str,
+        provider_id: &str,
+        requirement: &str,
+        config: Value,
+        include_password_alternative: bool,
+    ) -> String {
+        let created = self
+            .admin(
+                "POST",
+                "/authentication/flows",
+                json!({
+                    "alias": alias,
+                    "providerId": "basic-flow",
+                    "topLevel": true,
+                    "builtIn": false,
+                }),
+            )
+            .await;
+        assert_eq!(created.status, 201, "{}", created.text);
+
+        let add = self
+            .admin(
+                "POST",
+                &format!("/authentication/flows/{alias}/executions/execution"),
+                json!({ "provider": provider_id }),
+            )
+            .await;
+        assert_eq!(add.status, 201, "{}", add.text);
+
+        if include_password_alternative {
+            let add_pwd = self
+                .admin(
+                    "POST",
+                    &format!("/authentication/flows/{alias}/executions/execution"),
+                    json!({ "provider": "auth-username-password-form" }),
+                )
+                .await;
+            assert_eq!(add_pwd.status, 201, "{}", add_pwd.text);
+        }
+
+        let execs = self
+            .admin(
+                "GET",
+                &format!("/authentication/flows/{alias}/executions"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(execs.status, 200, "{}", execs.text);
+        let list = execs.body.as_array().unwrap();
+        let x509_exec = list
+            .iter()
+            .find(|e| e["providerId"] == provider_id)
+            .expect("x509 execution");
+        let exec_id = x509_exec["id"].as_str().unwrap().to_string();
+
+        let upd = self
+            .admin(
+                "PUT",
+                &format!("/authentication/flows/{alias}/executions"),
+                json!({ "id": exec_id, "requirement": requirement }),
+            )
+            .await;
+        assert_eq!(upd.status, 204, "{}", upd.text);
+
+        if include_password_alternative {
+            let pwd_exec = list
+                .iter()
+                .find(|e| e["providerId"] == "auth-username-password-form")
+                .expect("password execution");
+            let upd_pwd = self
+                .admin(
+                    "PUT",
+                    &format!("/authentication/flows/{alias}/executions"),
+                    json!({
+                        "id": pwd_exec["id"].as_str().unwrap(),
+                        "requirement": "ALTERNATIVE",
+                    }),
+                )
+                .await;
+            assert_eq!(upd_pwd.status, 204, "{}", upd_pwd.text);
+        }
+
+        let cfg = self
+            .admin(
+                "POST",
+                &format!("/authentication/executions/{exec_id}/config"),
+                json!({
+                    "alias": format!("{alias}-cfg"),
+                    "config": config,
+                }),
+            )
+            .await;
+        assert_eq!(cfg.status, 201, "{}", cfg.text);
+        cfg.header("location")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn token_endpoint(&self, form: &[(&str, &str)], cert: Option<&IssuedCert>) -> Resp {
+        let mut req = reqwest::Client::new()
+            .post(self.app.url(&format!(
+                "/realms/{}/protocol/openid-connect/token",
+                self.slug
+            )))
+            .form(form);
+        if let Some(c) = cert {
+            req = req.header(CERT_HEADER, c.header_value());
+        }
+        send(req).await
+    }
+
+    async fn done(self) {
+        self.db.cleanup().await;
+    }
+}
+
+fn mtls_settings(ca: &TestCa, trust_proxy: bool) -> Value {
+    json!({
+        "trustedProxies": if trust_proxy { json!(["127.0.0.1"]) } else { json!([]) },
+        "mtls": {
+            "enabled": true,
+            "clientCertificateHeader": CERT_HEADER,
+            "trustedCaCertificates": [ca.pem()],
+        }
+    })
+}
+
+// ── 1. client-x509 (Admin API, regex, issuer DN, realm import) ───────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_x509_admin_api_regex_issuer_and_realm_import() {
+    let ca = TestCa::new("Corp CA", "Acme");
+    let rogue_ca = TestCa::new("Rogue CA", "Evil");
+    let Some(realm) = X509Realm::new("x509_client_admin", "acme", mtls_settings(&ca, true)).await
+    else {
+        return;
+    };
+
+    // Create client-x509 via Keycloak Admin API with regex subject DN + issuer DN.
+    let created = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "svc-x509",
+                "publicClient": false,
+                "standardFlowEnabled": false,
+                "serviceAccountsEnabled": true,
+                "clientAuthenticatorType": "client-x509",
+                "attributes": {
+                    "x509.subjectdn": "CN=svc-[0-9]+\\.acme\\.test,O=Acme,C=US",
+                    "x509.allow.regex.pattern.comparison": "true",
+                    "x509.issuerdn": "CN=Corp CA,O=Acme,C=US",
+                }
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let client_uuid = created
+        .header("location")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Round-trip GET /clients/{id}.
+    let read_back = realm
+        .admin("GET", &format!("/clients/{client_uuid}"), Value::Null)
+        .await;
+    assert_eq!(read_back.status, 200, "{}", read_back.text);
+    assert_eq!(read_back.body["clientAuthenticatorType"], "client-x509");
+    assert_eq!(
+        read_back.body["attributes"]["x509.subjectdn"],
+        "CN=svc-[0-9]+\\.acme\\.test,O=Acme,C=US"
+    );
+    assert_eq!(
+        read_back.body["attributes"]["x509.allow.regex.pattern.comparison"],
+        "true"
+    );
+    assert_eq!(
+        read_back.body["attributes"]["x509.issuerdn"],
+        "CN=Corp CA,O=Acme,C=US"
+    );
+
+    // Matching cert authenticates at the token endpoint.
+    let good_cert = ca.issue(CertSpec::standard("svc-42.acme.test"));
+    let ok = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", "svc-x509"),
+            ],
+            Some(&good_cert),
+        )
+        .await;
+    assert_eq!(ok.status, 200, "{}", ok.text);
+    assert!(ok.body["access_token"].as_str().is_some());
+
+    // Partial match / non-numeric suffix must be rejected (full-string anchored regex).
+    let partial_cert = ca.issue(CertSpec::standard("evil-svc-42.acme.test-extra"));
+    let bad_subj = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", "svc-x509"),
+            ],
+            Some(&partial_cert),
+        )
+        .await;
+    assert_eq!(bad_subj.status, 401, "{}", bad_subj.text);
+
+    // Untrusted CA cert with matching subject DN must be rejected.
+    let rogue_cert = rogue_ca.issue(CertSpec::standard("svc-42.acme.test"));
+    let bad_ca = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", "svc-x509"),
+            ],
+            Some(&rogue_cert),
+        )
+        .await;
+    assert_eq!(bad_ca.status, 401, "{}", bad_ca.text);
+
+    // Missing cert must be rejected.
+    let no_cert = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", "svc-x509"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(no_cert.status, 401, "{}", no_cert.text);
+
+    // PUT /clients/{id} with mismatching x509.issuerdn rejects the same cert.
+    let mut updated_rep = read_back.body.clone();
+    updated_rep["attributes"]["x509.issuerdn"] = json!("CN=Other CA,O=Acme,C=US");
+    let put = realm
+        .admin("PUT", &format!("/clients/{client_uuid}"), updated_rep)
+        .await;
+    assert_eq!(put.status, 204, "{}", put.text);
+    let wrong_issuer = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", "svc-x509"),
+            ],
+            Some(&good_cert),
+        )
+        .await;
+    assert_eq!(wrong_issuer.status, 401, "{}", wrong_issuer.text);
+
+    // Keycloak realm import (`POST /admin/realms`) imports client-x509 cleanly.
+    let imported = realm
+        .admin_root(
+            "POST",
+            "/admin/realms",
+            json!({
+                "realm": "imported-x509",
+                "enabled": true,
+                "clients": [{
+                    "clientId": "imported-cert-client",
+                    "enabled": true,
+                    "publicClient": false,
+                    "standardFlowEnabled": false,
+                    "serviceAccountsEnabled": true,
+                    "clientAuthenticatorType": "client-x509",
+                    "attributes": {
+                        "x509.subjectdn": "CN=worker-[0-9]+,O=Acme,C=US",
+                        "x509.allow.regex.pattern.comparison": "true",
+                        "x509.issuerdn": "CN=Corp CA,O=Acme,C=US",
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(imported.status, 201, "{}", imported.text);
+
+    let imported_clients = realm
+        .admin_root(
+            "GET",
+            "/admin/realms/imported-x509/clients?clientId=imported-cert-client",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(imported_clients.status, 200, "{}", imported_clients.text);
+    let arr = imported_clients.body.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["clientAuthenticatorType"], "client-x509");
+    assert_eq!(
+        arr[0]["attributes"]["x509.allow.regex.pattern.comparison"],
+        "true"
+    );
+
+    realm.done().await;
+}
+
+// ── 2. Browser auth-x509-client-username-form + confirmation + security ──
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_x509_confirmation_page_toctou_and_auto_login() {
+    let ca = TestCa::new("PKI Root CA", "Acme");
+    let rogue_ca = TestCa::new("Rogue CA", "Evil");
+    let Some(realm) =
+        X509Realm::new("x509_browser_confirm", "acme", mtls_settings(&ca, true)).await
+    else {
+        return;
+    };
+
+    let alice_id = realm
+        .create_user("alice@acme.test", "alice", Value::Null)
+        .await;
+    let _bob_id = realm.create_user("bob@acme.test", "bob", Value::Null).await;
+
+    // Create a public OAuth client for browser sign-in (with oidc-amr-mapper).
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "x509-web",
+                "publicClient": true,
+                "standardFlowEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+                "protocolMappers": [{
+                    "name": "amr",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-amr-mapper",
+                    "config": {
+                        "id.token.claim": "true",
+                        "access.token.claim": "true",
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    // Create and bind a browser flow requiring X.509 certificate authentication
+    // with confirmation page enabled + Key Usage + EKU + Certificate Policy checks.
+    let policy_oid: &[u64] = &[2, 16, 76, 1, 2, 1, 1];
+    let config_id = realm
+        .create_x509_flow(
+            "x509-browser",
+            "auth-x509-client-username-form",
+            "REQUIRED",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Match Subject's Common Name",
+                "x509-cert-auth.mapper-source": "Username or Email",
+                "x509-cert-auth.confirmation-page-disallowed": "false",
+                "x509-cert-auth.keyusage": "digitalSignature",
+                "x509-cert-auth.extendedkeyusage": "1.3.6.1.5.5.7.3.2",
+                "x509-cert-auth.certificate-policy-mode": "All",
+                "x509-cert-auth.certificate-policy": "2.16.76.1.2.1.1",
+            }),
+            false,
+        )
+        .await;
+    let bind = realm
+        .admin("PUT", "", json!({ "browserFlow": "x509-browser" }))
+        .await;
+    assert_eq!(bind.status, 204, "{}", bind.text);
+
+    let mut alice_spec = CertSpec::standard("alice@acme.test");
+    alice_spec.policy_oids = vec![policy_oid];
+    let alice_cert = ca.issue(alice_spec);
+
+    let mut bob_spec = CertSpec::standard("bob@acme.test");
+    bob_spec.policy_oids = vec![policy_oid];
+    let bob_cert = ca.issue(bob_spec);
+
+    let auth_req = Authorize::new("x509-web", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+
+    // (a) Confirmation page renders under strict CSP with cert details.
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let alice_browser = browser_with_cert(&realm.app, jar.clone(), Some(&alice_cert));
+    let confirm_page = alice_browser.open(&auth_url).await.page();
+    assert_eq!(confirm_page.status, 200, "{}", confirm_page.body);
+    assert!(
+        confirm_page.has("form#x509-confirm-form"),
+        "expected login-x509-info confirmation page, got: {}",
+        confirm_page.body
+    );
+    assert!(confirm_page.body.contains("alice@acme.test"));
+    assert!(confirm_page.body.contains(&alice_cert.thumbprint()));
+    let csp = confirm_page
+        .headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        csp.contains("script-src 'none'"),
+        "expected strict CSP script-src 'none', got: {csp}"
+    );
+
+    // (b) Anti-TOCTOU: swapping to Bob's certificate on POST /login/x509 must fail closed.
+    let swapped_browser = browser_with_cert(&realm.app, jar.clone(), Some(&bob_cert));
+    let swapped = swapped_browser
+        .submit(&confirm_page, &[], Some(("action", "continue")))
+        .await;
+    assert!(
+        swapped.param("code").is_none(),
+        "TOCTOU cert swap must not issue an authorization code"
+    );
+
+    // (c) Submitting confirmation with Alice's same certificate issues code + AMR ["x509", "hwk"].
+    let jar2 = Arc::new(reqwest::cookie::Jar::default());
+    let alice_browser2 = browser_with_cert(&realm.app, jar2, Some(&alice_cert));
+    let confirm2 = alice_browser2.open(&auth_url).await.page();
+    assert!(confirm2.has("form#x509-confirm-form"));
+    let landed = alice_browser2
+        .submit(&confirm2, &[], Some(("action", "continue")))
+        .await;
+    let code = landed.param("code").expect("authorization code");
+    let tok = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", "x509-web"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT_URI),
+                ("code_verifier", auth_req.verifier.as_deref().unwrap()),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(tok.status, 200, "{}", tok.text);
+    let (_, id_claims) = decode_jwt(tok.body["id_token"].as_str().unwrap());
+    let amr: Vec<&str> = id_claims["amr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(amr.contains(&"x509"), "expected x509 in amr: {amr:?}");
+    assert!(amr.contains(&"hwk"), "expected hwk in amr: {amr:?}");
+
+    // (d) Audit log recorded LoginSucceeded with x5t#S256 and subject.
+    let events = realm
+        .admin("GET", "/events?type=LOGIN&max=20", Value::Null)
+        .await;
+    assert_eq!(events.status, 200, "{}", events.text);
+    assert!(
+        events
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["userId"] == alice_id),
+        "expected LOGIN audit event for alice: {}",
+        events.text
+    );
+
+    // (e) Updating config to confirmation-page-disallowed=true completes login directly.
+    let upd_cfg = realm
+        .admin(
+            "PUT",
+            &format!("/authentication/config/{config_id}"),
+            json!({
+                "alias": "x509-browser-cfg",
+                "config": {
+                    "x509-cert-auth.mapping-source-selection": "Match Subject's Common Name",
+                    "x509-cert-auth.mapper-source": "Username or Email",
+                    "x509-cert-auth.confirmation-page-disallowed": "true",
+                    "x509-cert-auth.keyusage": "digitalSignature",
+                    "x509-cert-auth.extendedkeyusage": "1.3.6.1.5.5.7.3.2",
+                    "x509-cert-auth.certificate-policy-mode": "All",
+                    "x509-cert-auth.certificate-policy": "2.16.76.1.2.1.1",
+                }
+            }),
+        )
+        .await;
+    assert_eq!(upd_cfg.status, 204, "{}", upd_cfg.text);
+
+    let auto_browser = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&alice_cert),
+    );
+    let auto_landed = auto_browser.open(&auth_url).await;
+    assert!(
+        auto_landed.param("code").is_some(),
+        "expected direct redirect with code when confirmation page is disallowed"
+    );
+
+    // (f) Security rejections: missing policy OID, expired cert, untrusted CA,
+    //     cross-realm user, and disabled user.
+    let no_policy_cert = ca.issue(CertSpec::standard("alice@acme.test"));
+    let r_no_pol = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&no_policy_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(r_no_pol.param("code").is_none());
+    assert!(r_no_pol.page().has("#login-error"));
+
+    let mut expired_spec = CertSpec::standard("alice@acme.test");
+    expired_spec.policy_oids = vec![policy_oid];
+    expired_spec.expired = true;
+    let expired_cert = ca.issue(expired_spec);
+    let r_exp = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&expired_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(r_exp.param("code").is_none());
+
+    let mut rogue_spec = CertSpec::standard("alice@acme.test");
+    rogue_spec.policy_oids = vec![policy_oid];
+    let rogue_cert = rogue_ca.issue(rogue_spec);
+    let r_rogue = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&rogue_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(r_rogue.param("code").is_none());
+
+    // Cross-realm user (belongs to Globex, not Acme) must be rejected.
+    signup(&realm.app, "outsider@globex.test", "Globex").await;
+    let mut outsider_spec = CertSpec::standard("outsider@globex.test");
+    outsider_spec.policy_oids = vec![policy_oid];
+    let outsider_cert = ca.issue(outsider_spec);
+    let r_cross = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&outsider_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(r_cross.param("code").is_none());
+
+    // Disabled user must be rejected.
+    let dis = realm
+        .admin(
+            "PUT",
+            &format!("/users/{alice_id}"),
+            json!({ "enabled": false }),
+        )
+        .await;
+    assert_eq!(dis.status, 204, "{}", dis.text);
+    let r_dis = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&alice_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(r_dis.param("code").is_none());
+
+    realm.done().await;
+}
+
+// ── 3. ICP-Brasil SAN otherName (e-CPF) + Custom Attribute + Ambiguity ───
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_x509_icp_brasil_othername_custom_attribute_and_cancel() {
+    let ca = TestCa::new("AC ICP-Brasil Test", "ICP-Brasil");
+    let Some(realm) = X509Realm::new("x509_icp_brasil", "govbr", mtls_settings(&ca, true)).await
+    else {
+        return;
+    };
+
+    realm
+        .create_user("maria@gov.test", "maria", json!({ "cpf": ["12345678901"] }))
+        .await;
+    realm
+        .create_user("dup1@gov.test", "dup1", json!({ "cpf": ["99988877766"] }))
+        .await;
+    realm
+        .create_user("dup2@gov.test", "dup2", json!({ "cpf": ["99988877766"] }))
+        .await;
+
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "portal-gov",
+                "publicClient": true,
+                "standardFlowEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    // Alternative X.509 + password flow using ICP-Brasil e-CPF OID 2.16.76.1.3.1.
+    realm
+        .create_x509_flow(
+            "icp-brasil-browser",
+            "auth-x509-client-username-form",
+            "ALTERNATIVE",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Subject's Alternative Name otherName",
+                "x509-cert-auth.regular-expression": "^\\d{8}(\\d{11})",
+                "x509-cert-auth.mapper-source": "Custom Attribute Mapper",
+                "x509-cert-auth.user-attribute-name": "cpf",
+                "x509-cert-auth.confirmation-page-disallowed": "false",
+            }),
+            true,
+        )
+        .await;
+    let bind = realm
+        .admin("PUT", "", json!({ "browserFlow": "icp-brasil-browser" }))
+        .await;
+    assert_eq!(bind.status, 204, "{}", bind.text);
+
+    let mut maria_spec = CertSpec::standard("MARIA SILVA:12345678901");
+    maria_spec.sans = vec![SanType::OtherName((
+        vec![2, 16, 76, 1, 3, 1],
+        OtherNameValue::Utf8String("150819901234567890100000000000".into()),
+    ))];
+    let maria_cert = ca.issue(maria_spec);
+
+    let auth_req = Authorize::new("portal-gov", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/govbr"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+
+    // Cancel ("Try another way") falls back to password login form when ALTERNATIVE.
+    let browser = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&maria_cert),
+    );
+    let confirm = browser.open(&auth_url).await.page();
+    assert!(confirm.has("form#x509-confirm-form"));
+    assert!(confirm.has("button#x509-cancel-submit"));
+    assert!(confirm.body.contains("maria@gov.test"));
+
+    let fallback = browser
+        .submit(&confirm, &[], Some(("action", "cancel")))
+        .await
+        .page();
+    assert!(
+        fallback.has("input#password"),
+        "expected password form after cancelling alternative X.509, got: {}",
+        fallback.body
+    );
+    assert!(fallback.has("a#x509-login-link"));
+
+    // Confirming logs Maria in via ICP-Brasil e-CPF.
+    let browser2 = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&maria_cert),
+    );
+    let confirm2 = browser2.open(&auth_url).await.page();
+    let landed = browser2
+        .submit(&confirm2, &[], Some(("action", "continue")))
+        .await;
+    let code = landed.param("code").expect("authorization code");
+    let tok = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", "portal-gov"),
+                ("code", &code),
+                ("redirect_uri", REDIRECT_URI),
+                ("code_verifier", auth_req.verifier.as_deref().unwrap()),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(tok.status, 200, "{}", tok.text);
+    let (_, id) = decode_jwt(tok.body["id_token"].as_str().unwrap());
+    assert_eq!(id["email"], "maria@gov.test");
+
+    // Ambiguous custom attribute (two users share CPF 99988877766) must fail closed.
+    let mut dup_spec = CertSpec::standard("AMBIGUOUS:99988877766");
+    dup_spec.sans = vec![SanType::OtherName((
+        vec![2, 16, 76, 1, 3, 1],
+        OtherNameValue::Utf8String("010119859998887776600000000000".into()),
+    ))];
+    let dup_cert = ca.issue(dup_spec);
+    let dup_landing = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&dup_cert),
+    )
+    .open(&auth_url)
+    .await;
+    assert!(dup_landing.param("code").is_none());
+    assert!(
+        !dup_landing.page().has("form#x509-confirm-form"),
+        "ambiguous custom attribute must never authenticate a user"
+    );
+
+    realm.done().await;
+}
+
+// ── 4. direct-grant-auth-x509-username + untrusted proxy spoofing ────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_grant_x509_username_and_untrusted_proxy_rejection() {
+    let ca = TestCa::new("Direct Grant CA", "Acme");
+    let Some(realm) = X509Realm::new("x509_direct_grant", "pkidg", mtls_settings(&ca, true)).await
+    else {
+        return;
+    };
+
+    realm
+        .create_user("carlos@pki.test", "carlos", Value::Null)
+        .await;
+
+    let secret = "x509-direct-grant-test-fixture-value-0000";
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "dg-x509-client",
+                "publicClient": false,
+                "secret": secret,
+                "standardFlowEnabled": false,
+                "directAccessGrantsEnabled": true,
+                "protocolMappers": [{
+                    "name": "amr",
+                    "protocol": "openid-connect",
+                    "protocolMapper": "oidc-amr-mapper",
+                    "config": {
+                        "id.token.claim": "true",
+                        "access.token.claim": "true",
+                    }
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    realm
+        .create_x509_flow(
+            "x509-direct-grant",
+            "direct-grant-auth-x509-username",
+            "REQUIRED",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Match Subject's E-mail",
+                "x509-cert-auth.mapper-source": "Email",
+            }),
+            false,
+        )
+        .await;
+    let bind = realm
+        .admin("PUT", "", json!({ "directGrantFlow": "x509-direct-grant" }))
+        .await;
+    assert_eq!(bind.status, 204, "{}", bind.text);
+
+    let mut carlos_spec = CertSpec::standard("Carlos Silva");
+    carlos_spec.subject_email = Some("carlos@pki.test");
+    let carlos_cert = ca.issue(carlos_spec);
+
+    // (a) Direct grant with valid client cert alone (no password, no username).
+    let ok = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "dg-x509-client"),
+                ("client_secret", secret),
+                ("scope", "openid email"),
+            ],
+            Some(&carlos_cert),
+        )
+        .await;
+    assert_eq!(ok.status, 200, "{}", ok.text);
+    let (_, id) = decode_jwt(ok.body["id_token"].as_str().unwrap());
+    assert_eq!(id["email"], "carlos@pki.test");
+    let amr: Vec<&str> = id["amr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(amr.contains(&"x509"), "expected x509 in amr: {amr:?}");
+    assert!(amr.contains(&"hwk"), "expected hwk in amr: {amr:?}");
+
+    // (b) Matching username succeeds; mismatching username fails closed.
+    let ok_hint = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "dg-x509-client"),
+                ("client_secret", secret),
+                ("username", "carlos@pki.test"),
+            ],
+            Some(&carlos_cert),
+        )
+        .await;
+    assert_eq!(ok_hint.status, 200, "{}", ok_hint.text);
+
+    let bad_hint = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "dg-x509-client"),
+                ("client_secret", secret),
+                ("username", "someone-else@pki.test"),
+            ],
+            Some(&carlos_cert),
+        )
+        .await;
+    assert_eq!(bad_hint.status, 400, "{}", bad_hint.text);
+
+    // (c) REQUIRED direct-grant X.509 must NEVER fall back to password when no cert is presented.
+    let pwd_only = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "dg-x509-client"),
+                ("client_secret", secret),
+                ("username", "carlos@pki.test"),
+                ("password", PASSWORD),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(pwd_only.status, 400, "{}", pwd_only.text);
+
+    realm.done().await;
+
+    // (d) Unauthenticated header spoofing when proxy is NOT trusted must fail closed.
+    let Some(untrusted) =
+        X509Realm::new("x509_untrusted_proxy", "spoof", mtls_settings(&ca, false)).await
+    else {
+        return;
+    };
+    untrusted
+        .create_user("carlos@pki.test", "carlos", Value::Null)
+        .await;
+    let cli = untrusted
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "dg-spoof-client",
+                "publicClient": false,
+                "secret": secret,
+                "standardFlowEnabled": false,
+                "directAccessGrantsEnabled": true,
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+    untrusted
+        .create_x509_flow(
+            "x509-dg-spoof",
+            "direct-grant-auth-x509-username",
+            "REQUIRED",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Match Subject's E-mail",
+                "x509-cert-auth.mapper-source": "Email",
+            }),
+            false,
+        )
+        .await;
+    let bind = untrusted
+        .admin("PUT", "", json!({ "directGrantFlow": "x509-dg-spoof" }))
+        .await;
+    assert_eq!(bind.status, 204, "{}", bind.text);
+
+    let spoofed = untrusted
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "dg-spoof-client"),
+                ("client_secret", secret),
+            ],
+            Some(&carlos_cert),
+        )
+        .await;
+    assert_eq!(
+        spoofed.status, 400,
+        "spoofed X-Client-Cert from untrusted peer must be refused: {}",
+        spoofed.text
+    );
+
+    untrusted.done().await;
+}

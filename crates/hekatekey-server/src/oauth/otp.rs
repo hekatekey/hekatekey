@@ -1053,10 +1053,10 @@ pub(crate) async fn verify_second_factor(
     )
     .await;
 
-    let base_amr = if pending.primary_amr.as_deref() == Some("otp") {
-        amr_for_otp_with_second_factor(&method)
-    } else {
-        amr_for(Some(&method))
+    let base_amr = match pending.primary_amr.as_deref() {
+        Some("otp") => amr_for_otp_with_second_factor(&method),
+        Some("x509") => crate::mtls::x509_user::amr_for_x509(Some(&method)),
+        _ => amr_for(Some(&method)),
     };
     let amr = match pending.federated_org {
         Some(_) => crate::auth::federated::vouched_by_directory(base_amr),

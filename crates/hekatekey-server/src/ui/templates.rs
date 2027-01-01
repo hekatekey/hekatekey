@@ -59,6 +59,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../../templates/login_otp.html"),
     ),
     (
+        "login_x509_info.html",
+        include_str!("../../templates/login_x509_info.html"),
+    ),
+    (
         "register.html",
         include_str!("../../templates/register.html"),
     ),
@@ -121,6 +125,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
 pub enum Page {
     Login,
     OtpLogin,
+    LoginX509Info,
     Register,
     Mfa,
     Organization,
@@ -179,6 +184,7 @@ impl Page {
         match self {
             Page::Login => "login.html",
             Page::OtpLogin => "login_otp.html",
+            Page::LoginX509Info => "login_x509_info.html",
             Page::Register => "register.html",
             Page::Mfa => "mfa.html",
             Page::Organization => "organization.html",
@@ -207,6 +213,7 @@ impl Page {
         match self {
             Page::Login => "login",
             Page::OtpLogin => "otp_login",
+            Page::LoginX509Info => "login_x509_info",
             Page::Register => "register",
             Page::Mfa => "mfa",
             Page::Organization => "organization",
@@ -262,6 +269,7 @@ impl PageTemplates {
                 | Page::Account
                 | Page::AccountLogin
                 | Page::OtpLogin
+                | Page::LoginX509Info
         );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
@@ -460,6 +468,29 @@ pub fn fixture_context(page: Page) -> Value {
                 "restart": "/login?interaction=fixture",
             },
         }),
+        Page::LoginX509Info => json!({
+            "form": {"error": null},
+            "x509": {
+                "title": "X.509 Certificate Sign-In",
+                "heading": "Confirm certificate sign-in",
+                "subtitle": "Review your client certificate details before continuing.",
+                "user_label": "Account",
+                "user_identity": "ada@fixture.example",
+                "subject_label": "Subject",
+                "subject_dn": "CN=ada@fixture.example,O=Fixture",
+                "issuer_label": "Issuer",
+                "issuer_dn": "CN=Fixture CA,O=Fixture",
+                "thumbprint_label": "SHA-256 Thumbprint",
+                "thumbprint": "fixture-thumbprint",
+                "continue_label": "Continue",
+                "cancel_label": "Try another way",
+                "allow_cancel": true,
+            },
+            "urls": {
+                "action": "/login/x509",
+                "restart": "/login?interaction=fixture",
+            },
+        }),
         Page::Register => json!({
             "form": {"username": "ada", "error": null},
             "email_as_username": false,
@@ -630,6 +661,7 @@ pub fn contract(page: Page) -> &'static [&'static str] {
             "button#login-submit",
         ],
         Page::OtpLogin => &["form#otp-send-form", "button#otp-send-submit"],
+        Page::LoginX509Info => &["form#x509-confirm-form", "button#x509-confirm-submit"],
         Page::Register => &[
             "input[name=email]",
             "input[name=password]",

@@ -179,6 +179,21 @@ impl SealedTokenEnvelope {
     }
 }
 
+/// A verified X.509 client certificate authentication awaiting user confirmation
+/// on the `login-x509-info` page (`auth-x509-client-username-form`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingX509Confirm {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub cert_thumbprint: String,
+    pub subject_dn: String,
+    pub issuer_dn: String,
+    pub serial_hex: String,
+    pub extracted_identity: String,
+    pub display_identity: String,
+    pub auth_time: DateTime<Utc>,
+}
+
 /// What the interaction has established so far. Stored as JSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InteractionState {
@@ -193,6 +208,8 @@ pub struct InteractionState {
     pub pending_second_factor: Option<PendingSecondFactor>,
     #[serde(default)]
     pub pending_broker: Option<PendingBrokerLogin>,
+    #[serde(default)]
+    pub pending_x509: Option<PendingX509Confirm>,
     /// The organization the user picked on the picker.
     #[serde(default)]
     pub organization_id: Option<Uuid>,
@@ -262,6 +279,7 @@ impl InteractionState {
             authenticated: None,
             pending_second_factor: None,
             pending_broker: None,
+            pending_x509: None,
             signs_in_again: false,
             must_change_password: false,
             organization_id: None,

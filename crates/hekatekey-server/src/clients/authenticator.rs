@@ -692,14 +692,34 @@ async fn verify_certificate(
                     "the TLS client certificate is not issued by a trusted certificate authority",
                 ));
             }
-            let expected = client.metadata.tls_client_auth_subject().ok_or_else(|| {
-                invalid("the client has no valid tls_client_auth subject registered")
-            })?;
-            if !expected.matches(certificate) {
-                return Err(invalid(&format!(
-                    "the TLS client certificate does not match the registered {}",
-                    expected.metadata_name()
-                )));
+            if let Some(policy) = client.metadata.client_x509_policy() {
+                if !policy.matches(certificate) {
+                    return Err(invalid(
+                        "the TLS client certificate does not match the registered client-x509 subject/issuer policy",
+                    ));
+                }
+            } else {
+                if let Some(issuer_raw) = client.metadata.tls_client_auth_issuer_dn.as_deref() {
+                    let expected_issuer =
+                        hekatekey_identity::mtls::DistinguishedName::parse(issuer_raw.trim())
+                            .map_err(|_| {
+                                invalid("the client has an invalid tls_client_auth_issuer_dn")
+                            })?;
+                    if !expected_issuer.matches(certificate.issuer()) {
+                        return Err(invalid(
+                            "the TLS client certificate issuer does not match the registered tls_client_auth_issuer_dn",
+                        ));
+                    }
+                }
+                let expected = client.metadata.tls_client_auth_subject().ok_or_else(|| {
+                    invalid("the client has no valid tls_client_auth subject registered")
+                })?;
+                if !expected.matches(certificate) {
+                    return Err(invalid(&format!(
+                        "the TLS client certificate does not match the registered {}",
+                        expected.metadata_name()
+                    )));
+                }
             }
             Ok(())
         }

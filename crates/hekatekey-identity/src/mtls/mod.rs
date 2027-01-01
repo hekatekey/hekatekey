@@ -31,6 +31,7 @@
 pub(crate) mod dn;
 mod forwarded;
 mod pki;
+pub mod x509_auth;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -38,9 +39,9 @@ use std::sync::Arc;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use sha2::{Digest, Sha256};
-use x509_cert::der::Decode;
+use x509_cert::der::{Decode, Tag, Tagged};
 use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::ext::pkix::{CertificatePolicies, ExtendedKeyUsage, KeyUsage, SubjectAltName};
 
 use crate::jose::JwkSet;
 
@@ -50,6 +51,12 @@ pub use forwarded::{
     ForwardedCertificateError, MAX_CHAIN_CERTIFICATES, MAX_FORWARDED_HEADER_BYTES,
 };
 pub use pki::{verify_client_chain, PkiError, TrustAnchors};
+pub use x509_auth::{
+    compile_bounded_regex, matches_full_regex, ClientX509Policy, X509AuthError, X509KeyUsage,
+    X509MappingSource, X509PolicyMode, X509UserAuthConfig, X509UserMapper,
+    OID_EXT_KEY_USAGE_CLIENT_AUTH, OID_EXT_KEY_USAGE_EMAIL_PROTECTION,
+    OID_EXT_KEY_USAGE_SMARTCARD_LOGON, OID_ICP_BRASIL_CNPJ, OID_ICP_BRASIL_CPF, OID_MICROSOFT_UPN,
+};
 
 /// The `cnf` member of a certificate-bound token (RFC 8705 §3.1).
 pub const X5T_S256: &str = "x5t#S256";
@@ -93,17 +100,32 @@ pub enum CertificateError {
     ChainTooLong,
 }
 
+/// One `subjectAltName` `otherName` entry (e.g. Microsoft UPN
+/// `1.3.6.1.4.1.311.20.2.3` or ICP-Brasil CPF/CNPJ `2.16.76.1.3.1` / `2.16.76.1.3.3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SanOtherName {
+    pub oid: String,
+    pub value: String,
+}
+
 /// A client's TLS certificate, parsed. See the module doc comment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientCertificate {
     der: Vec<u8>,
     intermediates: Vec<Vec<u8>>,
     thumbprint: String,
+    sha256_hex: String,
     subject: DistinguishedName,
+    issuer: DistinguishedName,
+    serial_number: Vec<u8>,
     dns_names: Vec<String>,
     uris: Vec<String>,
     ip_addresses: Vec<IpAddr>,
     emails: Vec<String>,
+    other_names: Vec<SanOtherName>,
+    key_usage: Option<KeyUsage>,
+    extended_key_usages: Vec<String>,
+    certificate_policies: Vec<String>,
     not_before: i64,
     not_after: i64,
 }
@@ -112,6 +134,7 @@ impl std::fmt::Debug for ClientCertificate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientCertificate")
             .field("subject", &self.subject.to_string())
+            .field("issuer", &self.issuer.to_string())
             .field("x5t#S256", &self.thumbprint)
             .finish_non_exhaustive()
     }
@@ -132,15 +155,49 @@ impl ClientCertificate {
             .map_err(|e| CertificateError::Malformed(e.to_string()))?;
         let tbs = &cert.tbs_certificate;
         let subject = DistinguishedName::from_name(&tbs.subject);
+        let issuer = DistinguishedName::from_name(&tbs.issuer);
+        let digest = Sha256::digest(&der);
+        let thumbprint = URL_SAFE_NO_PAD.encode(digest);
+        let sha256_hex = encode_hex_lower(&digest);
+        let serial_number = tbs.serial_number.as_bytes().to_vec();
+
+        let key_usage = tbs
+            .get::<KeyUsage>()
+            .map_err(|e| CertificateError::Malformed(format!("keyUsage: {e}")))?
+            .map(|(_, ku)| ku);
+        let extended_key_usages = tbs
+            .get::<ExtendedKeyUsage>()
+            .map_err(|e| CertificateError::Malformed(format!("extendedKeyUsage: {e}")))?
+            .map(|(_, eku)| eku.0.into_iter().map(|oid| oid.to_string()).collect())
+            .unwrap_or_default();
+        let certificate_policies = tbs
+            .get::<CertificatePolicies>()
+            .map_err(|e| CertificateError::Malformed(format!("certificatePolicies: {e}")))?
+            .map(|(_, policies)| {
+                policies
+                    .0
+                    .into_iter()
+                    .map(|info| info.policy_identifier.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut parsed = ClientCertificate {
-            thumbprint: certificate_thumbprint(&der),
+            thumbprint,
+            sha256_hex,
             der,
             intermediates: chain,
             subject,
+            issuer,
+            serial_number,
             dns_names: Vec::new(),
             uris: Vec::new(),
             ip_addresses: Vec::new(),
             emails: Vec::new(),
+            other_names: Vec::new(),
+            key_usage,
+            extended_key_usages,
+            certificate_policies,
             not_before: unix(&tbs.validity.not_before),
             not_after: unix(&tbs.validity.not_after),
         };
@@ -160,6 +217,14 @@ impl ClientCertificate {
                         parsed.ip_addresses.push(IpAddr::from(v6));
                     }
                 }
+                GeneralName::OtherName(other) => {
+                    if let Some(value) = decode_other_name_value(&other.value) {
+                        parsed.other_names.push(SanOtherName {
+                            oid: other.type_id.to_string(),
+                            value,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -171,18 +236,53 @@ impl ClientCertificate {
         &self.der
     }
 
+    /// The certificate encoded as standard PEM.
+    pub fn pem(&self) -> String {
+        let encoded = STANDARD.encode(&self.der);
+        let mut out = String::with_capacity(encoded.len() + 64);
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("-----END CERTIFICATE-----");
+        out
+    }
+
     /// The certificates sent after it (DER), as sent.
     pub fn intermediates(&self) -> &[Vec<u8>] {
         &self.intermediates
     }
 
-    /// `x5t#S256` of the certificate.
+    /// `x5t#S256` of the certificate (base64url unpadded).
     pub fn thumbprint(&self) -> &str {
         &self.thumbprint
     }
 
+    /// Lowercase 64-character hex SHA-256 thumbprint of the certificate DER.
+    pub fn sha256_hex(&self) -> &str {
+        &self.sha256_hex
+    }
+
     pub fn subject(&self) -> &DistinguishedName {
         &self.subject
+    }
+
+    pub fn issuer(&self) -> &DistinguishedName {
+        &self.issuer
+    }
+
+    /// Certificate serial number as uppercase hexadecimal.
+    pub fn serial_number_hex(&self) -> String {
+        encode_hex_upper(&self.serial_number)
+    }
+
+    /// Certificate serial number as an unsigned decimal integer (matching
+    /// Keycloak's `X509Certificate.getSerialNumber().toString()`).
+    pub fn serial_number_decimal(&self) -> String {
+        bytes_to_decimal(&self.serial_number)
     }
 
     /// subjectAltName `dNSName` entries, as encoded.
@@ -205,10 +305,98 @@ impl ClientCertificate {
         &self.emails
     }
 
+    /// subjectAltName `otherName` entries decoded as UTF-8 strings (e.g.
+    /// Microsoft UPN and ICP-Brasil CPF/CNPJ extensions).
+    pub fn other_names(&self) -> &[SanOtherName] {
+        &self.other_names
+    }
+
+    /// RFC 5280 `KeyUsage` extension, if present.
+    pub fn key_usage(&self) -> Option<KeyUsage> {
+        self.key_usage
+    }
+
+    /// Extended Key Usage OIDs (dotted strings), if the extension is present.
+    pub fn extended_key_usages(&self) -> &[String] {
+        &self.extended_key_usages
+    }
+
+    /// Certificate Policy OIDs (dotted strings), if the extension is present.
+    pub fn certificate_policies(&self) -> &[String] {
+        &self.certificate_policies
+    }
+
     /// Whether `now` (Unix seconds) is within the validity period.
     pub fn is_valid_at(&self, now: i64) -> bool {
         self.not_before <= now && now <= self.not_after
     }
+}
+
+fn decode_other_name_value(value: &x509_cert::der::Any) -> Option<String> {
+    let bytes = value.value();
+    match value.tag() {
+        Tag::Utf8String | Tag::Ia5String | Tag::PrintableString | Tag::OctetString => {
+            std::str::from_utf8(bytes)
+                .ok()
+                .map(|s| s.trim_end_matches('\0').to_string())
+                .filter(|s| !s.is_empty())
+        }
+        Tag::BmpString => {
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return None;
+            }
+            let units: Vec<u16> = pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
+            String::from_utf16(&units)
+                .ok()
+                .map(|s| s.trim_end_matches('\0').to_string())
+                .filter(|s| !s.is_empty())
+        }
+        _ => None,
+    }
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn encode_hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Convert big-endian unsigned integer bytes into base-10 ASCII digits.
+fn bytes_to_decimal(bytes: &[u8]) -> String {
+    let trimmed = bytes.iter().skip_while(|&&b| b == 0).copied();
+    let mut digits: Vec<u8> = vec![0];
+    for byte in trimmed {
+        let mut carry = u32::from(byte);
+        for d in &mut digits {
+            let val = u32::from(*d) * 256 + carry;
+            *d = (val % 10) as u8;
+            carry = val / 10;
+        }
+        while carry > 0 {
+            digits.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    digits
+        .into_iter()
+        .rev()
+        .map(|d| (b'0' + d) as char)
+        .collect()
 }
 
 fn unix(time: &x509_cert::time::Time) -> i64 {

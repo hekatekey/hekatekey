@@ -899,7 +899,7 @@ pub(crate) async fn advance(
         let primary_amr = identity
             .amr
             .first()
-            .filter(|m| m.as_str() == "otp")
+            .filter(|m| matches!(m.as_str(), "otp" | "x509"))
             .cloned();
         let primary_otp_channel = flow
             .interaction

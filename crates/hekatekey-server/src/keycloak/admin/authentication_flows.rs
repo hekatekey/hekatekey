@@ -206,6 +206,7 @@ fn built_ins(org_id: Uuid) -> Vec<Value> {
                 execution(org_id, "clients", "client-secret", "ALTERNATIVE", 10),
                 execution(org_id, "clients", "client-jwt", "ALTERNATIVE", 20),
                 execution(org_id, "clients", "client-secret-jwt", "ALTERNATIVE", 30),
+                execution(org_id, "clients", "client-x509", "ALTERNATIVE", 40),
             ],
         ),
     ]
@@ -1847,6 +1848,18 @@ pub(super) async fn create_execution_config(
                             "An execution in a built-in flow cannot be configured",
                         ));
                     }
+                    let provider = exec
+                        .get("providerId")
+                        .or_else(|| exec.get("authenticator"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if matches!(
+                        provider,
+                        "auth-x509-client-username-form" | "direct-grant-auth-x509-username"
+                    ) {
+                        hekatekey_identity::mtls::X509UserAuthConfig::from_map(&config_map)
+                            .map_err(Error::bad_request)?;
+                    }
                     exec["authenticatorConfig"] = json!(config_id);
                     exec["authenticationConfig"] = json!(config_id);
                     found = true;
@@ -1908,6 +1921,25 @@ fn config_used_by_built_in(flows: &[Value], config_id: &str) -> bool {
     })
 }
 
+fn config_used_by_x509(flows: &[Value], config_id: &str) -> bool {
+    flows.iter().any(|f| {
+        f.get("authenticationExecutions")
+            .and_then(Value::as_array)
+            .is_some_and(|execs| {
+                execs.iter().any(|e| {
+                    config_id_of(e) == Some(config_id)
+                        && matches!(
+                            e.get("authenticator").and_then(Value::as_str),
+                            Some(
+                                "auth-x509-client-username-form"
+                                    | "direct-grant-auth-x509-username"
+                            )
+                        )
+                })
+            })
+    })
+}
+
 pub(super) async fn update_config(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -1928,6 +1960,10 @@ pub(super) async fn update_config(
                 return Err(Error::bad_request(
                     "A built-in flow authenticator config cannot be modified",
                 ));
+            }
+            if config_used_by_x509(flows, &config_id) {
+                hekatekey_identity::mtls::X509UserAuthConfig::from_map(&config_map)
+                    .map_err(|e| Error::bad_request(format!("Invalid X.509 config: {e}")))?;
             }
             let slot = configs
                 .iter_mut()
@@ -2186,6 +2222,10 @@ pub(crate) struct BrowserLoginMethods {
     /// Two-step identifier-first login (`auth-username-form` enabled in the
     /// bound browser flow).
     pub identifier_first: bool,
+    /// Whether `auth-x509-client-username-form` is enabled in the bound browser flow.
+    pub x509_enabled: bool,
+    /// Whether `auth-x509-client-username-form` is strictly REQUIRED in the bound browser flow.
+    pub x509_required: bool,
 }
 
 impl Default for BrowserLoginMethods {
@@ -2194,8 +2234,106 @@ impl Default for BrowserLoginMethods {
             password_enabled: true,
             passkey_passwordless: PasskeyPasswordlessMode::Disabled,
             identifier_first: false,
+            x509_enabled: false,
+            x509_required: false,
         }
     }
+}
+
+/// Active X.509 user certificate authenticator in a realm's bound flow.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedX509Flow {
+    pub required: bool,
+    pub config: hekatekey_identity::mtls::X509UserAuthConfig,
+}
+
+fn resolve_x509_config_for_exec(
+    configs: &[Value],
+    exec: &RuntimeExecution,
+) -> Result<hekatekey_identity::mtls::X509UserAuthConfig, crate::ApiError> {
+    let Some(cfg_ref) = exec.config_id.as_deref() else {
+        return Ok(hekatekey_identity::mtls::X509UserAuthConfig::default());
+    };
+    let Some(found) = configs.iter().find(|c| {
+        c.get("id").and_then(Value::as_str) == Some(cfg_ref)
+            || c.get("alias").and_then(Value::as_str) == Some(cfg_ref)
+    }) else {
+        // Fail closed if an execution references a missing config id.
+        return Err(crate::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "X.509 authenticator references a missing configuration",
+        ));
+    };
+    let Some(map) = found.get("config").and_then(Value::as_object) else {
+        return Ok(hekatekey_identity::mtls::X509UserAuthConfig::default());
+    };
+    hekatekey_identity::mtls::X509UserAuthConfig::from_map(map)
+        .map_err(|e| crate::ApiError::new(StatusCode::BAD_REQUEST, e))
+}
+
+/// Resolve `auth-x509-client-username-form` from `org_id`'s bound `browserFlow`.
+pub(crate) async fn x509_browser_config(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Option<ResolvedX509Flow>, crate::ApiError> {
+    resolve_x509_flow(
+        state,
+        org_id,
+        "browserFlow",
+        "browser",
+        "auth-x509-client-username-form",
+    )
+    .await
+}
+
+/// Resolve `direct-grant-auth-x509-username` from `org_id`'s bound `directGrantFlow`.
+pub(crate) async fn x509_direct_grant_config(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Option<ResolvedX509Flow>, crate::ApiError> {
+    resolve_x509_flow(
+        state,
+        org_id,
+        "directGrantFlow",
+        "direct grant",
+        "direct-grant-auth-x509-username",
+    )
+    .await
+}
+
+async fn resolve_x509_flow(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    binding_field: &str,
+    default_alias: &str,
+    provider_id: &str,
+) -> Result<Option<ResolvedX509Flow>, crate::ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(None);
+    };
+    let document = keycloak
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading authentication flows", e))?;
+    let binding = document
+        .get(binding_field)
+        .and_then(Value::as_str)
+        .unwrap_or(default_alias);
+    let all = merged_flows(org_id, &document);
+    let Some(executions) = collect_runtime_executions(&all, binding) else {
+        return Ok(None);
+    };
+    let Some(exec) = executions.iter().find(|e| {
+        e.provider == provider_id && matches!(e.requirement.as_str(), "REQUIRED" | "ALTERNATIVE")
+    }) else {
+        return Ok(None);
+    };
+    let configs = stored_configs(&document);
+    let config = resolve_x509_config_for_exec(&configs, exec)?;
+    Ok(Some(ResolvedX509Flow {
+        required: exec.mandatory_chain,
+        config,
+    }))
 }
 
 pub(crate) async fn browser_login_methods(
@@ -2219,6 +2357,8 @@ pub(crate) async fn browser_login_methods(
             password_enabled: false,
             passkey_passwordless: PasskeyPasswordlessMode::Required,
             identifier_first: false,
+            x509_enabled: false,
+            x509_required: false,
         });
     };
     if executions.is_empty() {
@@ -2232,15 +2372,22 @@ pub(crate) async fn browser_login_methods(
         }
         _ => PasskeyPasswordlessMode::Disabled,
     };
+    let x509_exec = find_exec("auth-x509-client-username-form");
+    let x509_required = x509_exec.is_some_and(|exec| exec.mandatory_chain);
+    let x509_enabled = x509_exec
+        .is_some_and(|exec| matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE"));
     let password_disabled =
         find_exec("auth-username-password-form").is_some_and(|exec| exec.requirement == "DISABLED");
-    // When passwordless WebAuthn is REQUIRED, password-only sign-in must not
-    // be accepted; when DISABLED, keep password sign-in available so a realm
-    // cannot end up with zero local sign-in methods.
-    let password_enabled = match passkey_passwordless {
-        PasskeyPasswordlessMode::Required => false,
-        PasskeyPasswordlessMode::Alternative => !password_disabled,
-        PasskeyPasswordlessMode::Disabled => true,
+    // When passwordless WebAuthn or X.509 certificate auth is REQUIRED,
+    // password-only sign-in must not be accepted.
+    let password_enabled = if x509_required {
+        false
+    } else {
+        match passkey_passwordless {
+            PasskeyPasswordlessMode::Required => false,
+            PasskeyPasswordlessMode::Alternative => !password_disabled,
+            PasskeyPasswordlessMode::Disabled => !(x509_enabled && password_disabled),
+        }
     };
     let identifier_first = password_enabled
         && find_exec("auth-username-form")
@@ -2249,6 +2396,8 @@ pub(crate) async fn browser_login_methods(
         password_enabled,
         passkey_passwordless,
         identifier_first,
+        x509_enabled,
+        x509_required,
     })
 }
 

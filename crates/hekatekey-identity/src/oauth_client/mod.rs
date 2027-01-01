@@ -361,6 +361,14 @@ pub struct ClientMetadata {
     /// authenticates with — exactly one of these five.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_auth_subject_dn: Option<String>,
+    /// Keycloak `x509.allow.regex.pattern.comparison`: treat
+    /// `tls_client_auth_subject_dn` as a bounded full-string regular expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_auth_subject_dn_regex: Option<bool>,
+    /// Keycloak `x509.issuerdn`: optional RFC 4514 issuer DN constraint checked
+    /// in addition to PKI trust anchor verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_auth_issuer_dn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_auth_san_dns: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -672,6 +680,19 @@ impl ClientMetadata {
         }
     }
 
+    /// Extended `client-x509` policy when `tls_client_auth_subject_dn` is
+    /// registered (supporting exact DN or bounded regex plus optional issuer DN).
+    pub fn client_x509_policy(&self) -> Option<crate::mtls::ClientX509Policy> {
+        let subject_dn = self.tls_client_auth_subject_dn.as_deref()?;
+        let policy = crate::mtls::ClientX509Policy {
+            subject_dn: subject_dn.to_string(),
+            allow_regex: self.tls_client_auth_subject_dn_regex.unwrap_or(false),
+            issuer_dn: self.tls_client_auth_issuer_dn.clone(),
+        };
+        policy.validate().ok()?;
+        Some(policy)
+    }
+
     pub fn response_types(&self) -> Vec<String> {
         self.response_types
             .clone()
@@ -680,7 +701,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 57] = [
+const KNOWN_MEMBERS: [&str; 59] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -724,6 +745,8 @@ const KNOWN_MEMBERS: [&str; 57] = [
     "frontchannel_logout_session_required",
     "dpop_bound_access_tokens",
     "tls_client_auth_subject_dn",
+    "tls_client_auth_subject_dn_regex",
+    "tls_client_auth_issuer_dn",
     "tls_client_auth_san_dns",
     "tls_client_auth_san_uri",
     "tls_client_auth_san_ip",

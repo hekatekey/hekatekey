@@ -153,6 +153,7 @@ pub fn authenticates_itself(path: &str) -> bool {
             | "/oauth/userinfo"
             | "/login"
             | "/login/mfa"
+            | "/login/x509"
             | "/login/otp"
             | "/login/otp/verify"
             | "/login/mfa/otp/send"

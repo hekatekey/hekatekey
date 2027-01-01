@@ -386,6 +386,10 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             axum::routing::get(pages::otp_login_page).post(pages::otp_login_send),
         )
         .route(
+            "/login/x509",
+            axum::routing::get(pages::x509_login_page).post(pages::x509_login_submit),
+        )
+        .route(
             "/login/otp/verify",
             axum::routing::post(pages::otp_login_verify),
         )

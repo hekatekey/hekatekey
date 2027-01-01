@@ -35,7 +35,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::authorize::{self, InteractionQuery, OrganizationChoice, Step};
-use super::interaction::{self, Authenticated, Interaction, PendingSecondFactor};
+use super::interaction::{
+    self, Authenticated, Interaction, PendingSecondFactor, PendingX509Confirm,
+};
 use super::params::Params;
 use crate::auth::evidence::Evidence;
 use crate::auth::federated::vouched_by_directory;
@@ -44,6 +46,7 @@ use crate::auth::mfa_routes;
 use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
 use crate::ldap::sign_in::{self, Checked, Verified};
+use crate::mtls::PresentedCertificate;
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
 use crate::scim::service;
@@ -434,6 +437,30 @@ fn flash_text(
             "This account link confirmation is invalid, expired, or has already been used."
         }
         .to_string()),
+        "x509.error.no_certificate" => Some(if pt {
+            "Nenhum certificado de cliente X.509 verificado foi apresentado."
+        } else {
+            "No verified X.509 client certificate was presented."
+        }
+        .to_string()),
+        "x509.error.invalid_certificate" => Some(if pt {
+            "O certificado de cliente X.509 apresentado é inválido, expirou ou não é confiável."
+        } else {
+            "The presented X.509 client certificate is invalid, expired, or untrusted."
+        }
+        .to_string()),
+        "x509.error.user_not_found" => Some(if pt {
+            "Nenhuma conta ativa correspondente ao certificado X.509 foi encontrada neste realm."
+        } else {
+            "No active account matching the X.509 client certificate was found in this realm."
+        }
+        .to_string()),
+        "x509.error.certificate_changed" => Some(if pt {
+            "O certificado de cliente X.509 mudou ou foi removido durante a confirmação. Tente novamente."
+        } else {
+            "The X.509 client certificate changed or was removed during confirmation. Please try again."
+        }
+        .to_string()),
         _ => None,
     }
 }
@@ -538,6 +565,117 @@ pub struct LoginPageQuery {
     /// returns to the username step.
     #[serde(default)]
     pub restart_user: Option<String>,
+    /// When set in an alternative X.509 flow (e.g. user clicked "Try another
+    /// way" on the certificate confirmation page), skips automatic X.509
+    /// sign-in for this page load.
+    #[serde(default)]
+    pub skip_x509: Option<String>,
+}
+
+/// Complete an authenticated X.509 client certificate sign-in within `interaction`,
+/// respecting enrolled second factors (TOTP / passkeys) and recording the audit event.
+async fn complete_x509_sign_in(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    interaction: &mut Interaction,
+    client: &OAuthClient,
+    org_id: Uuid,
+    verified: crate::mtls::x509_user::VerifiedX509User,
+) -> Result<Outcome, ApiError> {
+    interaction.state.forget_sign_in();
+    let user_id = verified.user.user_id;
+    let totp = state
+        .hardening
+        .mfa
+        .is_totp_enabled(user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading MFA status", e))?;
+    let passkeys = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading WebAuthn credentials", e))?;
+    if totp || !passkeys.is_empty() {
+        let token = generate_challenge_token();
+        let hash = hash_challenge_token(&token);
+        state
+            .hardening
+            .challenges
+            .create_challenge(
+                user_id,
+                org_id,
+                &hash,
+                state
+                    .org_settings(org_id)
+                    .await?
+                    .hardening
+                    .mfa_challenge_ttl,
+                verified.evidence.began_at(),
+                verified.evidence.password().0,
+            )
+            .await
+            .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;
+        login_hardening::record(
+            state,
+            client_ctx
+                .event(AuditEventType::MfaChallengeIssued)
+                .org(org_id)
+                .target_user(user_id),
+        )
+        .await;
+        interaction.state.pending_second_factor = Some(PendingSecondFactor {
+            user_id,
+            challenge_hash: hash,
+            federated_org: None,
+            evidence: Some(verified.evidence),
+            primary_amr: Some("x509".to_string()),
+            primary_otp_channel: None,
+        });
+    } else {
+        interaction.state.authenticated = Some(Authenticated {
+            user_id,
+            auth_time: Utc::now(),
+            amr: crate::mtls::x509_user::amr_for_x509(None),
+            federated_org: None,
+            evidence: Some(verified.evidence),
+            primary_otp_channel: None,
+        });
+    }
+    crate::mtls::x509_user::record_success(
+        state,
+        client_ctx,
+        org_id,
+        &verified,
+        Some(&client.client_id),
+    )
+    .await;
+    interaction::save(state, interaction).await?;
+    Ok(Outcome::Advanced)
+}
+
+fn x509_page_strings(locale: Locale, pending: &PendingX509Confirm, allow_cancel: bool) -> Value {
+    let pt = matches!(locale, Locale::Pt | Locale::PtBr);
+    json!({
+        "title": if pt { "Autenticação por Certificado X.509" } else { "X.509 Certificate Sign-In" },
+        "heading": if pt { "Confirmar entrada com certificado" } else { "Confirm certificate sign-in" },
+        "subtitle": if pt {
+            "Revise os detalhes do seu certificado digital antes de continuar."
+        } else {
+            "Review your client certificate details before continuing."
+        },
+        "user_label": if pt { "Conta" } else { "Account" },
+        "user_identity": pending.display_identity,
+        "subject_label": if pt { "Titular (Subject DN)" } else { "Subject" },
+        "subject_dn": pending.subject_dn,
+        "issuer_label": if pt { "Emissor (Issuer DN)" } else { "Issuer" },
+        "issuer_dn": pending.issuer_dn,
+        "thumbprint_label": if pt { "Impressão digital SHA-256" } else { "SHA-256 Thumbprint" },
+        "thumbprint": pending.cert_thumbprint,
+        "continue_label": if pt { "Continuar" } else { "Continue" },
+        "cancel_label": if pt { "Tentar outra forma" } else { "Try another way" },
+        "allow_cancel": allow_cancel,
+    })
 }
 
 /// The sign-in page.
@@ -547,6 +685,8 @@ pub struct LoginPageQuery {
     responses((status = 200, description = "The page", content_type = "text/html", body = String)))]
 pub async fn login_page(
     State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    PresentedCertificate(cert): PresentedCertificate,
     headers: HeaderMap,
     Query(query): Query<LoginPageQuery>,
 ) -> Response {
@@ -567,6 +707,10 @@ pub async fn login_page(
         .restart_user
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+    let skip_x509 = query
+        .skip_x509
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on"));
     if restart_user && interaction.state.login_name.take().is_some() {
         changed = true;
     }
@@ -585,6 +729,93 @@ pub async fn login_page(
         },
         None => None,
     };
+    let x509_flow = match sign_in_org {
+        Some(org_id) => {
+            match crate::keycloak::admin::authentication_flows::x509_browser_config(&state, org_id)
+                .await
+            {
+                Ok(flow) => flow,
+                Err(e) => return e.into_response(),
+            }
+        }
+        None => None,
+    };
+    let base = render::base_path(&state).await;
+    if let (Some(org_id), Some(client_ref), Some(x509)) =
+        (sign_in_org, client.as_ref(), x509_flow.as_ref())
+    {
+        let should_attempt = x509.required || (!skip_x509 && cert.is_some());
+        if should_attempt {
+            match crate::mtls::x509_user::verify_user_certificate(
+                &state,
+                &client_ctx,
+                org_id,
+                cert.as_deref(),
+                &x509.config,
+                None,
+                Some(&client_ref.client_id),
+            )
+            .await
+            {
+                Ok(Ok(verified)) => {
+                    if x509.config.confirmation_page_disallowed {
+                        match complete_x509_sign_in(
+                            &state,
+                            &client_ctx,
+                            &mut interaction,
+                            client_ref,
+                            org_id,
+                            verified,
+                        )
+                        .await
+                        {
+                            Ok(Outcome::Advanced) => {
+                                return authorize::run_interaction(
+                                    &state,
+                                    &headers,
+                                    &client_ctx,
+                                    interaction,
+                                )
+                                .await;
+                            }
+                            Ok(_) => {}
+                            Err(e) => return e.into_response(),
+                        }
+                    } else {
+                        let display_identity = verified
+                            .user
+                            .email
+                            .clone()
+                            .unwrap_or_else(|| verified.extracted_identity.clone());
+                        interaction.state.pending_x509 = Some(PendingX509Confirm {
+                            user_id: verified.user.user_id,
+                            org_id,
+                            cert_thumbprint: verified.cert_thumbprint,
+                            subject_dn: verified.subject_dn,
+                            issuer_dn: verified.issuer_dn,
+                            serial_hex: verified.serial_hex,
+                            extracted_identity: verified.extracted_identity,
+                            display_identity,
+                            auth_time: Utc::now(),
+                        });
+                        if let Err(e) = interaction::save(&state, &interaction).await {
+                            return e.into_response();
+                        }
+                        return super::see_other(&format!(
+                            "{base}/login/x509?interaction={}",
+                            interaction.id
+                        ));
+                    }
+                }
+                Ok(Err(failure)) => {
+                    if x509.required && interaction.state.flash.is_none() {
+                        interaction.state.flash = Some(failure.i18n_key().to_string());
+                    }
+                }
+                Err(e) => return e.into_response(),
+            }
+        }
+    }
     let asked_for = match sign_in_name::asked_for(&state, sign_in_org).await {
         Ok(asked_for) => asked_for,
         Err(e) => return e.into_response(),
@@ -616,7 +847,6 @@ pub async fn login_page(
         None => false,
     };
     let org = theme_org(&state, &interaction, client.as_ref()).await;
-    let base = render::base_path(&state).await;
     let reset_password_url = match sign_in_org {
         Some(org_id) => {
             match crate::auth::password_reset_routes::self_service_reset_allowed(&state, org_id)
@@ -698,6 +928,15 @@ pub async fn login_page(
     let otp_login_url = (login_methods.password_enabled
         && !state.otp_sender.enabled_channels().is_empty())
     .then(|| format!("{base}/oauth/login/otp?interaction={}", interaction.id));
+    let x509_login_url = x509_flow
+        .as_ref()
+        .map(|_| format!("{base}/login/x509?interaction={}", interaction.id));
+    let x509_login_label = if matches!(locale_of(&headers, &interaction), Locale::Pt | Locale::PtBr)
+    {
+        "Entrar com certificado digital (X.509)"
+    } else {
+        "Sign in with a certificate (X.509)"
+    };
     let change_user_url = format!("{base}/login?interaction={}&restart_user=1", interaction.id);
     render_step_page(
         &state,
@@ -742,6 +981,8 @@ pub async fn login_page(
                 "identity_providers": identity_providers,
                 "org_discovery": org_discovery,
                 "otp_login_url": otp_login_url,
+                "x509_login_url": x509_login_url,
+                "x509_login_label": x509_login_label,
                 "reset_password_url": reset_password_url,
                 "registration_url": registration_url,
             })
@@ -749,6 +990,339 @@ pub async fn login_page(
         StatusCode::OK,
     )
     .await
+}
+
+/// Hosted X.509 client certificate confirmation page (`GET /login/x509`,
+/// corresponding to Keycloak's `login-x509-info.ftl`).
+pub async fn x509_login_page(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    PresentedCertificate(cert): PresentedCertificate,
+    headers: HeaderMap,
+    Query(query): Query<InteractionQuery>,
+) -> Response {
+    let mut interaction = match load_or_expired(&state, &headers, &query).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let client = match authorize::client_of(&state, &interaction.state.request).await {
+        Ok(client) => client,
+        Err(e) => return e.into_response(),
+    };
+    let sign_in_org = match sign_in_name::organization_of(&state, &client).await {
+        Ok(org) => org,
+        Err(e) => return e.into_response(),
+    };
+    let Some(org_id) = sign_in_org else {
+        return back_to(
+            &state,
+            &mut interaction,
+            "/login",
+            "x509.error.no_certificate",
+        )
+        .await;
+    };
+    let x509 =
+        match crate::keycloak::admin::authentication_flows::x509_browser_config(&state, org_id)
+            .await
+        {
+            Ok(Some(flow)) => flow,
+            Ok(None) => {
+                let base = render::base_path(&state).await;
+                return super::see_other(&format!("{base}/login?interaction={}", interaction.id));
+            }
+            Err(e) => return e.into_response(),
+        };
+
+    let existing_valid = interaction
+        .state
+        .pending_x509
+        .as_ref()
+        .is_some_and(|pending| {
+            pending.org_id == org_id
+                && cert.as_deref().is_some_and(|c| {
+                    hekatekey_identity::mtls::thumbprints_match(
+                        c.thumbprint(),
+                        &pending.cert_thumbprint,
+                    )
+                })
+        });
+
+    if !existing_valid {
+        interaction.state.pending_x509 = None;
+        match crate::mtls::x509_user::verify_user_certificate(
+            &state,
+            &client_ctx,
+            org_id,
+            cert.as_deref(),
+            &x509.config,
+            None,
+            Some(&client.client_id),
+        )
+        .await
+        {
+            Ok(Ok(verified)) => {
+                if x509.config.confirmation_page_disallowed {
+                    match complete_x509_sign_in(
+                        &state,
+                        &client_ctx,
+                        &mut interaction,
+                        &client,
+                        org_id,
+                        verified,
+                    )
+                    .await
+                    {
+                        Ok(Outcome::Advanced) => {
+                            return authorize::run_interaction(
+                                &state,
+                                &headers,
+                                &client_ctx,
+                                interaction,
+                            )
+                            .await;
+                        }
+                        Ok(_) => {
+                            return back_to(
+                                &state,
+                                &mut interaction,
+                                "/login",
+                                "x509.error.user_not_found",
+                            )
+                            .await;
+                        }
+                        Err(e) => return e.into_response(),
+                    }
+                }
+                let display_identity = verified
+                    .user
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| verified.extracted_identity.clone());
+                interaction.state.pending_x509 = Some(PendingX509Confirm {
+                    user_id: verified.user.user_id,
+                    org_id,
+                    cert_thumbprint: verified.cert_thumbprint,
+                    subject_dn: verified.subject_dn,
+                    issuer_dn: verified.issuer_dn,
+                    serial_hex: verified.serial_hex,
+                    extracted_identity: verified.extracted_identity,
+                    display_identity,
+                    auth_time: Utc::now(),
+                });
+                if let Err(e) = interaction::save(&state, &interaction).await {
+                    return e.into_response();
+                }
+            }
+            Ok(Err(failure)) => {
+                interaction.state.flash = Some(failure.i18n_key().to_string());
+                if let Err(e) = interaction::save(&state, &interaction).await {
+                    return e.into_response();
+                }
+                let base = render::base_path(&state).await;
+                let suffix = if x509.required { "" } else { "&skip_x509=1" };
+                return super::see_other(&format!(
+                    "{base}/login?interaction={}{suffix}",
+                    interaction.id
+                ));
+            }
+            Err(e) => return e.into_response(),
+        }
+    }
+
+    let locale = locale_of(&headers, &interaction);
+    let allow_cancel = !x509.required;
+    let Some(pending) = interaction.state.pending_x509.clone() else {
+        return back_to(
+            &state,
+            &mut interaction,
+            "/login",
+            "x509.error.no_certificate",
+        )
+        .await;
+    };
+    let x509_ctx = x509_page_strings(locale, &pending, allow_cancel);
+    render_step_page(
+        &state,
+        &headers,
+        interaction,
+        Page::LoginX509Info,
+        "/login/x509",
+        move |_| {
+            json!({
+                "form": {},
+                "x509": x509_ctx,
+            })
+        },
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// Confirm or cancel X.509 client certificate sign-in (`POST /login/x509`).
+///
+/// Re-verifies the presented certificate against the pending thumbprint and
+/// realm policy on POST to prevent TOCTOU certificate-swap attacks.
+pub async fn x509_login_submit(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    PresentedCertificate(cert): PresentedCertificate,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = form(&body);
+    let mut interaction = match posted_interaction(&state, &headers, &params).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let client = match authorize::client_of(&state, &interaction.state.request).await {
+        Ok(client) => client,
+        Err(e) => return e.into_response(),
+    };
+    let sign_in_org = match sign_in_name::organization_of(&state, &client).await {
+        Ok(org) => org,
+        Err(e) => return e.into_response(),
+    };
+    let Some(org_id) = sign_in_org else {
+        return back_to(
+            &state,
+            &mut interaction,
+            "/login",
+            "x509.error.no_certificate",
+        )
+        .await;
+    };
+    let x509 =
+        match crate::keycloak::admin::authentication_flows::x509_browser_config(&state, org_id)
+            .await
+        {
+            Ok(Some(flow)) => flow,
+            Ok(None) => {
+                let base = render::base_path(&state).await;
+                return super::see_other(&format!("{base}/login?interaction={}", interaction.id));
+            }
+            Err(e) => return e.into_response(),
+        };
+    let action = params.get("action").ok().flatten().unwrap_or("continue");
+    if action == "cancel" && !x509.required {
+        interaction.state.pending_x509 = None;
+        if let Err(e) = interaction::save(&state, &interaction).await {
+            return e.into_response();
+        }
+        let base = render::base_path(&state).await;
+        return super::see_other(&format!(
+            "{base}/login?interaction={}&skip_x509=1",
+            interaction.id
+        ));
+    }
+
+    if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
+        .await
+        .is_some()
+    {
+        return back_to(
+            &state,
+            &mut interaction,
+            "/login/x509",
+            "login.error.rate_limited",
+        )
+        .await;
+    }
+
+    let Some(pending) = interaction.state.pending_x509.clone() else {
+        return back_to(
+            &state,
+            &mut interaction,
+            "/login",
+            "x509.error.no_certificate",
+        )
+        .await;
+    };
+    if pending.org_id != org_id
+        || !cert.as_deref().is_some_and(|c| {
+            hekatekey_identity::mtls::thumbprints_match(c.thumbprint(), &pending.cert_thumbprint)
+        })
+    {
+        interaction.state.pending_x509 = None;
+        interaction.state.flash = Some("x509.error.certificate_changed".to_string());
+        if let Err(e) = interaction::save(&state, &interaction).await {
+            return e.into_response();
+        }
+        let base = render::base_path(&state).await;
+        let suffix = if x509.required { "" } else { "&skip_x509=1" };
+        return super::see_other(&format!(
+            "{base}/login?interaction={}{suffix}",
+            interaction.id
+        ));
+    }
+
+    // Re-verify live certificate validity, chain, policy, and user status on POST.
+    let verified = match crate::mtls::x509_user::verify_user_certificate(
+        &state,
+        &client_ctx,
+        org_id,
+        cert.as_deref(),
+        &x509.config,
+        None,
+        Some(&client.client_id),
+    )
+    .await
+    {
+        Ok(Ok(verified)) if verified.user.user_id == pending.user_id => verified,
+        Ok(Ok(_)) => {
+            interaction.state.pending_x509 = None;
+            interaction.state.flash = Some("x509.error.certificate_changed".to_string());
+            if let Err(e) = interaction::save(&state, &interaction).await {
+                return e.into_response();
+            }
+            let base = render::base_path(&state).await;
+            let suffix = if x509.required { "" } else { "&skip_x509=1" };
+            return super::see_other(&format!(
+                "{base}/login?interaction={}{suffix}",
+                interaction.id
+            ));
+        }
+        Ok(Err(failure)) => {
+            interaction.state.pending_x509 = None;
+            interaction.state.flash = Some(failure.i18n_key().to_string());
+            if let Err(e) = interaction::save(&state, &interaction).await {
+                return e.into_response();
+            }
+            let base = render::base_path(&state).await;
+            let suffix = if x509.required { "" } else { "&skip_x509=1" };
+            return super::see_other(&format!(
+                "{base}/login?interaction={}{suffix}",
+                interaction.id
+            ));
+        }
+        Err(e) => return e.into_response(),
+    };
+
+    match complete_x509_sign_in(
+        &state,
+        &client_ctx,
+        &mut interaction,
+        &client,
+        org_id,
+        verified,
+    )
+    .await
+    {
+        Ok(Outcome::Advanced) => {
+            authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+        }
+        Ok(Outcome::Refused(key)) => back_to(&state, &mut interaction, "/login", key).await,
+        Ok(Outcome::RateLimited) => {
+            back_to(
+                &state,
+                &mut interaction,
+                "/login/x509",
+                "login.error.rate_limited",
+            )
+            .await
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 /// Hosted passwordless one-time code sign-in page (`GET /oauth/login/otp`).

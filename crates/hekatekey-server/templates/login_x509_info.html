@@ -1,0 +1,26 @@
+{% extends "base_builtin.html" %}
+{% block title %}{{ x509.title }}{% endblock %}
+{% block content %}
+<h1 class="ws-title" id="x509-heading">{{ x509.heading }}</h1>
+{% if client %}<p class="ws-subtitle">{{ t["login.continue_to"] }} <strong>{{ client.name }}</strong></p>{% endif %}
+{% if form.error %}<div class="ws-alert" role="alert" id="x509-error">{{ form.error }}</div>{% endif %}
+<p class="ws-subtitle">{{ x509.subtitle }}</p>
+<dl class="ws-meta" id="x509-certificate-details">
+  <dt>{{ x509.user_label }}</dt>
+  <dd id="x509-user-identity"><strong>{{ x509.user_identity }}</strong></dd>
+  <dt>{{ x509.subject_label }}</dt>
+  <dd id="x509-subject-dn">{{ x509.subject_dn }}</dd>
+  <dt>{{ x509.issuer_label }}</dt>
+  <dd id="x509-issuer-dn">{{ x509.issuer_dn }}</dd>
+  <dt>{{ x509.thumbprint_label }}</dt>
+  <dd id="x509-thumbprint"><code>{{ x509.thumbprint }}</code></dd>
+</dl>
+<form class="ws-form" id="x509-confirm-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="ws-button" id="x509-confirm-submit" name="action" value="continue" type="submit">{{ x509.continue_label }}</button>
+  {% if x509.allow_cancel %}
+  <button class="ws-button ws-button-secondary" id="x509-cancel-submit" name="action" value="cancel" type="submit">{{ x509.cancel_label }}</button>
+  {% endif %}
+</form>
+{% endblock %}
