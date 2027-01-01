@@ -1092,7 +1092,7 @@ pub(crate) async fn advance(
     // Keycloak's application-initiated action, before consent
     // (`AuthenticationManager.nextRequiredAction`): its page, until the
     // interaction recorded an outcome.
-    if identity.federated_org.is_some() {
+    if identity.federated_org.is_some() || crate::auth::federated::is_federated(&identity.amr) {
         let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
         let user = by_directory.then_some(identity.user_id);
         required_action::refuse_credential_change(state, flow, user).await?;
@@ -1281,7 +1281,7 @@ async fn demand(
         // One that has expired is kept here, in place of the directory's: it
         // is what they signed in with, and what they change.
         let changes_own = by_directory && why == Why::Expired;
-        if identity.federated_org.is_some()
+        if (identity.federated_org.is_some() || crate::auth::federated::is_federated(&identity.amr))
             && !changes_own
             && !required_action::directory_password(state, action, directory_user).await?
         {

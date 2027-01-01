@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::mailer::public_link;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::required_actions::RequiredAction;
-use hekatekey_identity::role::Role;
+use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -46,8 +47,16 @@ pub(crate) async fn request(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    federated: bool,
     new_email: &str,
 ) -> Result<RequestOutcome, ApiError> {
+    if federated {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "you signed in through your organization's identity provider; sign in directly to \
+             update your email",
+        ));
+    }
     let Ok(email) = crate::auth::routes::normalize_email(new_email) else {
         return Ok(RequestOutcome::Invalid);
     };
@@ -62,6 +71,19 @@ pub(crate) async fn request(
     if state.orgs.get_user_by_email(&email).await.is_ok() {
         return Ok(RequestOutcome::Invalid);
     }
+    let membership = state
+        .orgs
+        .get_membership(org_id, user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading membership", e))?;
+    if membership.status != MemberStatus::Active {
+        return Ok(RequestOutcome::Invalid);
+    }
+    let acting_as = if membership.role == Role::Owner {
+        Role::Owner
+    } else {
+        Role::Admin
+    };
     let settings = state.org_settings(org_id).await?;
     let issuer = issuer(org_id, &settings)?;
     let pending = required_actions::outstanding(state, org_id, user_id, &[])
@@ -77,18 +99,21 @@ pub(crate) async fn request(
         "email": email,
         "old_email": old_email,
         "pending": pending,
+        "direct": true,
+        "acting_as": acting_as.as_str(),
         "jti": jti,
         "iat": now.timestamp(),
         "exp": expires.timestamp(),
         "typ": TYPE,
     });
+    let alg = if settings.tokens.pqc_only && !settings.tokens.signing_algorithm.is_post_quantum() {
+        SigningAlgorithm::MlDsa65
+    } else {
+        settings.tokens.signing_algorithm
+    };
     let token = state
         .tokens
-        .sign(
-            settings.tokens.signing_algorithm,
-            Some(HEADER_TYPE),
-            &claims,
-        )
+        .sign(alg, Some(HEADER_TYPE), &claims)
         .await
         .map_err(|e| crate::internal_error("signing an email confirmation", e))?;
     let link = public_link(&issuer, &format!("/login/update-email?token={token}"));
@@ -115,8 +140,19 @@ struct Claims {
     email: String,
     old_email: Option<String>,
     pending: bool,
+    acting_as: Role,
     jti: String,
     expires: DateTime<Utc>,
+}
+
+fn parse_acting_as(raw: &str) -> Option<Role> {
+    match raw {
+        "owner" => Some(Role::Owner),
+        "admin" => Some(Role::Admin),
+        "member" => Some(Role::Member),
+        "viewer" => Some(Role::Viewer),
+        _ => None,
+    }
 }
 
 async fn verified_claims(
@@ -124,6 +160,7 @@ async fn verified_claims(
     token: &str,
     issuer: &str,
     org_id: Uuid,
+    pqc_only: bool,
 ) -> Result<Option<Claims>, ApiError> {
     if !hekatekey_identity::token::looks_like_jwt(token) {
         return Ok(None);
@@ -133,7 +170,8 @@ async fn verified_claims(
         .jwks()
         .await
         .map_err(|e| crate::internal_error("reading token signing keys", e))?;
-    let Ok(verified) = hekatekey_identity::token::verify_jws(token, &jwks) else {
+    let Ok(verified) = hekatekey_identity::token::verify_jws_with_pqc(token, &jwks, pqc_only)
+    else {
         return Ok(None);
     };
     if !verified
@@ -149,7 +187,9 @@ async fn verified_claims(
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
     let exp = claims.get("exp").and_then(Value::as_i64);
     let org = org_id.to_string();
-    let valid = text("typ") == Some(TYPE)
+    let direct = claims.get("direct") == Some(&Value::Bool(true));
+    let valid = direct
+        && text("typ") == Some(TYPE)
         && text("iss") == Some(issuer)
         && text("org") == Some(org.as_str())
         && exp.is_some_and(|exp| exp > Utc::now().timestamp());
@@ -162,12 +202,14 @@ async fn verified_claims(
     let expires = exp.and_then(|seconds| DateTime::from_timestamp(seconds, 0));
     let old_email = text("old_email").map(str::to_string);
     let pending = claims.get("pending") == Some(&Value::Bool(true));
-    Ok(match (user_id, email, jti, expires) {
-        (Some(user_id), Some(email), Some(jti), Some(expires)) => Some(Claims {
+    let acting_as = text("acting_as").and_then(parse_acting_as);
+    Ok(match (user_id, email, jti, expires, acting_as) {
+        (Some(user_id), Some(email), Some(jti), Some(expires), Some(acting_as)) => Some(Claims {
             user_id,
             email,
             old_email,
             pending,
+            acting_as,
             jti,
             expires,
         }),
@@ -218,7 +260,9 @@ async fn load_valid(
 ) -> Result<Option<(Claims, String)>, ApiError> {
     let settings = state.org_settings(org_id).await?;
     let issuer = issuer(org_id, &settings)?;
-    let Some(claims) = verified_claims(state, token, &issuer, org_id).await? else {
+    let Some(claims) =
+        verified_claims(state, token, &issuer, org_id, settings.tokens.pqc_only).await?
+    else {
         return Ok(None);
     };
     if !currently_valid(state, org_id, &claims).await? {
@@ -345,14 +389,17 @@ async fn confirm_in(
         return Ok(false);
     }
     let membership = match state.orgs.get_membership(org_id, claims.user_id).await {
-        Ok(membership) => membership,
+        Ok(membership) if membership.status == MemberStatus::Active => membership,
+        Ok(_) => return Ok(false),
         Err(e) if e.is_not_found() => return Ok(false),
         Err(e) => return Err(crate::internal_error("reading membership", e)),
     };
-    let acting_as = if membership.role == Role::Owner {
-        Role::Owner
-    } else {
-        Role::Admin
+    // Never elevate beyond the initiating direct-session role carried in the
+    // signed confirmation token, nor beyond the member's current role.
+    let acting_as = match (claims.acting_as, membership.role) {
+        (Role::Owner, Role::Owner) => Role::Owner,
+        (Role::Owner | Role::Admin, _) => Role::Admin,
+        (role, _) => role,
     };
     let ctx =
         account::self_service(state, org_id, claims.user_id, acting_as, client.clone()).await?;

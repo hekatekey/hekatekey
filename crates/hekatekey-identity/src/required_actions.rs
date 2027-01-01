@@ -70,6 +70,7 @@ impl RequiredAction {
             RequiredAction::UpdatePassword
                 | RequiredAction::ConfigureTotp
                 | RequiredAction::WebAuthnRegister
+                | RequiredAction::UpdateEmail
         )
     }
 }

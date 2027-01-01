@@ -256,10 +256,13 @@ async fn verify_bearer_subject(
     if resolved.claims.act.is_some()
         || resolved.claims.agent_id.is_some()
         || resolved.claims.may_act.is_some()
+        || resolved.claims.downscoped
+        || resolved.is_partial
         || resolved.claims.extra.contains_key("authorization")
     {
         return Err(invalid(
-            "bearer token must be a user or client access token, not a delegation or RPT",
+            "bearer token must be a full user or client access token, not a delegated, \
+             downscoped, or requesting party token",
         ));
     }
     let caller_client_id = resolved.claims.client_id.clone();
@@ -284,6 +287,11 @@ async fn verify_bearer_subject(
         .claims
         .subject_uuid()
         .ok_or_else(|| invalid("bearer token has no subject"))?;
+    let token_claims = match serde_json::to_value(&resolved.claims) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    };
+    let token_scopes = Some(crate::keycloak::claims::applied_scopes(&resolved.claims));
     let subject = match resolved.claims.kind {
         TokenSubjectKind::User => {
             let role = member_in_good_standing(state, realm.org_id, id)
@@ -295,6 +303,9 @@ async fn verify_bearer_subject(
                 kind: TokenSubjectKind::User,
                 role: Some(role),
                 account: false,
+                token_claims,
+                token_scopes,
+                token_client: Some(caller_client_id.clone()),
             }
         }
         TokenSubjectKind::Client => Subject {
@@ -302,6 +313,9 @@ async fn verify_bearer_subject(
             kind: TokenSubjectKind::Client,
             role: None,
             account: true,
+            token_claims,
+            token_scopes,
+            token_client: Some(caller_client_id.clone()),
         },
         TokenSubjectKind::Agent => {
             return Err(invalid("bearer token must be a user or a client"));
@@ -535,11 +549,12 @@ async fn ticket_grant_inner(
     .await?;
     let granted: Vec<&Judged> = decisions.iter().filter(|d| d.permitted).collect();
     let all = granted.len() == decisions.len() && !decisions.is_empty();
+    let all_fully_permitted = !decisions.is_empty() && decisions.iter().all(|d| d.fully_permitted);
     let denied_error = async |decisions: &[Judged]| -> Result<OAuthError, OAuthError> {
         if options.submit_request
             && decisions
                 .iter()
-                .any(|d| !d.permitted && d.owner_managed_access)
+                .any(|d| !d.fully_permitted && d.owner_managed_access)
         {
             record_permission_requests(
                 state,
@@ -556,7 +571,7 @@ async fn ticket_grant_inner(
     };
     match options.mode {
         Mode::Decision => {
-            if !all {
+            if !all_fully_permitted {
                 return Err(denied_error(&decisions).await?);
             }
             Ok(json_response(StatusCode::OK, json!({ "result": true })))
@@ -1516,6 +1531,13 @@ struct Subject {
     kind: TokenSubjectKind,
     role: Option<Role>,
     account: bool,
+    /// Serialized claims of the presented `subject_token` or `Bearer` token,
+    /// when one was provided.
+    token_claims: Option<Map<String, Value>>,
+    /// Applied client-scope names carried by the presented token.
+    token_scopes: Option<Vec<String>>,
+    /// Internal Hekatekey client id of the presented token, when available.
+    token_client: Option<String>,
 }
 
 async fn subject_of(
@@ -1539,6 +1561,9 @@ async fn subject_of(
             kind: TokenSubjectKind::Client,
             role: None,
             account: account.is_some(),
+            token_claims: None,
+            token_scopes: None,
+            token_client: None,
         });
     };
     let resolved =
@@ -1553,16 +1578,25 @@ async fn subject_of(
     if resolved.claims.act.is_some()
         || resolved.claims.agent_id.is_some()
         || resolved.claims.may_act.is_some()
+        || resolved.claims.downscoped
+        || resolved.is_partial
         || resolved.claims.extra.contains_key("authorization")
     {
         return Err(OAuthError::invalid_grant(
-            "subject_token must be a user or a client, not a delegation or a requesting party token",
+            "subject_token must be a full user or client access token, not a delegated, \
+             downscoped, or requesting party token",
         ));
     }
     let id = resolved
         .claims
         .subject_uuid()
         .ok_or_else(|| OAuthError::invalid_grant("subject_token has no subject"))?;
+    let token_claims = match serde_json::to_value(&resolved.claims) {
+        Ok(Value::Object(map)) => Some(map),
+        _ => None,
+    };
+    let token_scopes = Some(crate::keycloak::claims::applied_scopes(&resolved.claims));
+    let token_client = Some(resolved.claims.client_id.clone());
     match resolved.claims.kind {
         TokenSubjectKind::User => {
             let role = member_in_good_standing(state, realm.org_id, id)
@@ -1574,6 +1608,9 @@ async fn subject_of(
                 kind: TokenSubjectKind::User,
                 role: Some(role),
                 account: false,
+                token_claims,
+                token_scopes,
+                token_client,
             })
         }
         TokenSubjectKind::Client => Ok(Subject {
@@ -1581,6 +1618,9 @@ async fn subject_of(
             kind: TokenSubjectKind::Client,
             role: None,
             account: true,
+            token_claims,
+            token_scopes,
+            token_client,
         }),
         TokenSubjectKind::Agent => Err(OAuthError::invalid_grant(
             "subject_token must be a user or a client",
@@ -1593,6 +1633,9 @@ struct Judged {
     name: String,
     scopes: Vec<String>,
     permitted: bool,
+    /// `true` only when the resource was permitted AND every explicitly
+    /// requested scope on that resource was granted.
+    fully_permitted: bool,
     owner_managed_access: bool,
 }
 
@@ -1617,14 +1660,41 @@ async fn evaluate(
         .get_organization(realm.org_id)
         .await
         .map_err(|e| OAuthError::server("reading the organization", e))?;
+    let effective_client = grant
+        .subject
+        .token_client
+        .as_deref()
+        .unwrap_or(grant.client_id);
     let mut caller = Caller {
         subject: Some(grant.subject.id),
-        client: Some(grant.client_id.to_string()),
+        client: Some(effective_client.to_string()),
         now: local_time(Utc::now(), &org.timezone),
         ..Caller::default()
     };
-    caller.claims.insert("sub".into(), json!(grant.subject.id));
-    caller.claims.insert("azp".into(), json!(grant.published));
+    if let Some(token_claims) = &grant.subject.token_claims {
+        caller.claims.clone_from(token_claims);
+    }
+    caller
+        .claims
+        .entry("sub".to_string())
+        .or_insert_with(|| json!(grant.subject.id));
+    caller
+        .claims
+        .entry("azp".to_string())
+        .or_insert_with(|| json!(grant.published));
+    if let Some(scope_names) = &grant.subject.token_scopes {
+        let scope_ids: HashMap<&str, Uuid> = grant
+            .directory
+            .client_scopes
+            .iter()
+            .map(|(id, name)| (name.as_str(), *id))
+            .collect();
+        for name in scope_names {
+            if let Some(&id) = scope_ids.get(name.as_str()) {
+                caller.client_scopes.insert(id);
+            }
+        }
+    }
     // Verified claims (e.g. from a signature-verified ID token) populate
     // caller.claims without overwriting reserved identity claims.
     for (key, value) in &grant.claims.verified {
@@ -1659,10 +1729,22 @@ async fn evaluate(
         .await
         .map_err(|e| OAuthError::server("reading roles", e))?;
     caller.stored_roles = held.into_iter().map(Target::Role).collect();
-    caller.roles.clone_from(&caller.stored_roles);
     if let Some(role) = grant.subject.role {
-        caller.roles.insert(Target::MembershipRole(role));
         caller.stored_roles.insert(Target::MembershipRole(role));
+    }
+    // When a subject or bearer token was presented, role policies (unless
+    // `fetchRoles: true`) evaluate ONLY the roles present in that token,
+    // intersected with currently held roles so role revocations still take
+    // effect immediately without allowing restricted tokens to escalate via DB
+    // roles.
+    if grant.subject.token_claims.is_some() {
+        let token_roles = grant.directory.roles_in(&caller.claims);
+        caller.roles = token_roles
+            .intersection(&caller.stored_roles)
+            .cloned()
+            .collect();
+    } else {
+        caller.roles.clone_from(&caller.stored_roles);
     }
     let mut questions = Questions::default();
     let mut seen: HashMap<Uuid, usize> = HashMap::new();
@@ -1681,6 +1763,7 @@ async fn evaluate(
     }
     let all = questions.scopes.len();
     questions.scopes.push(BTreeSet::new());
+    let mut requested_scopes = Vec::with_capacity(resolved.len());
     for item in resolved {
         let Some(place) = seen.get(&item.resource.id).copied() else {
             continue;
@@ -1694,6 +1777,7 @@ async fn evaluate(
         questions
             .ask(Some(place), scopes_at)
             .map_err(|e| OAuthError::invalid_request(e.to_string()))?;
+        requested_scopes.push(&item.scopes);
     }
     let budget = Budget::default();
     let evaluator = Evaluator::new(grant.settings, &grant.directory.groups, &caller, &budget);
@@ -1701,13 +1785,17 @@ async fn evaluate(
         .decide(&questions)
         .map_err(|e| OAuthError::invalid_request(e.to_string()))?;
     let mut judged = Vec::with_capacity(decisions.len());
-    for decision in decisions {
+    for (decision, asked_scopes) in decisions.into_iter().zip(requested_scopes) {
         let Some(place) = decision.resource else {
             continue;
         };
         let Some(resource) = questions.resources.get(place) else {
             continue;
         };
+        let fully_permitted = decision.permitted
+            && asked_scopes
+                .iter()
+                .all(|scope_id| decision.scopes.contains(scope_id));
         let scopes = decision
             .scopes
             .iter()
@@ -1718,6 +1806,7 @@ async fn evaluate(
             name: resource.name.clone(),
             scopes,
             permitted: decision.permitted,
+            fully_permitted,
             owner_managed_access: resource.owner_managed_access,
         });
     }
@@ -2597,7 +2686,7 @@ async fn record_permission_requests(
     let scope = format!("uma-request:{org_id}:{client_id}");
     for decision in decisions
         .iter()
-        .filter(|d| !d.permitted && d.owner_managed_access)
+        .filter(|d| !d.fully_permitted && d.owner_managed_access)
     {
         let key = format!("{}:{subject_id}", decision.id);
         let _ = state
@@ -3238,6 +3327,7 @@ mod tests {
             name: "Orders".into(),
             scopes: vec!["write".into()],
             permitted: true,
+            fully_permitted: true,
             owner_managed_access: false,
         };
         let d2 = Judged {
@@ -3245,6 +3335,7 @@ mod tests {
             name: "Invoices".into(),
             scopes: vec!["read".into()],
             permitted: true,
+            fully_permitted: true,
             owner_managed_access: false,
         };
         let pushed = BTreeMap::from([("tier".into(), vec!["vip".into()])]);

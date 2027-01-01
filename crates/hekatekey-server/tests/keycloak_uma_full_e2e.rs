@@ -147,6 +147,18 @@ async fn setup_realm_with_two_users_and_rs(world: &World) -> (String, String, St
     (rs_a, rs_b, ada_tok, bob_tok)
 }
 
+async fn password_token(world: &World, username: &str) -> String {
+    token_of(
+        &world
+            .token(&[
+                ("grant_type", "password"),
+                ("username", username),
+                ("password", PASSWORD),
+            ])
+            .await,
+    )
+}
+
 async fn create_role_and_assign(world: &World, role_name: &str, username: &str) {
     let created = world
         .admin(Method::POST, "/roles", json!({ "name": role_name }))
@@ -531,8 +543,9 @@ async fn uma_rpt_upgrade_merge_and_security_including_pqc_only() {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
     };
-    let (rs_a, rs_b, ada_tok, bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
+    let (rs_a, rs_b, _ada_tok_initial, bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
     create_role_and_assign(&world, "operator", "ada").await;
+    let ada_tok = password_token(&world, "ada").await;
     let srv_a = format!("/clients/{rs_a}/authz/resource-server");
     let srv_b = format!("/clients/{rs_b}/authz/resource-server");
 
@@ -669,6 +682,7 @@ async fn uma_rpt_upgrade_merge_and_security_including_pqc_only() {
     // 4. Revoking the role governing a carried-over permission drops it on RPT upgrade
     //    in BOTH token mode AND `response_mode=permissions` (no stale privilege persistence).
     create_role_and_assign(&world, "invoice-auditor", "ada").await;
+    let ada_tok = password_token(&world, "ada").await;
     let inv_pol = world
         .admin(
             Method::POST,
@@ -1051,8 +1065,9 @@ async fn uma_uri_matching_response_controls_and_submit_request() {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
     };
-    let (rs_a, _rs_b, ada_tok, _bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
+    let (rs_a, _rs_b, _ada_tok_initial, _bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
     create_role_and_assign(&world, "order-viewer", "ada").await;
+    let ada_tok = password_token(&world, "ada").await;
     let srv_a = format!("/clients/{rs_a}/authz/resource-server");
 
     for body in [
@@ -1343,8 +1358,9 @@ async fn uma_authz_client_bearer_grant_and_unpaged_sentinel() {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
     };
-    let (rs_a, _rs_b, ada_tok, _bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
+    let (rs_a, _rs_b, _ada_tok_initial, _bob_tok) = setup_realm_with_two_users_and_rs(&world).await;
     create_role_and_assign(&world, "order-reader", "ada").await;
+    let ada_tok = password_token(&world, "ada").await;
     let srv_a = format!("/clients/{rs_a}/authz/resource-server");
 
     let orders_id = created_id(

@@ -64,6 +64,10 @@ const MAX_FORM_BODY: usize = 32 * 1024;
 const RECENT_SIGN_IN_SECONDS: i64 = 300;
 /// Maximum length of a local `return_to` path.
 const MAX_RETURN_TO_LEN: usize = 512;
+/// Prefix bound into the SHA-256 hash of an Account Console MFA challenge token
+/// when the first factor was verified by an external directory (LDAP), so the
+/// completed session always preserves `amr` containing `"fed"`.
+const FEDERATED_CHALLENGE_PREFIX: &str = "fed.";
 
 /// Validated `referrer` and `referrer_uri` pair for the "Back to {client}"
 /// link (strictly checked against registered client redirect URIs).
@@ -772,9 +776,17 @@ async fn login_submit(
             }
             Err(e) => return e.into_response(),
         };
+        let federated = challenge_token
+            .trim()
+            .starts_with(FEDERATED_CHALLENGE_PREFIX);
+        let amr = if federated {
+            crate::auth::federated::vouched_by_directory(amr_for(Some(method)))
+        } else {
+            amr_for(Some(method))
+        };
         let signed_in = SignedIn {
             auth_time: Utc::now(),
-            amr: amr_for(Some(method)),
+            amr,
             remember_me: false,
             proof,
         };
@@ -858,6 +870,7 @@ async fn login_submit(
         user,
         must_change,
         evidence,
+        federated_org,
         ..
     } = match checked {
         Checked::Verified(v) => *v,
@@ -955,7 +968,12 @@ async fn login_submit(
         .await;
     }
     if totp {
-        let token = generate_challenge_token();
+        let raw_token = generate_challenge_token();
+        let token = if federated_org.is_some() {
+            format!("{FEDERATED_CHALLENGE_PREFIX}{raw_token}")
+        } else {
+            raw_token
+        };
         let hash = hash_challenge_token(&token);
         let ttl = match state.org_settings(realm.org_id).await {
             Ok(s) => s.hardening.mfa_challenge_ttl,
@@ -1007,9 +1025,13 @@ async fn login_submit(
         }
         Err(e) => return e.into_response(),
     };
+    let amr = match federated_org {
+        Some(_) => crate::auth::federated::vouched_by_directory(amr_for(None)),
+        None => amr_for(None),
+    };
     let signed_in = SignedIn {
         auth_time: Utc::now(),
-        amr: amr_for(None),
+        amr,
         remember_me: false,
         proof: held,
     };

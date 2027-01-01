@@ -1069,6 +1069,7 @@ pub(super) async fn update(
     }
     let told = mail.as_ref().map(mail::Change::told).unwrap_or_default();
     // What can fail comes before anything is changed.
+    super::authentication_flows::check_flow_bindings(&state, &admin, realm.org_id, &body).await?;
     let mail = mail
         .map(|mail| mail.seal(&state, realm.org_id))
         .transpose()?;
