@@ -18,13 +18,16 @@ use hekatekey_identity::saml::store::{
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
 use uuid::Uuid;
 
-use super::broker::provider_alias_sentinel;
+use super::broker::{
+    drop_provider_links, drop_provider_links_before_epoch, provider_alias_sentinel,
+};
 use super::session::{session_key, session_pk};
 use super::signing_key::{sealed_from, with_sealed};
 use super::{from_json, now, org_key, org_pk, put_once, query_org, time_key, to_json};
 use crate::item::Item;
 use crate::key::{hashed, Key};
 use crate::schema::Index;
+use crate::table::PageStart;
 use crate::tx::{Expr, Tx};
 use crate::unique::Unique;
 
@@ -35,6 +38,36 @@ store! {
 
 const SAML_KEYS_PK: &str = "SAML_KEYS";
 const SAML_PARTICIPANT_WORK_PK: &str = "SAML_SLO";
+
+/// Place every unfinished SAML SLO participant of `session_id` into the `Work`
+/// index so [`DynamoSamlStore::claim_ended_participants`] discovers it in
+/// O(revoked) without ever scanning live sessions.
+pub(crate) async fn enqueue_ended_participants(
+    table: &crate::table::Table,
+    session_id: Uuid,
+) -> Result<(), Error> {
+    let ptrs = table.query(&session_pk(session_id), "SAMLPART#").await?;
+    if ptrs.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<Key> = ptrs
+        .iter()
+        .map(|p| Ok(participant_key(p.uuid("participant_id")?)))
+        .collect::<Result<_, Error>>()?;
+    let items = table.get_many(&keys).await?;
+    for item in items.into_iter().flatten() {
+        if item.opt_time("finished_at")?.is_some() {
+            continue;
+        }
+        let next_at = item.opt_time("next_attempt_at")?.unwrap_or_else(now);
+        let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+            .value(":wpk", SAML_PARTICIPANT_WORK_PK)
+            .value(":wsk", time_key(next_at));
+        let cond = Expr::exists().and("attribute_not_exists(finished_at)");
+        let _ = table.update(item.key()?, update, Some(cond)).await?;
+    }
+    Ok(())
+}
 
 fn saml_idp_key(id: Uuid) -> Key {
     Key::meta(format!("SAMLIDP#{id}"))
@@ -219,6 +252,7 @@ impl SamlProviderStore for DynamoSamlStore {
             .with_opt("metadata_valid_until", input.metadata_valid_until)
             .with_opt("metadata_refresh_at", input.metadata_refresh_at)
             .with("metadata_signed", input.metadata_signed)
+            .with("link_epoch", 0_i64)
             .with("created_at", ts)
             .with("updated_at", ts);
         let built = idp_from(&item)?;
@@ -300,6 +334,21 @@ impl SamlProviderStore for DynamoSamlStore {
         provider: &SamlIdentityProvider,
         input: &UpdateSamlIdentityProvider,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
+        let Some(existing_item) = self.table.get(saml_idp_key(provider.id)).await? else {
+            return Ok(None);
+        };
+        if existing_item.time("updated_at")? != provider.updated_at {
+            return Ok(None);
+        }
+        let current_epoch = existing_item.opt_int("link_epoch")?.unwrap_or(0);
+        let keeps_subjects = input.keeps_subjects(provider);
+        // Advancing `link_epoch` in the same conditional write atomically
+        // invalidates all prior-epoch subject links even before cleanup runs.
+        let next_epoch = if keeps_subjects {
+            current_epoch
+        } else {
+            current_epoch.saturating_add(1)
+        };
         let ts = now();
         let item = Item::new(saml_idp_key(provider.id), "saml_idp")
             .with("provider_id", provider.id)
@@ -317,6 +366,7 @@ impl SamlProviderStore for DynamoSamlStore {
             .with_opt("metadata_valid_until", input.metadata_valid_until)
             .with_opt("metadata_refresh_at", input.metadata_refresh_at)
             .with("metadata_signed", input.metadata_signed)
+            .with("link_epoch", next_epoch)
             .with("created_at", provider.created_at)
             .with("updated_at", ts);
         let built = idp_from(&item)?;
@@ -325,6 +375,10 @@ impl SamlProviderStore for DynamoSamlStore {
             .value(":upd", provider.updated_at);
         if !self.table.put(item, Some(cond)).await? {
             return Ok(None);
+        }
+        if !keeps_subjects {
+            let _ = drop_provider_links_before_epoch(&self.table, "saml", provider.id, next_epoch)
+                .await?;
         }
         Ok(Some(built))
     }
@@ -344,7 +398,10 @@ impl SamlProviderStore for DynamoSamlStore {
             &provider_id.to_string(),
         );
         match self.table.commit(tx).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let _ = drop_provider_links(&self.table, "saml", provider_id).await?;
+                Ok(true)
+            }
             Err(crate::TxError::Condition(_)) => Ok(false),
             Err(e) => Err(e.unexpected("delete SAML provider")),
         }
@@ -898,8 +955,6 @@ impl SamlSessionStore for DynamoSamlStore {
             .with("attempts", 0_i64)
             .with("created_at", ts)
             .with("next_attempt_at", ts)
-            .with("wpk", SAML_PARTICIPANT_WORK_PK)
-            .with("wsk", time_key(ts))
             .with_ttl(ts + Duration::days(30));
         let sess_ptr = Item::new(
             session_participant_key(participant.session_id, id),
@@ -921,6 +976,23 @@ impl SamlSessionStore for DynamoSamlStore {
             .commit(tx)
             .await
             .map_err(|e| e.unexpected("record SAML participant"))?;
+        // Store-load check after persisting: only index in `Work` if the
+        // session is already gone or revoked. Concurrent revocation observes
+        // the `SAMLPART#` pointer and calls `enqueue_ended_participants`.
+        let ended = match self.table.get(session_key(participant.session_id)).await? {
+            None => true,
+            Some(s) => s.opt_time("revoked_at")?.is_some(),
+        };
+        if ended {
+            let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+                .value(":wpk", SAML_PARTICIPANT_WORK_PK)
+                .value(":wsk", time_key(ts));
+            let cond = Expr::exists().and("attribute_not_exists(finished_at)");
+            let _ = self
+                .table
+                .update(participant_key(id), update, Some(cond))
+                .await?;
+        }
         Ok(())
     }
 
@@ -1053,43 +1125,77 @@ impl SamlSessionStore for DynamoSamlStore {
         limit: u32,
         lease: Duration,
     ) -> Result<Vec<SamlParticipant>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let ts = now();
-        let keys = self
-            .table
-            .query_index(
-                Index::Work,
-                SAML_PARTICIPANT_WORK_PK,
-                &time_key(ts),
-                (limit as i32).saturating_mul(2).max(8),
-            )
-            .await?;
+        let until = time_key(ts);
         let lease_until = ts + lease;
+        let page_size = (limit as i32).saturating_mul(4).clamp(64, 256);
+        let mut cursor: Option<PageStart> = None;
         let mut out = Vec::new();
-        for key in keys {
+
+        loop {
+            let (keys, next_cursor) = self
+                .table
+                .query_index_page(
+                    Index::Work,
+                    SAML_PARTICIPANT_WORK_PK,
+                    &until,
+                    page_size,
+                    cursor,
+                )
+                .await?;
+            if keys.is_empty() {
+                break;
+            }
+            let items = self.table.get_many(&keys).await?;
+            let mut candidates: Vec<(Key, Item, Uuid)> = Vec::new();
+            let mut session_keys: Vec<Key> = Vec::new();
+            for (key, item) in keys.into_iter().zip(items) {
+                let Some(item) = item else { continue };
+                if item.opt_time("finished_at")?.is_some() {
+                    continue;
+                }
+                if item.time("next_attempt_at")? > ts {
+                    continue;
+                }
+                let session_id = item.uuid("session_id")?;
+                session_keys.push(session_key(session_id));
+                candidates.push((key, item, session_id));
+            }
+            let sessions = if session_keys.is_empty() {
+                Vec::new()
+            } else {
+                self.table.get_many(&session_keys).await?
+            };
+            for ((key, item, _), session) in candidates.into_iter().zip(sessions) {
+                if out.len() >= limit as usize {
+                    break;
+                }
+                let ended = match session {
+                    None => true,
+                    Some(s) => s.opt_time("revoked_at")?.is_some(),
+                };
+                if !ended {
+                    continue;
+                }
+                let update = Expr::new("SET next_attempt_at = :lease, wsk = :wsk, v = v + :one")
+                    .value(":lease", lease_until)
+                    .value(":wsk", time_key(lease_until))
+                    .value(":one", 1);
+                let cond =
+                    Expr::at_revision(item.revision()?).and("attribute_not_exists(finished_at)");
+                if let Some(updated) = self.table.update(key, update, Some(cond)).await? {
+                    out.push(participant_from(&updated)?);
+                }
+            }
             if out.len() >= limit as usize {
                 break;
             }
-            let Some(item) = self.table.get(key.clone()).await? else {
-                continue;
-            };
-            if item.opt_time("finished_at")?.is_some() {
-                continue;
-            }
-            let session_id = item.uuid("session_id")?;
-            let ended = match self.table.get(session_key(session_id)).await? {
-                None => true,
-                Some(s) => s.opt_time("revoked_at")?.is_some(),
-            };
-            if !ended {
-                continue;
-            }
-            let update = Expr::new("SET next_attempt_at = :lease, wsk = :wsk, v = v + :one")
-                .value(":lease", lease_until)
-                .value(":wsk", time_key(lease_until))
-                .value(":one", 1);
-            let cond = Expr::at_revision(item.revision()?).and("attribute_not_exists(finished_at)");
-            if let Some(updated) = self.table.update(key, update, Some(cond)).await? {
-                out.push(participant_from(&updated)?);
+            cursor = next_cursor;
+            if cursor.is_none() {
+                break;
             }
         }
         Ok(out)

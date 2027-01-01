@@ -76,6 +76,13 @@ impl Expr {
         self.text = format!("({}) AND ({text})", self.text);
         self
     }
+    /// And also `other`, merging its placeholder names and values.
+    pub fn and_expr(mut self, other: Expr) -> Self {
+        self.text = format!("({}) AND ({})", self.text, other.text);
+        self.names.extend(other.names);
+        self.values.extend(other.values);
+        self
+    }
     /// The item is still at the revision it was read at.
     pub fn at_revision(revision: i64) -> Self {
         Expr::new("v = :at_revision").value(":at_revision", revision)

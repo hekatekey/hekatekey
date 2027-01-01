@@ -15,6 +15,7 @@ use super::{change_once, now, put_once, time_key};
 use crate::item::Item;
 use crate::key::{hashed, Key};
 use crate::schema::Index;
+use crate::table::PageStart;
 use crate::tx::{Expr, Tx};
 
 store! {
@@ -24,6 +25,28 @@ store! {
 
 const ENDED_GRANTS_PARTITION: &str = "LOGOUT_GRANT";
 const BACKCHANNEL_WORK_PARTITION: &str = "LOGOUT_BC";
+
+/// Place every unhandled OIDC client grant of `session_id` into the `Work`
+/// index so [`DynamoLogoutStore::ended_grants`] discovers it in O(revoked)
+/// without ever scanning live sessions.
+pub(crate) async fn enqueue_ended_grants(
+    table: &crate::table::Table,
+    session_id: Uuid,
+) -> Result<(), Error> {
+    let items = table.query(&session_pk(session_id), "CLIENT#").await?;
+    for item in items {
+        if item.opt_time("handled_at")?.is_some() {
+            continue;
+        }
+        let created_at = item.opt_time("created_at")?.unwrap_or_else(now);
+        let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+            .value(":wpk", ENDED_GRANTS_PARTITION)
+            .value(":wsk", time_key(created_at));
+        let cond = Expr::exists().and("attribute_not_exists(handled_at)");
+        let _ = table.update(item.key()?, update, Some(cond)).await?;
+    }
+    Ok(())
+}
 
 fn session_client_key(session_id: Uuid, client_id: &str) -> Key {
     Key::new(
@@ -85,17 +108,29 @@ impl LogoutStore for DynamoLogoutStore {
             .as_ref()
             .and_then(|item| item.opt_time("created_at").ok().flatten())
             .unwrap_or(ts);
-        let item = Item::new(key, "session_client")
+        let item = Item::new(key.clone(), "session_client")
             .with("session_id", session_id)
             .with("client_id", client_id)
             .with("user_id", user_id)
             .with("org_id", org_id)
             .with_opt("realm", realm)
             .with("created_at", created_at)
-            .with("wpk", ENDED_GRANTS_PARTITION)
-            .with("wsk", time_key(created_at))
             .with_ttl(ts + Duration::days(30));
         self.table.put(item, None).await?;
+        // Store-load check after persisting: only index in `Work` if the
+        // session is already gone or revoked. Concurrent revocation observes
+        // the `CLIENT#` item and calls `enqueue_ended_grants`.
+        let ended = match self.table.get(session_key(session_id)).await? {
+            None => true,
+            Some(s) => s.opt_time("revoked_at")?.is_some(),
+        };
+        if ended {
+            let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+                .value(":wpk", ENDED_GRANTS_PARTITION)
+                .value(":wsk", time_key(created_at));
+            let cond = Expr::exists().and("attribute_not_exists(handled_at)");
+            let _ = self.table.update(key, update, Some(cond)).await?;
+        }
         Ok(())
     }
 
@@ -109,39 +144,68 @@ impl LogoutStore for DynamoLogoutStore {
     }
 
     async fn ended_grants(&self, limit: u32) -> Result<Vec<EndedGrant>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let until = time_key(now() + Duration::days(3650));
-        let keys = self
-            .table
-            .query_index(
-                Index::Work,
-                ENDED_GRANTS_PARTITION,
-                &until,
-                (limit as i32).saturating_mul(4).max(16),
-            )
-            .await?;
-        let items = self.table.get_many(&keys).await?;
+        let page_size = (limit as i32).saturating_mul(4).clamp(64, 256);
+        let mut cursor: Option<PageStart> = None;
         let mut out = Vec::new();
-        for item in items.into_iter().flatten() {
+
+        loop {
+            let (keys, next_cursor) = self
+                .table
+                .query_index_page(
+                    Index::Work,
+                    ENDED_GRANTS_PARTITION,
+                    &until,
+                    page_size,
+                    cursor,
+                )
+                .await?;
+            if keys.is_empty() {
+                break;
+            }
+            let items = self.table.get_many(&keys).await?;
+            let mut candidates: Vec<(Item, Uuid)> = Vec::new();
+            let mut session_keys: Vec<Key> = Vec::new();
+            for item in items.into_iter().flatten() {
+                if item.opt_time("handled_at")?.is_some() {
+                    continue;
+                }
+                let session_id = item.uuid("session_id")?;
+                session_keys.push(session_key(session_id));
+                candidates.push((item, session_id));
+            }
+            let sessions = if session_keys.is_empty() {
+                Vec::new()
+            } else {
+                self.table.get_many(&session_keys).await?
+            };
+            for ((item, session_id), session) in candidates.into_iter().zip(sessions) {
+                if out.len() >= limit as usize {
+                    break;
+                }
+                let ended = match session {
+                    None => true,
+                    Some(s) => s.opt_time("revoked_at")?.is_some(),
+                };
+                if ended {
+                    out.push(EndedGrant {
+                        session_id,
+                        client_id: item.str("client_id")?.to_string(),
+                        user_id: item.uuid("user_id")?,
+                        org_id: item.uuid("org_id")?,
+                        realm: item.opt_str("realm")?.map(str::to_string),
+                    });
+                }
+            }
             if out.len() >= limit as usize {
                 break;
             }
-            if item.opt_time("handled_at")?.is_some() {
-                continue;
-            }
-            let session_id = item.uuid("session_id")?;
-            let session = self.table.get(session_key(session_id)).await?;
-            let ended = match session {
-                None => true,
-                Some(s) => s.opt_time("revoked_at")?.is_some(),
-            };
-            if ended {
-                out.push(EndedGrant {
-                    session_id,
-                    client_id: item.str("client_id")?.to_string(),
-                    user_id: item.uuid("user_id")?,
-                    org_id: item.uuid("org_id")?,
-                    realm: item.opt_str("realm")?.map(str::to_string),
-                });
+            cursor = next_cursor;
+            if cursor.is_none() {
+                break;
             }
         }
         Ok(out)

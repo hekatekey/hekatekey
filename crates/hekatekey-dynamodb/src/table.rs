@@ -184,6 +184,24 @@ impl Table {
         until: &str,
         limit: i32,
     ) -> Result<Vec<Key>, Error> {
+        let (keys, _) = self
+            .query_index_page(index, partition, until, limit, None)
+            .await?;
+        Ok(keys)
+    }
+
+    /// One page of keys from an index partition whose sort attribute is at
+    /// most `until`, starting after `start`, returning the next page cursor.
+    /// Eventually consistent: a key may be missing or stale, so read the item
+    /// again before acting on it.
+    pub async fn query_index_page(
+        &self,
+        index: Index,
+        partition: &str,
+        until: &str,
+        limit: i32,
+        start: Option<PageStart>,
+    ) -> Result<(Vec<Key>, Option<PageStart>), Error> {
         let (pk, sk) = index.attributes();
         let output = Box::pin(
             self.client
@@ -196,16 +214,18 @@ impl Table {
                 .expression_attribute_values(":pk", AttributeValue::S(partition.to_string()))
                 .expression_attribute_values(":until", AttributeValue::S(until.to_string()))
                 .limit(limit)
+                .set_exclusive_start_key(start.map(|s| s.0))
                 .send(),
         )
         .await
         .map_err(|e| sdk_error("Query", e))?;
-        output
+        let keys = output
             .items
             .unwrap_or_default()
             .into_iter()
             .map(|item| Item::from_attributes(item).key())
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((keys, output.last_evaluated_key.map(PageStart)))
     }
 
     /// One page of `range`, starting after `start`, and where the next page

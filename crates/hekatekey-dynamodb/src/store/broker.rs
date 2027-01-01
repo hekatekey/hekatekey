@@ -89,11 +89,21 @@ fn link_key(namespace: &str, id: Uuid) -> Key {
     Key::meta(format!("BLINK#{namespace}#{id}"))
 }
 
-fn provider_subject_key(namespace: &str, provider_id: Uuid, subject: &str) -> Key {
-    Key::new(
-        format!("BLINKP#{namespace}#{provider_id}"),
-        format!("SUB#{}", hashed(&[subject])),
-    )
+fn provider_subject_key(namespace: &str, provider_id: Uuid, epoch: i64, subject: &str) -> Key {
+    let sk = if epoch == 0 {
+        format!("SUB#{}", hashed(&[subject]))
+    } else {
+        format!("SUB#E{epoch}#{}", hashed(&[subject]))
+    };
+    Key::new(format!("BLINKP#{namespace}#{provider_id}"), sk)
+}
+
+fn epoch_condition(epoch: i64) -> Expr {
+    if epoch == 0 {
+        Expr::new("attribute_not_exists(link_epoch) OR link_epoch = :epoch").value(":epoch", 0_i64)
+    } else {
+        Expr::new("link_epoch = :epoch").value(":epoch", epoch)
+    }
 }
 
 fn account_link_key(namespace: &str, org_id: Uuid, account_id: Uuid, link_id: Uuid) -> Key {
@@ -168,10 +178,30 @@ fn link_from(item: &Item) -> Result<FederatedIdentityLink, Error> {
     })
 }
 
-async fn drop_provider_links(
+pub(crate) async fn drop_provider_links(
     table: &Table,
     namespace: &str,
     provider_id: Uuid,
+) -> Result<u64, Error> {
+    drop_provider_links_filtered(table, namespace, provider_id, None).await
+}
+
+/// Remove only links belonging to epochs strictly older than `min_epoch`, so
+/// concurrent sign-ins under the new epoch are never deleted.
+pub(crate) async fn drop_provider_links_before_epoch(
+    table: &Table,
+    namespace: &str,
+    provider_id: Uuid,
+    min_epoch: i64,
+) -> Result<u64, Error> {
+    drop_provider_links_filtered(table, namespace, provider_id, Some(min_epoch)).await
+}
+
+async fn drop_provider_links_filtered(
+    table: &Table,
+    namespace: &str,
+    provider_id: Uuid,
+    min_epoch: Option<i64>,
 ) -> Result<u64, Error> {
     let subs = table
         .query(&format!("BLINKP#{namespace}#{provider_id}"), "SUB#")
@@ -179,6 +209,11 @@ async fn drop_provider_links(
     let mut keys = Vec::new();
     let mut count = 0_u64;
     for sub in subs {
+        if let Some(min_epoch) = min_epoch {
+            if sub.opt_int("link_epoch")?.unwrap_or(0) >= min_epoch {
+                continue;
+            }
+        }
         let link_id = sub.uuid("link_id")?;
         let org_id = sub.uuid("org_id")?;
         let account_id = sub.uuid("account_id")?;
@@ -239,6 +274,7 @@ impl IdentityProviderStore for DynamoIdentityProviderStore {
             .with("jit_provisioning", provider.jit_provisioning)
             .with("link_by_verified_email", provider.link_by_verified_email)
             .with("settings", &to_json(&provider.settings)?)
+            .with("link_epoch", 0_i64)
             .with("created_at", ts)
             .with("updated_at", ts);
         if let Some(secret) = &provider.encrypted_client_secret {
@@ -336,8 +372,19 @@ impl IdentityProviderStore for DynamoIdentityProviderStore {
         let Some(existing) = self.get_by_alias(org_id, alias).await? else {
             return Err(Error::not_found("IdentityProvider", alias));
         };
+        let Some(existing_item) = self.table.get(idp_key(existing.id)).await? else {
+            return Err(Error::not_found("IdentityProvider", alias));
+        };
+        let current_epoch = existing_item.opt_int("link_epoch")?.unwrap_or(0);
         let keeps_subjects = existing.keeps_subjects(&update);
         let keeps_tokens = existing.keeps_tokens(&update);
+        // Advancing `link_epoch` in the same conditional write makes every link
+        // from prior epochs unreachable immediately, even before cleanup runs.
+        let next_epoch = if keeps_subjects {
+            current_epoch
+        } else {
+            current_epoch.saturating_add(1)
+        };
         let ts = now();
         let mut item = Item::new(idp_key(existing.id), "identity_provider")
             .with("provider_id", existing.id)
@@ -360,15 +407,21 @@ impl IdentityProviderStore for DynamoIdentityProviderStore {
             .with("jit_provisioning", update.jit_provisioning)
             .with("link_by_verified_email", update.link_by_verified_email)
             .with("settings", &to_json(&update.settings)?)
+            .with("link_epoch", next_epoch)
             .with("created_at", existing.created_at)
             .with("updated_at", ts);
         if let Some(secret) = &update.encrypted_client_secret {
             item = with_sealed(item, secret);
         }
         let updated = idp_from(&item)?;
-        self.table.put(item, Some(Expr::exists())).await?;
+        let cond = Expr::exists()
+            .and("updated_at = :upd")
+            .value(":upd", existing.updated_at);
+        if !self.table.put(item, Some(cond)).await? {
+            return Err(lost_race("update identity provider"));
+        }
         let links_dropped = if !keeps_subjects {
-            drop_provider_links(&self.table, "oidc", existing.id).await?
+            drop_provider_links_before_epoch(&self.table, "oidc", existing.id, next_epoch).await?
         } else {
             if !keeps_tokens {
                 drop_provider_tokens(&self.table, "oidc", existing.id).await?;
@@ -463,11 +516,21 @@ impl DynamoBrokerIdentityStore {
         }
     }
 
-    async fn provider_matches(&self, version: ProviderVersion) -> Result<bool, Error> {
-        let Some(item) = self.table.get(self.provider_key(version.id)).await? else {
-            return Ok(false);
+    async fn provider_epoch(&self, provider_id: Uuid) -> Result<Option<i64>, Error> {
+        let Some(item) = self.table.get(self.provider_key(provider_id)).await? else {
+            return Ok(None);
         };
-        Ok(item.time("updated_at")? == version.updated_at)
+        Ok(Some(item.opt_int("link_epoch")?.unwrap_or(0)))
+    }
+
+    async fn provider_version_epoch(&self, version: ProviderVersion) -> Result<Option<i64>, Error> {
+        let Some(item) = self.table.get(self.provider_key(version.id)).await? else {
+            return Ok(None);
+        };
+        if item.time("updated_at")? != version.updated_at {
+            return Ok(None);
+        }
+        Ok(Some(item.opt_int("link_epoch")?.unwrap_or(0)))
     }
 }
 
@@ -478,11 +541,15 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
         provider_id: Uuid,
         external_subject: &str,
     ) -> Result<Option<FederatedIdentityLink>, Error> {
+        let Some(epoch) = self.provider_epoch(provider_id).await? else {
+            return Ok(None);
+        };
         let Some(ptr) = self
             .table
             .get(provider_subject_key(
                 self.namespace,
                 provider_id,
+                epoch,
                 external_subject,
             ))
             .await?
@@ -493,6 +560,9 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
         let Some(item) = self.table.get(link_key(self.namespace, link_id)).await? else {
             return Ok(None);
         };
+        if item.opt_int("link_epoch")?.unwrap_or(0) != epoch {
+            return Ok(None);
+        }
         link_from(&item).map(Some)
     }
 
@@ -508,11 +578,27 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
             .map(|p| Ok(link_key(self.namespace, p.uuid("link_id")?)))
             .collect::<Result<_, Error>>()?;
         let items = self.table.get_many(&keys).await?;
-        let mut links = items
-            .into_iter()
-            .flatten()
-            .map(|item| link_from(&item))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut provider_epochs: std::collections::HashMap<Uuid, Option<i64>> =
+            std::collections::HashMap::new();
+        let mut links = Vec::new();
+        for item in items.into_iter().flatten() {
+            let pid = item.uuid("provider_id")?;
+            let current_epoch = match provider_epochs.get(&pid) {
+                Some(&cached) => cached,
+                None => {
+                    let fetched = self.provider_epoch(pid).await?;
+                    provider_epochs.insert(pid, fetched);
+                    fetched
+                }
+            };
+            let Some(epoch) = current_epoch else {
+                continue;
+            };
+            if item.opt_int("link_epoch")?.unwrap_or(0) != epoch {
+                continue;
+            }
+            links.push(link_from(&item)?);
+        }
         links.sort_by_key(|a| (a.linked_at, a.id));
         Ok(links)
     }
@@ -525,9 +611,9 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
         external_subject: &str,
         external_email: Option<&str>,
     ) -> Result<Option<FederatedIdentityLink>, Error> {
-        if !self.provider_matches(provider).await? {
+        let Some(epoch) = self.provider_version_epoch(provider).await? else {
             return Ok(None);
-        }
+        };
         if let Some(existing) = self.find_by_subject(provider.id, external_subject).await? {
             return Ok(Some(existing));
         }
@@ -538,16 +624,18 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
             .with("account_id", account_id)
             .with("org_id", org_id)
             .with("provider_id", provider.id)
+            .with("link_epoch", epoch)
             .with("external_subject", external_subject)
             .with_opt("external_email", external_email)
             .with("linked_at", ts);
         let sub_ptr = Item::new(
-            provider_subject_key(self.namespace, provider.id, external_subject),
+            provider_subject_key(self.namespace, provider.id, epoch, external_subject),
             "broker_link_subject",
         )
         .with("link_id", link_id)
         .with("org_id", org_id)
-        .with("account_id", account_id);
+        .with("account_id", account_id)
+        .with("link_epoch", epoch);
         let acct_ptr = Item::new(
             account_link_key(self.namespace, org_id, account_id, link_id),
             "broker_link_account",
@@ -562,7 +650,8 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
             self.provider_key(provider.id),
             Expr::exists()
                 .and("updated_at = :upd")
-                .value(":upd", provider.updated_at),
+                .value(":upd", provider.updated_at)
+                .and_expr(epoch_condition(epoch)),
         );
         let sub_put = tx.put(&self.table, sub_ptr, Some(Expr::absent()));
         tx.put(&self.table, item, Some(Expr::absent()));
@@ -584,9 +673,9 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
         from: &str,
         to: &str,
     ) -> Result<Option<RenamedLink>, Error> {
-        if !self.provider_matches(provider).await? {
+        let Some(epoch) = self.provider_version_epoch(provider).await? else {
             return Ok(None);
-        }
+        };
         let Some(old_link) = self.find_by_subject(provider.id, from).await? else {
             return Ok(None);
         };
@@ -597,11 +686,12 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
             self.provider_key(provider.id),
             Expr::exists()
                 .and("updated_at = :upd")
-                .value(":upd", provider.updated_at),
+                .value(":upd", provider.updated_at)
+                .and_expr(epoch_condition(epoch)),
         );
         tx.delete(
             &self.table,
-            provider_subject_key(self.namespace, provider.id, from),
+            provider_subject_key(self.namespace, provider.id, epoch, from),
             Some(Expr::exists()),
         );
         if to_exists {
@@ -618,12 +708,13 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
             );
         } else {
             let new_sub = Item::new(
-                provider_subject_key(self.namespace, provider.id, to),
+                provider_subject_key(self.namespace, provider.id, epoch, to),
                 "broker_link_subject",
             )
             .with("link_id", old_link.id)
             .with("org_id", old_link.org_id)
-            .with("account_id", old_link.account_id);
+            .with("account_id", old_link.account_id)
+            .with("link_epoch", epoch);
             tx.put(&self.table, new_sub, Some(Expr::absent()));
             tx.update(
                 &self.table,
@@ -649,23 +740,33 @@ impl BrokerFederatedIdentityStore for DynamoBrokerIdentityStore {
         account_id: Uuid,
         provider_id: Uuid,
     ) -> Result<bool, Error> {
-        let links = self.list_for_account(org_id, account_id).await?;
+        let prefix = format!("BLINKA#{}#{account_id}#", self.namespace);
+        let ptrs = query_org(&self.table, org_id, &prefix).await?;
+        let link_keys: Vec<Key> = ptrs
+            .iter()
+            .map(|p| Ok(link_key(self.namespace, p.uuid("link_id")?)))
+            .collect::<Result<_, Error>>()?;
+        let items = self.table.get_many(&link_keys).await?;
         let mut keys = Vec::new();
-        for link in links {
-            if link.provider_id == provider_id {
-                keys.push(link_key(self.namespace, link.id));
+        for item in items.into_iter().flatten() {
+            if item.uuid("provider_id")? == provider_id {
+                let link_id = item.uuid("link_id")?;
+                let subject = item.str("external_subject")?;
+                let epoch = item.opt_int("link_epoch")?.unwrap_or(0);
+                keys.push(link_key(self.namespace, link_id));
                 keys.push(provider_subject_key(
                     self.namespace,
                     provider_id,
-                    &link.external_subject,
+                    epoch,
+                    subject,
                 ));
                 keys.push(account_link_key(
                     self.namespace,
                     org_id,
                     account_id,
-                    link.id,
+                    link_id,
                 ));
-                keys.push(token_key(link.id));
+                keys.push(token_key(link_id));
             }
         }
         if keys.is_empty() {
@@ -700,7 +801,11 @@ impl BrokerTokenStore for DynamoBrokerTokenStore {
         if idp.updated_at != provider.updated_at || !idp.settings.store_tokens {
             return Ok(false);
         }
-        if self.table.get(link_key("oidc", link_id)).await?.is_none() {
+        let idp_epoch = idp_item.opt_int("link_epoch")?.unwrap_or(0);
+        let Some(link_item) = self.table.get(link_key("oidc", link_id)).await? else {
+            return Ok(false);
+        };
+        if link_item.opt_int("link_epoch")?.unwrap_or(0) != idp_epoch {
             return Ok(false);
         }
         let item = with_sealed(
