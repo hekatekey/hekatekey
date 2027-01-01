@@ -11,9 +11,10 @@
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
 <script src="site-state.js"></script>
 <style>
-@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/hekatekey-display-500.woff2') format('woff2'); }
-@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/hekatekey-display-600.woff2') format('woff2'); }
-@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/hekatekey-display-700.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; src: url('fonts/space-grotesk-latin-ext-700.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
@@ -27,10 +28,11 @@
   --ty-line: rgba(28, 26, 23, 0.12); --ty-line-strong: rgba(28, 26, 23, 0.22);
   --ty-brand: #1f3f8f; --ty-on-brand: #ffffff; --ty-gold: #8c5e08;
   --ty-ok: #155e38; --ty-err: #9c2b21;
-  --ty-font-display: 'HekateKey Display', 'Inter', system-ui, sans-serif;
+  --ty-font-display: 'Space Grotesk', 'Inter', system-ui, sans-serif;
   --ty-font-sans: 'Inter', system-ui, sans-serif;
   --ty-font-mono: 'JetBrains Mono', ui-monospace, monospace;
 }
+code { font-family: var(--ty-font-mono); font-size: .92em; }
 html[data-theme='dark'] {
   --ty-bg: #0d0d0f; --ty-surface: #15161a; --ty-surface-2: #1c1d22;
   --ty-ink: #f7f4ee; --ty-ink-2: #b9b3a8; --ty-ink-3: #8a857c;
@@ -68,14 +70,14 @@ h2 { margin: 0 0 10px; font-family: var(--ty-font-display); font-size: clamp(23p
 .logo-plate { border: 1px solid var(--ty-line); border-radius: 12px; padding: 44px 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; }
 .logo-plate.dark { background: #0d0d0f; color: #f7f4ee; }
 .logo-plate.light { background: #f7f4ee; color: #1c1a17; }
-.logo-lockup { display: inline-flex; align-items: center; gap: 15px; font-family: var(--ty-font-display); font-size: 32px; font-weight: 700; letter-spacing: -0.014em; }
+.logo-lockup { display: inline-flex; align-items: center; gap: 15px; font-family: var(--ty-font-display); font-size: 32px; font-weight: 700; letter-spacing: -0.025em; }
 .dl-row { display: flex; flex-wrap: wrap; gap: 10px; }
 
 .swatches { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
 .swatch { border: 1px solid var(--ty-line); border-radius: 10px; overflow: hidden; background: var(--ty-surface); cursor: pointer; text-align: left; padding: 0; color: inherit; }
 .swatch-chip { height: 78px; width: 100%; display: block; border-bottom: 1px solid var(--ty-line); }
 .swatch-meta { padding: 10px 12px; display: grid; gap: 2px; }
-.swatch-name { font-size: 12.5px; font-weight: 700; }
+.swatch-name { font-family: var(--ty-font-sans); font-size: 12.5px; font-weight: 700; }
 .swatch-hex { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-ink-3); }
 
 .type-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
@@ -223,22 +225,22 @@ footer { padding: 32px 0; font-size: 13px; color: var(--ty-ink-3); }
   <section>
     <div class="container">
       <h2>Typography</h2>
-      <p class="sub">Three self-hosted typefaces, all under the SIL Open Font License 1.1. HekateKey Display is our own typeface, derived from Archivo: its stems open at both ends like the emblem’s pillars, and the zero holds the keystone.</p>
+      <p class="sub">Three open typefaces, self-hosted, all under the SIL Open Font License 1.1.</p>
       <div class="type-grid">
         <div class="type-card">
           <div class="type-sample" style="font-family:var(--ty-font-display);">Aa Bb 03</div>
-          <strong>HekateKey Display</strong>
-          <span class="type-meta">Wordmark &amp; headings, 18 px and up · 500–700 · <a href="fonts/OFL-HekateKeyDisplay.txt">OFL 1.1</a></span>
+          <strong>Space Grotesk</strong>
+          <span class="type-meta">Wordmark &amp; headings, 18 px and up · 500–700 · <a href="fonts/OFL-SpaceGrotesk.txt">OFL 1.1</a></span>
         </div>
         <div class="type-card">
           <div class="type-sample" style="font-family:var(--ty-font-sans);font-weight:600;">Aa Bb 03</div>
           <strong>Inter</strong>
-          <span class="type-meta">UI, Tables &amp; Docs · 400–700 · OFL 1.1</span>
+          <span class="type-meta">UI, Tables &amp; Docs · 400–700 · <a href="fonts/OFL-Inter.txt">OFL 1.1</a></span>
         </div>
         <div class="type-card">
           <div class="type-sample" style="font-family:var(--ty-font-mono);font-size:28px;">ML-DSA-65</div>
           <strong>JetBrains Mono</strong>
-          <span class="type-meta">JWTs, CLI &amp; RFC Claims · 400–600 · OFL 1.1</span>
+          <span class="type-meta">JWTs, CLI &amp; RFC Claims · 400 and 600 · <a href="fonts/OFL-JetBrainsMono.txt">OFL 1.1</a></span>
         </div>
       </div>
     </div>
