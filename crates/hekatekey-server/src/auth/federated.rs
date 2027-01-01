@@ -48,6 +48,13 @@ pub(crate) fn is_impersonated(amr: &[String]) -> bool {
     amr.iter().any(|method| method == AMR_IMPERSONATION)
 }
 
+/// Whether these authentication methods come from a non-direct (federated or
+/// impersonated) session that must stay pinned to its organization and never
+/// exercise direct-sign-in or elevated account privileges.
+pub(crate) fn is_restricted(amr: &[String]) -> bool {
+    is_federated(amr) || is_impersonated(amr)
+}
+
 /// Whether session `session_id` was started by an identity provider.
 pub(crate) async fn is_federated_session(
     state: &HekatekeyState,
@@ -74,6 +81,20 @@ pub(crate) async fn is_impersonated_session(
         .await
         .map_err(|e| crate::internal_error("reading the session's authentication", e))?
         .is_some_and(|authentication| is_impersonated(&authentication.amr)))
+}
+
+/// Whether session `session_id` is federated or impersonated ([`is_restricted`]).
+pub(crate) async fn is_restricted_session(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(state
+        .provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| is_restricted(&authentication.amr)))
 }
 
 /// `403` for a federated or impersonated session: the operation reaches beyond
@@ -107,6 +128,9 @@ pub(crate) async fn require_own_second_factor(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
+    if is_impersonated_session(state, user.session_id).await? {
+        return require_direct_sign_in(state, user).await;
+    }
     if is_directorys_session(state, user).await? {
         let organizations = state
             .orgs
@@ -132,6 +156,9 @@ pub(crate) async fn require_own_password(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
+    if is_impersonated_session(state, user.session_id).await? {
+        return require_direct_sign_in(state, user).await;
+    }
     use crate::ldap::password::{keeper, Keeper};
     if !is_directorys_session(state, user).await? {
         return require_direct_sign_in(state, user).await;
@@ -345,5 +372,10 @@ mod tests {
         assert!(is_federated(&["fed".to_string(), "saml".to_string()]));
         assert!(!is_federated(&["pwd".to_string(), "otp".to_string()]));
         assert!(!is_federated(&[]));
+        assert!(is_impersonated(&["imp".to_string()]));
+        assert!(!is_impersonated(&["fed".to_string()]));
+        assert!(is_restricted(&["fed".to_string()]));
+        assert!(is_restricted(&["imp".to_string()]));
+        assert!(!is_restricted(&["pwd".to_string(), "otp".to_string()]));
     }
 }

@@ -9,12 +9,17 @@
 
 use std::collections::BTreeSet;
 
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use hekatekey_identity::keycloak_admin_roles::AdminRole;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_server::testing::scim::{send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
-use reqwest::header::{COOKIE, SET_COOKIE};
+use reqwest::header::{ACCEPT, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const SECRET: &str = "robot-secret-0123456789abcdef0123456789ab";
 
@@ -1013,4 +1018,566 @@ async fn impersonation_least_privilege_non_elevation_and_audit() {
         "expected impersonation admin event in {}",
         admin_events.text
     );
+}
+
+fn no_redirect_client() -> Client {
+    Client::builder().redirect(Policy::none()).build().unwrap()
+}
+
+fn pkce_pair() -> (String, String) {
+    let verifier = "impersonation-security-verifier-0123456789abcdef0123456789";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    (verifier.to_string(), challenge)
+}
+
+fn extract_csrf(html: &str) -> String {
+    let needle = "name=\"csrf\"";
+    let pos = html.find(needle).expect("csrf hidden input present");
+    let slice = &html[pos..];
+    let vpos = slice.find("value=\"").expect("csrf value attribute");
+    let rest = &slice[vpos + 7..];
+    let end = rest.find('"').expect("closing quote");
+    rest[..end].to_string()
+}
+
+async fn impersonate_cookie(api: &Api<'_>, user_id: &str) -> String {
+    let resp = api
+        .post(&format!("/users/{user_id}/impersonation"), json!({}))
+        .await;
+    assert_eq!(resp.status, 200, "{}", resp.text);
+    resp.headers
+        .get(SET_COOKIE)
+        .expect("Set-Cookie header")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn impersonated_session_cannot_run_kc_actions_or_modify_credentials() {
+    let (app, _db, _pool) = setup!("rm_imp_kc_actions");
+    let (op, _) = realm_with_operator(&app, "acme").await;
+    let acme = Api {
+        app: &app,
+        http: op,
+        realm: "acme",
+    };
+
+    let member_id = acme
+        .create(
+            "/users",
+            json!({
+                "username": "alice@acme.test",
+                "email": "alice@acme.test",
+                "enabled": true,
+                "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }]
+            }),
+        )
+        .await;
+    let _client = acme
+        .create(
+            "/clients",
+            json!({
+                "clientId": "acme-app",
+                "secret": SECRET,
+                "redirectUris": ["https://acme.example.test/cb"],
+                "standardFlowEnabled": true
+            }),
+        )
+        .await;
+
+    let (impersonator, _) = acme.signed_in("imp-actions", &["impersonation"]).await;
+    let cookie = impersonate_cookie(&impersonator, &member_id).await;
+    let (_, challenge) = pkce_pair();
+    let http = no_redirect_client();
+
+    // 1. Application-initiated kc_action (GET with and without prompt=none) must NEVER open /login/action.
+    for action in [
+        "UPDATE_PASSWORD",
+        "UPDATE_EMAIL",
+        "CONFIGURE_TOTP",
+        "webauthn-register",
+        "UPDATE_PROFILE",
+    ] {
+        for extra in ["", "&prompt=none"] {
+            let url = app.url(&format!(
+                "/realms/acme/protocol/openid-connect/auth?response_type=code&client_id=acme-app\
+                 &redirect_uri=https%3A%2F%2Facme.example.test%2Fcb&scope=openid\
+                 &code_challenge={challenge}&code_challenge_method=S256&kc_action={action}{extra}"
+            ));
+            let resp = send(http.get(&url).header(COOKIE, &cookie)).await;
+            let loc = resp
+                .headers
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                !loc.contains("/login/action"),
+                "kc_action={action} ({extra}) must never reach /login/action: status={} loc={loc}",
+                resp.status
+            );
+            assert!(
+                !loc.contains("code="),
+                "kc_action={action} ({extra}) must not issue code: loc={loc}"
+            );
+            if extra == "&prompt=none" {
+                assert!(
+                    loc.contains("error=login_required") || loc.contains("error=access_denied"),
+                    "kc_action={action} prompt=none expected refusal, got status={} loc={loc}",
+                    resp.status
+                );
+            }
+        }
+    }
+
+    // 2. Demanded required action on the target user must be refused with access_denied, never /login/action.
+    assert_eq!(
+        acme.put(
+            &format!("/users/{member_id}"),
+            json!({ "requiredActions": ["UPDATE_PASSWORD"] }),
+        )
+        .await
+        .status,
+        204
+    );
+    let demanded_url = app.url(&format!(
+        "/realms/acme/protocol/openid-connect/auth?response_type=code&client_id=acme-app\
+         &redirect_uri=https%3A%2F%2Facme.example.test%2Fcb&scope=openid\
+         &code_challenge={challenge}&code_challenge_method=S256"
+    ));
+    let demanded_resp = send(http.get(&demanded_url).header(COOKIE, &cookie)).await;
+    let demanded_loc = demanded_resp
+        .headers
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        demanded_loc.contains("error=access_denied"),
+        "demanded action on imp session must fail closed with access_denied: status={} loc={demanded_loc}",
+        demanded_resp.status
+    );
+    assert!(!demanded_loc.contains("/login/action"));
+    assert!(!demanded_loc.contains("code="));
+
+    // 3. Direct PUT /auth/profile (including phone number) must be refused with 403.
+    let profile_put = send(
+        Client::new()
+            .put(app.url("/auth/profile"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, app.url(""))
+            .json(&json!({ "phoneNumber": "+15551234567" })),
+    )
+    .await;
+    assert_eq!(profile_put.status, 403, "{}", profile_put.text);
+
+    // 4. Verify the demanded required action was NOT cleared, then clear it and verify
+    //    the target user's original password and email remain intact.
+    let before_clear = acme.get(&format!("/users/{member_id}")).await;
+    assert_eq!(
+        before_clear.body["requiredActions"],
+        json!(["UPDATE_PASSWORD"])
+    );
+    assert_eq!(
+        acme.put(
+            &format!("/users/{member_id}"),
+            json!({ "requiredActions": [] }),
+        )
+        .await
+        .status,
+        204
+    );
+    let login = send(
+        Client::new()
+            .post(app.url("/auth/login"))
+            .json(&json!({ "email": "alice@acme.test", "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(login.status, 200, "{}", login.text);
+}
+
+#[tokio::test]
+async fn impersonated_session_is_strictly_pinned_to_origin_org_for_oidc_and_saml() {
+    let (app, _db, _pool) = setup!("rm_imp_cross_org");
+    let (op, _) = realm_with_operator(&app, "acme").await;
+    let acme = Api {
+        app: &app,
+        http: op.clone(),
+        realm: "acme",
+    };
+
+    assert_eq!(
+        send(
+            op.post(app.url("/admin/realms"))
+                .json(&json!({ "realm": "globex", "enabled": true }))
+        )
+        .await
+        .status,
+        201
+    );
+    let globex = Api {
+        app: &app,
+        http: op,
+        realm: "globex",
+    };
+
+    // Create a user in acme and also add them as an active member of globex (dual-org user).
+    let dual_id = acme
+        .create(
+            "/users",
+            json!({
+                "username": "dual@example.test",
+                "email": "dual@example.test",
+                "enabled": true,
+                "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }]
+            }),
+        )
+        .await;
+    let globex_org: uuid::Uuid = globex.get("").await.body["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    app.state
+        .storage()
+        .orgs
+        .add_member(
+            globex_org,
+            dual_id.parse().unwrap(),
+            Role::Member,
+            MemberStatus::Active,
+        )
+        .await
+        .unwrap();
+
+    // Register an OIDC client and a SAML SP in globex.
+    let _globex_oidc = globex
+        .create(
+            "/clients",
+            json!({
+                "clientId": "globex-app",
+                "secret": SECRET,
+                "redirectUris": ["https://globex.example.test/cb"],
+                "standardFlowEnabled": true
+            }),
+        )
+        .await;
+    let _globex_saml = globex
+        .create(
+            "/clients",
+            json!({
+                "clientId": "https://sp.globex.test",
+                "protocol": "saml",
+                "redirectUris": ["https://sp.globex.test/acs"],
+                "attributes": {
+                    "saml_assertion_consumer_url_post": "https://sp.globex.test/acs"
+                }
+            }),
+        )
+        .await;
+
+    // Impersonate the dual-org user inside acme ONLY.
+    let (impersonator, _) = acme.signed_in("imp-cross", &["impersonation"]).await;
+    let cookie = impersonate_cookie(&impersonator, &dual_id).await;
+
+    // /auth/me must expose ONLY acme, never globex.
+    let me = send(
+        Client::new()
+            .get(app.url("/auth/me"))
+            .header(COOKIE, &cookie),
+    )
+    .await;
+    assert_eq!(me.status, 200, "{}", me.text);
+    let orgs = me.body["organizations"].as_array().unwrap();
+    assert_eq!(orgs.len(), 1, "{}", me.text);
+    assert_eq!(
+        orgs[0]["organizationId"],
+        me.body["organization"]["organizationId"]
+    );
+    assert_ne!(orgs[0]["organizationId"], json!(globex_org.to_string()));
+
+    let http = no_redirect_client();
+    let (_, challenge) = pkce_pair();
+
+    // 1. OIDC /authorize for globex client MUST NOT reuse the acme impersonation session.
+    let oidc_url = app.url(&format!(
+        "/realms/globex/protocol/openid-connect/auth?response_type=code&client_id=globex-app\
+         &redirect_uri=https%3A%2F%2Fglobex.example.test%2Fcb&scope=openid\
+         &code_challenge={challenge}&code_challenge_method=S256"
+    ));
+    let oidc_resp = send(http.get(&oidc_url).header(COOKIE, &cookie)).await;
+    let oidc_loc = oidc_resp
+        .headers
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        oidc_loc.contains("error=access_denied"),
+        "cross-org OIDC authorize must fail with access_denied: status={} loc={oidc_loc}",
+        oidc_resp.status
+    );
+    assert!(
+        !oidc_loc.contains("code="),
+        "must not issue code: {oidc_loc}"
+    );
+
+    // 2. SAML SSO for globex SP MUST NOT reuse the acme impersonation session (must redirect to login, no assertion).
+    let saml_xml = format!(
+        r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_req1234567890" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="https://sp.globex.test/acs"><saml:Issuer>https://sp.globex.test</saml:Issuer></samlp:AuthnRequest>"#,
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        app.url("/realms/globex/protocol/saml"),
+    );
+    let saml_b64 = BASE64.encode(saml_xml.as_bytes());
+    let saml_resp = send(
+        http.post(app.url("/realms/globex/protocol/saml"))
+            .header(COOKIE, &cookie)
+            .form(&[("SAMLRequest", saml_b64.as_str())]),
+    )
+    .await;
+    let saml_loc = saml_resp
+        .headers
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !saml_resp.text.contains("SAMLResponse"),
+        "cross-org SAML must never issue SAMLResponse for imp session: status={} body={}",
+        saml_resp.status,
+        saml_resp.text
+    );
+    assert!(
+        saml_loc.contains("/login") || saml_resp.status == 403 || saml_resp.status == 400,
+        "cross-org SAML must force fresh login or refuse: status={} loc={saml_loc}",
+        saml_resp.status
+    );
+}
+
+#[tokio::test]
+async fn impersonated_session_cannot_mutate_account_console_account_api_or_request_offline_access()
+{
+    let (app, _db, _pool) = setup!("rm_imp_account_offline");
+    let (op, _) = realm_with_operator(&app, "acme").await;
+    let acme = Api {
+        app: &app,
+        http: op,
+        realm: "acme",
+    };
+
+    let member_id = acme
+        .create(
+            "/users",
+            json!({
+                "username": "carol@acme.test",
+                "email": "carol@acme.test",
+                "firstName": "Carol",
+                "lastName": "Original",
+                "enabled": true,
+                "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }]
+            }),
+        )
+        .await;
+    let _client = acme
+        .create(
+            "/clients",
+            json!({
+                "clientId": "acme-console-app",
+                "secret": SECRET,
+                "redirectUris": ["https://acme.example.test/cb"],
+                "standardFlowEnabled": true,
+                "consentRequired": false
+            }),
+        )
+        .await;
+
+    let (impersonator, _) = acme.signed_in("imp-acct", &["impersonation"]).await;
+    let cookie = impersonate_cookie(&impersonator, &member_id).await;
+    let http = no_redirect_client();
+
+    // 1. Account Console GET (read-only) works, while ALL mutating POST endpoints return 403.
+    let console_page = send(
+        http.get(app.url("/realms/acme/account/personal-info"))
+            .header(COOKIE, &cookie)
+            .header(ACCEPT, "text/html"),
+    )
+    .await;
+    assert_eq!(console_page.status, 200, "{}", console_page.text);
+    let csrf = extract_csrf(&console_page.text);
+
+    for (path, extra_fields) in [
+        (
+            "/realms/acme/account/personal-info",
+            vec![
+                ("firstName", "Hijacked"),
+                ("lastName", "User"),
+                ("email", "carol@acme.test"),
+            ],
+        ),
+        (
+            "/realms/acme/account/signing-in/password",
+            vec![
+                ("current_password", PASSWORD),
+                ("new_password", "new-password-0123456789!"),
+                ("confirm_password", "new-password-0123456789!"),
+            ],
+        ),
+        ("/realms/acme/account/signing-in/totp/setup", vec![]),
+        (
+            "/realms/acme/account/signing-in/totp/confirm",
+            vec![("code", "123456")],
+        ),
+        (
+            "/realms/acme/account/linked-accounts/unlink",
+            vec![("alias", "google")],
+        ),
+        ("/realms/acme/account/device-activity/sign-out-all", vec![]),
+    ] {
+        let mut form: Vec<(&str, &str)> = vec![("csrf", csrf.as_str())];
+        form.extend(extra_fields);
+        let resp = send(
+            http.post(app.url(path))
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, app.url(""))
+                .form(&form),
+        )
+        .await;
+        assert_eq!(
+            resp.status, 403,
+            "Account Console POST {path} must return 403 on imp session: {}",
+            resp.text
+        );
+    }
+
+    // 2. Requesting `offline_access` on an impersonated session must be refused with access_denied.
+    let (verifier, challenge) = pkce_pair();
+    let offline_url = app.url(&format!(
+        "/realms/acme/protocol/openid-connect/auth?response_type=code&client_id=acme-console-app\
+         &redirect_uri=https%3A%2F%2Facme.example.test%2Fcb&scope=openid%20offline_access\
+         &code_challenge={challenge}&code_challenge_method=S256"
+    ));
+    let offline_resp = send(http.get(&offline_url).header(COOKIE, &cookie)).await;
+    let offline_loc = offline_resp
+        .headers
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        offline_loc.contains("error=access_denied"),
+        "offline_access must be refused on imp session: status={} loc={offline_loc}",
+        offline_resp.status
+    );
+    assert!(!offline_loc.contains("code="));
+
+    // 3. Account API with a Bearer token minted via same-org OIDC from the imp session:
+    //    GET /account works (read-only), POST /account and DELETE /account/sessions return 403.
+    let ok_url = app.url(&format!(
+        "/realms/acme/protocol/openid-connect/auth?response_type=code&client_id=acme-console-app\
+         &redirect_uri=https%3A%2F%2Facme.example.test%2Fcb&scope=openid%20profile%20email\
+         &code_challenge={challenge}&code_challenge_method=S256"
+    ));
+    let mut step = send(http.get(&ok_url).header(COOKIE, &cookie)).await;
+    let mut loc = step
+        .headers
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // If consent page is shown, approve it so we get an authorization code.
+    if loc.contains("/consent") {
+        let consent_page = send(http.get(app.url(&loc)).header(COOKIE, &cookie)).await;
+        assert_eq!(consent_page.status, 200, "{}", consent_page.text);
+        let c_csrf = extract_csrf(&consent_page.text);
+        let interaction = loc
+            .split("interaction=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        step = send(
+            http.post(app.url("/realms/acme/consent"))
+                .header(COOKIE, &cookie)
+                .header(ORIGIN, app.url(""))
+                .form(&[
+                    ("interaction", interaction),
+                    ("csrf", c_csrf.as_str()),
+                    ("decision", "approve"),
+                ]),
+        )
+        .await;
+        loc = step
+            .headers
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+    }
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap_or_else(|| {
+            panic!(
+                "expected auth code in redirect, got status={} loc={loc}",
+                step.status
+            )
+        })
+        .split('&')
+        .next()
+        .unwrap();
+
+    let tok_resp = send(
+        Client::new()
+            .post(app.url("/realms/acme/protocol/openid-connect/token"))
+            .basic_auth("acme-console-app", Some(SECRET))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", "https://acme.example.test/cb"),
+                ("code_verifier", verifier.as_str()),
+            ]),
+    )
+    .await;
+    assert_eq!(tok_resp.status, 200, "{}", tok_resp.text);
+    let access_token = tok_resp.body["access_token"].as_str().unwrap();
+
+    // Account API GET works.
+    let acct_get = send(
+        Client::new()
+            .get(app.url("/realms/acme/account"))
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access_token),
+    )
+    .await;
+    assert_eq!(acct_get.status, 200, "{}", acct_get.text);
+    assert_eq!(acct_get.body["firstName"], json!("Carol"));
+
+    // Account API POST / and DELETE /sessions MUST return 403.
+    let acct_post = send(
+        Client::new()
+            .post(app.url("/realms/acme/account"))
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access_token)
+            .json(&json!({
+                "username": "carol@acme.test",
+                "email": "carol@acme.test",
+                "firstName": "Hijacked",
+                "lastName": "Original"
+            })),
+    )
+    .await;
+    assert_eq!(acct_post.status, 403, "{}", acct_post.text);
+
+    let acct_del = send(
+        Client::new()
+            .delete(app.url("/realms/acme/account/sessions"))
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access_token),
+    )
+    .await;
+    assert_eq!(acct_del.status, 403, "{}", acct_del.text);
+
+    // Verify Carol's profile was never modified.
+    let user_after = acme.get(&format!("/users/{member_id}")).await;
+    assert_eq!(user_after.body["firstName"], json!("Carol"));
 }

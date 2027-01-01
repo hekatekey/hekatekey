@@ -95,7 +95,7 @@ pub(super) async fn import(
     }
     if touches_federated_links {
         if let crate::Principal::User { session_id, .. } = &admin.principal {
-            if crate::auth::federated::is_federated_session(&state, *session_id).await? {
+            if crate::auth::federated::is_restricted_session(&state, *session_id).await? {
                 return Err(KcError::new(
                     axum::http::StatusCode::FORBIDDEN,
                     "changing federated identities requires a direct sign-in",

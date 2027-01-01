@@ -50,7 +50,7 @@ pub(super) async fn session_fits(
     session: &BrowserSession,
     signed_in: &SignedIn,
 ) -> Result<bool, ApiError> {
-    if session.user_id != request.user_id {
+    if session.user_id != request.user_id || crate::auth::federated::is_impersonated(&session.amr) {
         return Ok(false);
     }
     let asked = outstanding(state, request.org_id, request.user_id, &session.amr).await?;
@@ -58,7 +58,7 @@ pub(super) async fn session_fits(
         return Ok(false);
     }
     if session.org_id != request.org_id
-        && (crate::auth::federated::is_federated(&session.amr)
+        && (crate::auth::federated::is_restricted(&session.amr)
             || login_hardening::is_account_locked(state, request.user_id, Some(request.org_id))
                 .await?)
     {

@@ -15,7 +15,7 @@ pub(crate) async fn require_key_admin(
         || (user.role == Role::Owner && config.settings.key_admin_org == Some(user.org_id));
     let allowed = operator
         || (by_role
-            && !crate::auth::federated::is_federated_session(auth, user.session_id).await?);
+            && !crate::auth::federated::is_restricted_session(auth, user.session_id).await?);
     if allowed {
         Ok(())
     } else {

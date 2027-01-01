@@ -36,7 +36,7 @@ use super::{
     absolute, created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm,
 };
 use crate::auth::admin_routes::sign_out_in_org;
-use crate::auth::federated::{is_federated_session, AMR_IMPERSONATION};
+use crate::auth::federated::{is_restricted_session, AMR_IMPERSONATION};
 use crate::auth::login_hardening::{count_request, ClientContext};
 use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail, ResetPage};
 use crate::auth::required_actions::realm_actions;
@@ -1011,7 +1011,7 @@ async fn parse_federated_identities(
         return Ok(Vec::new());
     }
     if let crate::Principal::User { session_id, .. } = &admin.principal {
-        if is_federated_session(state, *session_id).await? {
+        if is_restricted_session(state, *session_id).await? {
             return Err(KcError::new(
                 StatusCode::FORBIDDEN,
                 "changing federated identities requires a direct sign-in",

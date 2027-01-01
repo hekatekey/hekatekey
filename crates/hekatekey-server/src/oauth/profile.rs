@@ -309,6 +309,12 @@ pub async fn put_profile(
     user: CurrentUser,
     Json(input): Json<ProfileDocument>,
 ) -> Result<Json<ProfileDocument>, ApiError> {
+    if crate::auth::federated::is_impersonated_session(&state, user.session_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot modify the profile",
+        ));
+    }
     Ok(Json(store(&state, user.user_id, input, false).await?))
 }
 
