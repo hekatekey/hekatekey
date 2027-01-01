@@ -44,7 +44,7 @@ use super::scim::DynamoScimStore;
 use super::settings::DynamoSettingsStore;
 use super::webauthn::DynamoWebAuthnStore;
 use crate::item::Item;
-use crate::tx::Expr;
+use crate::tx::{Expr, Tx};
 
 store! {
     /// Keycloak realm creation and import on DynamoDB.
@@ -508,6 +508,26 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                 "an account with this email already exists and its password cannot be set through import",
                             ));
                         }
+                        let mut scratch = Tx::new();
+                        let desired_role = user.role;
+                        let desired_suspended = !user.enabled;
+                        if let Err(e) = owners::check_change(
+                            &self.table,
+                            &mut scratch,
+                            (org_id, existing.user_id),
+                            None,
+                            |now| {
+                                Some(MemberStanding {
+                                    role: desired_role,
+                                    suspended: desired_suspended,
+                                    ..now
+                                })
+                            },
+                        )
+                        .await
+                        {
+                            return Ok(refused_finding(&user.username, e.to_string()));
+                        }
                     }
                     Ok(_) => {}
                     Err(e) if e.is_not_found() => {}
@@ -772,9 +792,31 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             summary.users_linked += 1;
                         }
                     }
-                    Err(ScimStoreError::Storage(e)) => return Err(e),
                     Err(e) => {
-                        return Ok(Err(refused_finding(&user.username, e.to_string())));
+                        // If `create_user` linked an existing member and then
+                        // failed while adjusting role/suspension (e.g. a
+                        // concurrent owner-count race), register it for undo so
+                        // rollback unlinks the SCIM item and restores standing.
+                        if let Some((uid, prior_role, prior_suspended_at)) = prior_member {
+                            if scim
+                                .get_user(org_id, "default", uid)
+                                .await?
+                                .is_some_and(|r| r.provisioned.is_some())
+                            {
+                                undo.linked_users.push(LinkedUserUndo {
+                                    user_id: uid,
+                                    user_name_key: key,
+                                    prior_role,
+                                    prior_suspended_at,
+                                });
+                            }
+                        }
+                        match e {
+                            ScimStoreError::Storage(err) => return Err(err),
+                            other => {
+                                return Ok(Err(refused_finding(&user.username, other.to_string())));
+                            }
+                        }
                     }
                 }
             }

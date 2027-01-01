@@ -200,6 +200,11 @@ pub(crate) async fn delete_client(
                 tx.check(table, agent_pointer_key(client_id), Expr::absent());
             }
         }
+        if tx.len() > MAX_ACTIONS {
+            return Err(Error::Database(format!(
+                "delete OAuth client transaction exceeds {MAX_ACTIONS} actions"
+            )));
+        }
         let in_tx = origin_keys.len().min(MAX_ACTIONS.saturating_sub(tx.len()));
         for key in &origin_keys[..in_tx] {
             tx.delete(table, key.clone(), None);

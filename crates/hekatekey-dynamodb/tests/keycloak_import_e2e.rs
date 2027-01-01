@@ -734,6 +734,65 @@ async fn rollback_restores_linked_member_role_and_active_state_and_refuses_overw
         "rollback must remove the newly-created SCIM link"
     );
 
+    // 3. Attempting to demote/suspend the organization's sole active Owner is
+    //    refused in Phase 1 without writing a SCIM link.
+    let owner_user = orgs
+        .upsert_user(Uuid::now_v7(), Some("owner@restore.test"), Some("Owner"))
+        .await
+        .unwrap();
+    orgs.add_member(
+        org.org_id,
+        owner_user.user_id,
+        Role::Owner,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+    let demote_owner = json!({
+        "realm": "restore-org",
+        "enabled": true,
+        "users": [
+            { "username": "owner", "email": "owner@restore.test", "enabled": false }
+        ]
+    });
+    let demote_export: RealmExport = serde_json::from_value(demote_owner).unwrap();
+    let demote_plan = plan_import(&demote_export, &ImportOptions::default(), &mut || {
+        "s".to_string()
+    });
+    let mut demote_run = ImportRun::new(TotpSeeds::Sealed(Arc::new(TotpSeedKeeper::default())));
+    demote_run.partial = Some(PartialRun {
+        org_id: org.org_id,
+        actor: None,
+        limited: false,
+        operator: true,
+        replaced: Replaced::default(),
+    });
+    let demote_res = stores
+        .importer
+        .import(&demote_plan, &policy, &demote_run)
+        .await
+        .unwrap();
+    assert!(
+        demote_res.refused,
+        "last active owner demotion must be refused"
+    );
+    assert_eq!(
+        orgs.get_membership(org.org_id, owner_user.user_id)
+            .await
+            .unwrap()
+            .role,
+        Role::Owner
+    );
+    assert!(
+        scim.get_user(org.org_id, "default", owner_user.user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .provisioned
+            .is_none(),
+        "refused last-owner import must leave no SCIM link behind"
+    );
+
     guard.cleanup().await;
 }
 
