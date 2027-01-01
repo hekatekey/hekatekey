@@ -67,8 +67,9 @@ pub const SUPPORTED_GRANT_TYPES: [&str; 5] = [
 /// Response types a client may register.
 pub const SUPPORTED_RESPONSE_TYPES: [&str; 1] = ["code"];
 
-/// `id_token_signed_response_alg` / `userinfo_signed_response_alg` values.
-/// Post-quantum first, then the classical algorithms for relying parties
+/// `id_token_signed_response_alg` / `userinfo_signed_response_alg` /
+/// `authorization_signed_response_alg` / `introspection_signed_response_alg`
+/// values. Post-quantum first, then classical algorithms for relying parties
 /// whose JOSE library cannot verify ML-DSA yet.
 pub const SUPPORTED_ID_TOKEN_ALGS: [&str; 5] =
     ["ML-DSA-65", "ML-DSA-87", "ES256", "PS256", "RS256"];
@@ -133,8 +134,10 @@ impl OAuthClients {
     }
 
     /// A client's public keys: `jwks` as registered, or fetched from its
-    /// `jwks_uri` (`force`: refetch, throttled — for key rotation).
-    /// `None` when it registered neither.
+    /// `jwks_uri` (`force`: refetch, throttled — for key rotation), or the
+    /// certificate in `jwt.credential.certificate`, or
+    /// `jwt.credential.public.key` when the certificate is absent.
+    /// `None` when it registered none of them, or both of those two.
     pub async fn client_keys(
         &self,
         client: &OAuthClient,
@@ -144,8 +147,8 @@ impl OAuthClients {
         if let Some(keys) = client.inline_jwks() {
             return Ok(Some(Arc::new(keys)));
         }
-        match &client.metadata.jwks_uri {
-            Some(uri) => self
+        if let Some(uri) = &client.metadata.jwks_uri {
+            return self
                 .remote_keys
                 .get(
                     self.fetcher.as_ref(),
@@ -154,9 +157,9 @@ impl OAuthClients {
                     settings.clients.jwks_fetch_timeout,
                 )
                 .await
-                .map(Some),
-            None => Ok(None),
+                .map(Some);
         }
+        Ok(client.credential_keys().map(Arc::new))
     }
 }
 
@@ -178,9 +181,9 @@ pub(crate) fn token_hash(token: &str) -> String {
 
 /// The validation policy registrations are checked against, from the
 /// settings in force. Under a FAPI profile (`crate::fapi`) only
-/// `private_key_jwt` and the mTLS methods, no public clients, and PS256,
-/// ES256 or EdDSA (PS256 or ES256 for what this server signs, PS256 by
-/// default).
+/// `private_key_jwt` and the mTLS methods, and no public clients. Signed
+/// responses stay ML-DSA-65 or ML-DSA-87. Client assertions and request
+/// objects still use PS256, ES256 or EdDSA.
 pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
     let mut policy = base_registration_policy(settings);
     if settings.fapi_profile.is_fapi() {
@@ -225,6 +228,9 @@ pub fn administrator_policy(settings: &EffectiveSettings) -> RegistrationPolicy 
     if !settings.fapi_profile.is_fapi() {
         policy.grant_types.push(GRANT_PASSWORD.to_string());
     }
+    // A blank client delivery mode uses the realm's CIBA policy. A client
+    // registering itself still has to name the mode.
+    policy.realm_supplies_ciba_delivery_mode = true;
     policy
 }
 
@@ -307,6 +313,7 @@ fn base_registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy 
         display_uris_on_redirect_host: settings.clients.display_uris_on_redirect_host,
         allow_public_clients: settings.clients.allow_public_clients,
         allow_backchannel_push: true,
+        realm_supplies_ciba_delivery_mode: false,
     }
 }
 

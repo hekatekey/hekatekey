@@ -106,6 +106,21 @@ fn mapper(name: &str, kind: &str, config: Value) -> Value {
     json!({ "name": name, "protocol": "openid-connect", "protocolMapper": kind, "config": config })
 }
 
+/// A sign-in claim mapper (`session_state`, `nonce`) with its output switches.
+fn sign_in_claim(name: &str, kind: &str, access: bool, id_token: bool) -> Value {
+    let on = |yes: bool| if yes { "true" } else { "false" };
+    mapper(
+        name,
+        kind,
+        json!({
+            "access.token.claim": on(access),
+            "id.token.claim": on(id_token),
+            "introspection.token.claim": on(access),
+            "userinfo.token.claim": "false"
+        }),
+    )
+}
+
 /// A user attribute mapper writing to every token.
 fn attribute(name: &str, attribute: &str, claim: &str, json_type: &str) -> Value {
     mapper(
@@ -254,6 +269,16 @@ async fn sign_in(app: &App, client: &str, scope: &str) -> Seen {
 fn strings(list: &Value) -> Vec<&str> {
     let list = list.as_array().unwrap_or_else(|| panic!("a list: {list}"));
     list.iter().map(|v| v.as_str().unwrap()).collect()
+}
+
+/// `aud` is absent, one string, or an array of several.
+fn audience_of(aud: &Value) -> Vec<&str> {
+    match aud {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().map(|v| v.as_str().unwrap()).collect(),
+        other => panic!("aud: {other}"),
+    }
 }
 
 fn scope_names(claims: &Value) -> Vec<&str> {
@@ -504,7 +529,7 @@ async fn mappers_decide_what_each_token_says() {
             );
         }
     }
-    let audiences = strings(&seen.access["aud"]);
+    let audiences = audience_of(&seen.access["aud"]);
     assert!(audiences.contains(&"api"), "{audiences:?}");
     assert!(
         audiences.contains(&"https://billing.example.test"),
@@ -521,7 +546,7 @@ async fn mappers_decide_what_each_token_says() {
     assert_eq!(seen.access["sub"], json!(user));
     assert_eq!(seen.access["azp"], "web");
 
-    // A client's own token gets no `account` audience from a mapper.
+    // A client's own token carries the audiences its mappers name.
     let mut own = shown.clone();
     own["serviceAccountsEnabled"] = json!(true);
     assert_eq!(
@@ -531,9 +556,11 @@ async fn mappers_decide_what_each_token_says() {
     let own = token_request(&app, "web", &[("grant_type", "client_credentials")]).await;
     assert_eq!(own.status, 200, "{}", own.text);
     let own = verify_with_jwks(&app, own.body["access_token"].as_str().unwrap()).await;
-    let audiences = strings(&own["aud"]);
+    let audiences = audience_of(&own["aud"]);
     assert!(
-        audiences.contains(&"api") && !audiences.contains(&"account"),
+        audiences.contains(&"api")
+            && audiences.contains(&"https://billing.example.test")
+            && audiences.contains(&"account"),
         "{audiences:?}"
     );
     assert_eq!(own["only_access"], "yes");
@@ -1351,6 +1378,105 @@ async fn a_narrower_token_shows_only_what_it_carries() {
     )
     .await;
     assert!(introspect(&app, "web", &raw).await.get("vault").is_none());
+
+    // Keycloak's standard token exchange takes `audience` as a client id and
+    // only keeps one the token already carries. `api` is there because the
+    // user holds a role of that client. `peer` is a real client and is not
+    // an audience of this token, so the exchange does not add it. A client
+    // that only appears in `aud` still cannot exchange.
+    api.web(
+        "peer",
+        json!({ "attributes": { "standard.token.exchange.enabled": "true" } }),
+    )
+    .await;
+    let held = token_request(
+        &app,
+        "web",
+        &[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", raw_token),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("audience", "api"),
+        ],
+    )
+    .await;
+    assert_eq!(held.status, 200, "{}", held.text);
+    let held_token = held.body["access_token"].as_str().unwrap();
+    let held_claims = verify_with_jwks(&app, held_token).await;
+    assert_eq!(held_claims["aud"], "api", "{held_claims}");
+    assert_eq!(held_claims["azp"], "web", "{held_claims}");
+    assert_eq!(
+        held_claims["resource_access"]["api"]["roles"],
+        json!(["call"]),
+        "{held_claims}"
+    );
+    let stolen = token_request(
+        &app,
+        "peer",
+        &[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", raw_token),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(stolen.status, 400, "{}", stolen.text);
+    assert_eq!(stolen.body["error"], "invalid_request");
+    let unavailable = token_request(
+        &app,
+        "web",
+        &[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", raw_token),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("audience", "peer"),
+        ],
+    )
+    .await;
+    assert_eq!(unavailable.status, 400, "{}", unavailable.text);
+    assert_eq!(unavailable.body["error"], "invalid_request");
+    assert_eq!(
+        unavailable.body["error_description"],
+        "Requested audience not available: peer"
+    );
+    let unknown = token_request(
+        &app,
+        "web",
+        &[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", raw_token),
+            (
+                "subject_token_type",
+                "urn:ietf:params:oauth:token-type:access_token",
+            ),
+            ("audience", "no-such-client"),
+        ],
+    )
+    .await;
+    assert_eq!(unknown.status, 400, "{}", unknown.text);
+    assert_eq!(unknown.body["error"], "invalid_client");
+    assert_eq!(unknown.body["error_description"], "Audience not found");
     db.cleanup().await;
 }
 
@@ -1812,7 +1938,7 @@ async fn a_client_without_the_full_scope_gets_only_the_roles_in_it() {
             json!({ "web": { "roles": ["use"] } })
         );
     }
-    assert!(!strings(&seen.access["aud"]).contains(&"account"));
+    assert!(!audience_of(&seen.access["aud"]).contains(&"account"));
 
     // A mapping of the client, with what it contains; one the user does
     // not hold adds nothing.
@@ -1853,7 +1979,7 @@ async fn a_client_without_the_full_scope_gets_only_the_roles_in_it() {
         json!({ "api": { "roles": ["call"] }, "web": { "roles": ["use"] } })
     );
     // The clients whose roles are in the token are in its audience.
-    assert!(strings(&seen.access["aud"]).contains(&"api"));
+    assert!(audience_of(&seen.access["aud"]).contains(&"api"));
     let seen = sign_in(&app, "web", "openid audit").await;
     assert_eq!(
         sorted(&seen.access["realm_access"]["roles"]),
@@ -2385,6 +2511,22 @@ impl<'a> RealmAgent<'a> {
         let proof = self.key.proof("POST", &self.endpoint, None, None);
         send(Client::new().post(url).header("DPoP", proof).form(&form)).await
     }
+
+    /// Introspect `token` as this agent client.
+    async fn introspect(&self, token: &str) -> Value {
+        let assertion = self.key.assertion(&self.client, &self.issuer);
+        let form = [
+            ("token", token),
+            ("client_assertion_type", JWT_BEARER),
+            ("client_assertion", assertion.as_str()),
+        ];
+        let url = self
+            .app
+            .url("/realms/acme/protocol/openid-connect/token/introspect");
+        let answer = send(Client::new().post(url).form(&form)).await;
+        assert_eq!(answer.status, 200, "{}", answer.text);
+        answer.body
+    }
 }
 
 /// A token exchanged from another has no role that one did not have, however
@@ -2417,7 +2559,7 @@ async fn an_exchange_never_adds_a_role() {
         assert_eq!(answer.status, 200, "{}", answer.text);
         let raw = answer.body["access_token"].as_str().unwrap();
         let claims = verify_with_jwks(&app, raw).await;
-        let answer = introspect(&app, "wide", raw).await;
+        let answer = agent.introspect(raw).await;
         assert_eq!(claims["exchanged"], true);
         assert_eq!(claims.get("role").is_some(), roles, "{claims}");
         for seen in [&claims, &answer] {
@@ -2528,7 +2670,7 @@ async fn a_hand_off_gains_nothing_from_mappers_or_scope_mappings() {
     let now = sign_in(&app, "web", "openid").await.access;
     let held = strings(&now["realm_access"]["roles"]);
     assert!(held.contains(&"boss") && held.contains(&"auditor"), "{now}");
-    let audiences = strings(&now["aud"]);
+    let audiences = audience_of(&now["aud"]);
     assert!(audiences.contains(&DOCS), "{now}");
 
     let no_role = |claims: &Value| {
@@ -2539,7 +2681,13 @@ async fn a_hand_off_gains_nothing_from_mappers_or_scope_mappings() {
     for (subject, agent, audience) in [(whole, &agent, realm), (for_mcp, &of_resources, MCP)] {
         let handed = exchange(subject, ("requested_actor", agent.id.clone())).await;
         let claims = verify_with_jwks(&app, &handed).await;
-        assert_eq!(claims["aud"], json!([agent.endpoint]), "{claims}");
+        // A single audience is a string when the token was asked away from
+        // the realm, and a one-element array otherwise.
+        assert_eq!(
+            audience_of(&claims["aud"]),
+            vec![agent.endpoint.as_str()],
+            "{claims}"
+        );
         assert_eq!(claims["may_act"]["sub"], agent.id);
         no_role(&claims);
 
@@ -2548,7 +2696,7 @@ async fn a_hand_off_gains_nothing_from_mappers_or_scope_mappings() {
         let raw = answer.body["access_token"].as_str().unwrap();
         let claims = verify_with_jwks(&app, raw).await;
         assert_eq!(claims["act"]["sub"], agent.id);
-        let audiences = strings(&claims["aud"]);
+        let audiences = audience_of(&claims["aud"]);
         assert!(audiences.contains(&audience), "{claims}");
         for other in [DOCS, MCP, realm, agent.endpoint.as_str()] {
             let same = other == audience;
@@ -2560,5 +2708,864 @@ async fn a_hand_off_gains_nothing_from_mappers_or_scope_mappings() {
         assert_eq!(answer.status, 400, "{}", answer.text);
         assert_eq!(answer.body["error"], "invalid_target");
     }
+    db.cleanup().await;
+}
+
+/// Old adapters read `session_state` and `nonce` from the access token when
+/// the realm client carries Keycloak's backwards-compatible mappers. A
+/// client without them, or with the switches off, does not. A refresh keeps
+/// both claims on the access token and drops `nonce` from the ID token.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_adapters_read_session_state_and_nonce_from_the_access_token() {
+    let (app, db, _) = setup!("kc_mappers_session_nonce");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    api.web("plain", json!({})).await;
+    api.web(
+        "legacy",
+        json!({
+            "protocolMappers": [
+                sign_in_claim("session", "oidc-session-state-mapper", true, true),
+                sign_in_claim("nonce", "oidc-nonce-backwards-compatible-mapper", true, true),
+            ]
+        }),
+    )
+    .await;
+    api.web(
+        "off",
+        json!({
+            "protocolMappers": [
+                sign_in_claim("session", "oidc-session-state-mapper", false, false),
+                sign_in_claim("nonce", "oidc-nonce-backwards-compatible-mapper", false, false),
+            ]
+        }),
+    )
+    .await;
+
+    let plain = sign_in(&app, "plain", "openid").await;
+    assert!(
+        plain.access.get("session_state").is_none(),
+        "{}",
+        plain.access
+    );
+    assert!(plain.access.get("nonce").is_none(), "{}", plain.access);
+
+    let seen = sign_in(&app, "legacy", "openid").await;
+    let session = seen.raw["session_state"].as_str().expect("session_state");
+    assert_eq!(seen.id["sid"], session);
+    assert_eq!(seen.id["nonce"], "n-456");
+    assert_eq!(seen.access["session_state"], session);
+    assert_eq!(seen.access["nonce"], "n-456");
+    assert_eq!(seen.id["session_state"], session);
+    assert_eq!(seen.introspection["session_state"], session);
+    assert_eq!(seen.introspection["nonce"], "n-456");
+    assert!(
+        seen.userinfo.get("session_state").is_none(),
+        "{}",
+        seen.userinfo
+    );
+    assert!(seen.userinfo.get("nonce").is_none(), "{}", seen.userinfo);
+
+    let off = sign_in(&app, "off", "openid").await;
+    assert!(off.access.get("session_state").is_none(), "{}", off.access);
+    assert!(off.access.get("nonce").is_none(), "{}", off.access);
+    assert!(off.id.get("session_state").is_none(), "{}", off.id);
+    assert_eq!(off.id["nonce"], "n-456");
+
+    let refresh = seen.raw["refresh_token"].as_str().unwrap();
+    let again = token_request(
+        &app,
+        "legacy",
+        &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+    )
+    .await;
+    assert_eq!(again.status, 200, "{}", again.text);
+    let refreshed = see(&app, "legacy", again.body).await;
+    assert_eq!(refreshed.access["session_state"], session);
+    assert_eq!(refreshed.access["nonce"], "n-456");
+    assert_eq!(refreshed.introspection["nonce"], "n-456");
+    assert!(refreshed.id.get("nonce").is_none(), "{}", refreshed.id);
+    assert_eq!(refreshed.id["sid"], session);
+    db.cleanup().await;
+}
+
+/// Keycloak `SessionStateMapper` implements UserInfo. With
+/// `userinfo.token.claim` true, or with that key absent while the ID-token
+/// switch is true, UserInfo carries `session_state` (the same id as the
+/// token response). An explicit false leaves it off. `nonce` stays off
+/// UserInfo: that mapper does not implement it.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_state_mapper_writes_userinfo_when_the_switch_is_on() {
+    let (app, db, _) = setup!("kc_ss_userinfo");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let session_mapper = |userinfo: Option<bool>| {
+        let mut config = json!({
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true"
+        });
+        if let Some(on) = userinfo {
+            config["userinfo.token.claim"] = json!(if on { "true" } else { "false" });
+        }
+        mapper("session", "oidc-session-state-mapper", config)
+    };
+    api.web(
+        "shown",
+        json!({ "protocolMappers": [session_mapper(Some(true))] }),
+    )
+    .await;
+    api.web(
+        "followed",
+        json!({ "protocolMappers": [session_mapper(None)] }),
+    )
+    .await;
+    api.web(
+        "hidden",
+        json!({ "protocolMappers": [session_mapper(Some(false))] }),
+    )
+    .await;
+
+    let shown = sign_in(&app, "shown", "openid").await;
+    let session = shown.raw["session_state"].as_str().expect("session_state");
+    assert_eq!(shown.access["session_state"], session);
+    assert_eq!(shown.id["session_state"], session);
+    assert_eq!(shown.introspection["session_state"], session);
+    assert_eq!(shown.userinfo["session_state"], session);
+    assert!(shown.userinfo.get("nonce").is_none(), "{}", shown.userinfo);
+
+    let followed = sign_in(&app, "followed", "openid").await;
+    let followed_session = followed.raw["session_state"]
+        .as_str()
+        .expect("session_state");
+    assert_eq!(followed.userinfo["session_state"], followed_session);
+
+    let hidden = sign_in(&app, "hidden", "openid").await;
+    assert!(
+        hidden.access.get("session_state").is_some(),
+        "{}",
+        hidden.access
+    );
+    assert!(
+        hidden.userinfo.get("session_state").is_none(),
+        "{}",
+        hidden.userinfo
+    );
+    db.cleanup().await;
+}
+
+fn session_note(name: &str, note: &str, claim: &str, json_type: &str) -> Value {
+    mapper(
+        name,
+        "oidc-usersessionmodel-note-mapper",
+        json!({
+            "user.session.note": note, "claim.name": claim, "jsonType.label": json_type,
+            "access.token.claim": "true", "id.token.claim": "true",
+            "userinfo.token.claim": "true", "introspection.token.claim": "true"
+        }),
+    )
+}
+
+/// A user's sign-in records the notes Keycloak keeps of it (`client_id`,
+/// `clientHost`, `clientAddress`, `AUTH_TIME`), and a session-note mapper
+/// puts them on the access token, the ID token, UserInfo and introspection,
+/// including after refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_sign_in_keeps_the_session_notes_a_mapper_asks_for() {
+    let (app, db, _) = setup!("kc_mappers_session_notes");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    api.web("plain", json!({})).await;
+    api.web(
+        "noted",
+        json!({
+            "protocolMappers": [
+                session_note("address", "clientAddress", "clientAddress", "String"),
+                session_note("host", "clientHost", "clientHost", "String"),
+                session_note("caller", "client_id", "caller", "String"),
+                session_note("when", "AUTH_TIME", "when", "long"),
+            ]
+        }),
+    )
+    .await;
+
+    let plain = sign_in(&app, "plain", "openid").await;
+    assert!(
+        plain.access.get("clientAddress").is_none(),
+        "{}",
+        plain.access
+    );
+    assert!(plain.access.get("caller").is_none(), "{}", plain.access);
+
+    let seen = sign_in(&app, "noted", "openid").await;
+    let address = seen.access["clientAddress"]
+        .as_str()
+        .expect("clientAddress");
+    assert!(!address.is_empty(), "{}", seen.access);
+    assert_eq!(seen.access["clientHost"], address);
+    assert_eq!(seen.access["caller"], "noted");
+    assert_eq!(seen.access["when"], seen.access["auth_time"]);
+    for claims in [&seen.id, &seen.userinfo, &seen.introspection] {
+        assert_eq!(claims["clientAddress"], address, "{claims}");
+        assert_eq!(claims["caller"], "noted", "{claims}");
+        assert_eq!(claims["when"], seen.access["auth_time"], "{claims}");
+    }
+
+    let refresh = seen.raw["refresh_token"].as_str().unwrap();
+    let again = token_request(
+        &app,
+        "noted",
+        &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+    )
+    .await;
+    assert_eq!(again.status, 200, "{}", again.text);
+    let refreshed = see(&app, "noted", again.body).await;
+    assert_eq!(refreshed.access["clientAddress"], address);
+    assert_eq!(refreshed.access["caller"], "noted");
+    assert_eq!(refreshed.introspection["caller"], "noted");
+    db.cleanup().await;
+}
+
+fn pairwise_mapper(salt: Option<&str>, sector: Option<&str>) -> Value {
+    let mut config = serde_json::Map::new();
+    if let Some(salt) = salt {
+        config.insert("pairwiseSubAlgorithmSalt".into(), json!(salt));
+    }
+    if let Some(sector) = sector {
+        config.insert("sectorIdentifierUri".into(), json!(sector));
+    }
+    mapper(
+        "pairwise",
+        "oidc-sha256-pairwise-sub-mapper",
+        Value::Object(config),
+    )
+}
+
+/// `oidc-sha256-pairwise-sub-mapper`: the stored salt is the one imported,
+/// a blank salt is generated, and access, ID, UserInfo and introspection use
+/// Keycloak's salted SHA-256 pairwise `sub`. The refresh token keeps the
+/// local user id. Two sectors differ. Several redirect hosts and no sector
+/// URI leave `sub` as the local id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sha256_pairwise_mapper_sets_the_salted_sub() {
+    let (app, db, _) = setup!("kc_mappers_pairwise");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    api.web("plain", json!({})).await;
+    let local = sign_in(&app, "plain", "openid").await.access["sub"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let salt = "salt-0123456789abcdef";
+    let paired = api.web("paired", json!({})).await;
+    let made = api
+        .post(
+            &format!("/clients/{paired}/protocol-mappers/models"),
+            pairwise_mapper(Some(salt), Some("https://app.example.test/sector.json")),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let stored = api
+        .get(&format!(
+            "/clients/{paired}/protocol-mappers/models/{}",
+            id_of(&made)
+        ))
+        .await;
+    assert_eq!(stored["config"]["pairwiseSubAlgorithmSalt"], salt);
+
+    let expected =
+        hekatekey_identity::subject::keycloak_pairwise_sub("app.example.test", &local, salt);
+    assert_ne!(expected, local);
+    let seen = sign_in(&app, "paired", "openid").await;
+    for claims in [&seen.access, &seen.id, &seen.userinfo, &seen.introspection] {
+        assert_eq!(claims["sub"], expected, "{claims}");
+    }
+
+    let refresh = seen.raw["refresh_token"].as_str().unwrap();
+    let wrapped = verify_with_jwks(&app, refresh).await;
+    assert_eq!(wrapped["sub"], local);
+    let again = token_request(
+        &app,
+        "paired",
+        &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+    )
+    .await;
+    assert_eq!(again.status, 200, "{}", again.text);
+    let next_refresh = again.body["refresh_token"].as_str().unwrap().to_string();
+    let refreshed = see(&app, "paired", again.body).await;
+    assert_eq!(refreshed.access["sub"], expected);
+    assert_eq!(refreshed.id["sub"], expected);
+    assert_eq!(refreshed.userinfo["sub"], expected);
+    assert_eq!(refreshed.introspection["sub"], expected);
+    let wrapped_again = verify_with_jwks(&app, &next_refresh).await;
+    assert_eq!(wrapped_again["sub"], local);
+
+    let other = api.web("other", json!({})).await;
+    let other_made = api
+        .post(
+            &format!("/clients/{other}/protocol-mappers/models"),
+            pairwise_mapper(Some(salt), Some("https://other.example.test/sector.json")),
+        )
+        .await;
+    assert_eq!(other_made.status, 201, "{}", other_made.text);
+    let other_expected =
+        hekatekey_identity::subject::keycloak_pairwise_sub("other.example.test", &local, salt);
+    let other_seen = sign_in(&app, "other", "openid").await;
+    assert_eq!(other_seen.access["sub"], other_expected);
+    assert_ne!(other_seen.access["sub"], expected);
+
+    let fresh = api.web("fresh", json!({})).await;
+    let generated = api
+        .post(
+            &format!("/clients/{fresh}/protocol-mappers/models"),
+            pairwise_mapper(None, Some("https://app.example.test/sector.json")),
+        )
+        .await;
+    assert_eq!(generated.status, 201, "{}", generated.text);
+    let generated_salt = api
+        .get(&format!(
+            "/clients/{fresh}/protocol-mappers/models/{}",
+            id_of(&generated)
+        ))
+        .await["config"]["pairwiseSubAlgorithmSalt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        uuid::Uuid::parse_str(&generated_salt).is_ok(),
+        "{generated_salt}"
+    );
+    let fresh_seen = sign_in(&app, "fresh", "openid").await;
+    assert_eq!(
+        fresh_seen.access["sub"],
+        hekatekey_identity::subject::keycloak_pairwise_sub(
+            "app.example.test",
+            &local,
+            &generated_salt
+        )
+    );
+
+    let refused = api
+        .post(
+            &format!("/clients/{fresh}/protocol-mappers/models"),
+            mapper(
+                "bad-sector",
+                "oidc-sha256-pairwise-sub-mapper",
+                json!({
+                    "pairwiseSubAlgorithmSalt": salt,
+                    "sectorIdentifierUri": "not a uri"
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+
+    api.web(
+        "split",
+        json!({
+            "redirectUris": [REDIRECT, "https://other.example.test/cb"],
+            "protocolMappers": [pairwise_mapper(Some(salt), None)]
+        }),
+    )
+    .await;
+    let split = sign_in(&app, "split", "openid").await;
+    assert_eq!(split.access["sub"], local);
+    assert_eq!(split.id["sub"], local);
+    assert_eq!(split.userinfo["sub"], local);
+    db.cleanup().await;
+}
+
+/// `oidc-admin-api-audience-mapper`: the access token and its introspection
+/// gain `{frontend}/admin/realms/{realm}`. The ID token does not, even when
+/// `id.token.claim` is set. With the access switch off, only introspection
+/// gains it. `lightweight.claim` is stored and does not change the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_api_audience_mapper_adds_the_realm_admin_url() {
+    let (app, db, _) = setup!("kc_mappers_admin_aud");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    api.web("plain", json!({})).await;
+    let admin = app.url("/admin/realms/acme");
+    let has = |aud: &Value| audience_of(aud).contains(&admin.as_str());
+
+    let plain = sign_in(&app, "plain", "openid").await;
+    assert!(!has(&plain.access["aud"]), "{}", plain.access);
+    assert!(!has(&plain.id["aud"]), "{}", plain.id);
+    assert!(!has(&plain.introspection["aud"]), "{}", plain.introspection);
+
+    let client = api.web("admin-aud", json!({})).await;
+    let models = format!("/clients/{client}/protocol-mappers/models");
+    let made = api
+        .post(
+            &models,
+            mapper(
+                "admin-api",
+                "oidc-admin-api-audience-mapper",
+                json!({
+                    "access.token.claim": "true",
+                    "introspection.token.claim": "true",
+                    "id.token.claim": "true",
+                    "lightweight.claim": "true"
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let stored = api.get(&format!("{models}/{}", id_of(&made))).await;
+    assert_eq!(stored["protocolMapper"], "oidc-admin-api-audience-mapper");
+    assert_eq!(stored["config"]["lightweight.claim"], "true");
+    let seen = sign_in(&app, "admin-aud", "openid").await;
+    assert!(has(&seen.access["aud"]), "{}", seen.access);
+    assert!(has(&seen.introspection["aud"]), "{}", seen.introspection);
+    assert!(!has(&seen.id["aud"]), "{}", seen.id);
+    assert!(seen.userinfo.get("aud").is_none(), "{}", seen.userinfo);
+    assert_eq!(seen.access["typ"], "Bearer");
+
+    let off = api.web("admin-aud-off", json!({})).await;
+    let off_made = api
+        .post(
+            &format!("/clients/{off}/protocol-mappers/models"),
+            mapper(
+                "admin-api",
+                "oidc-admin-api-audience-mapper",
+                json!({
+                    "access.token.claim": "false",
+                    "introspection.token.claim": "true",
+                    "id.token.claim": "true"
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(off_made.status, 201, "{}", off_made.text);
+    let hidden = sign_in(&app, "admin-aud-off", "openid").await;
+    assert!(!has(&hidden.access["aud"]), "{}", hidden.access);
+    assert!(
+        has(&hidden.introspection["aud"]),
+        "{}",
+        hidden.introspection
+    );
+    assert!(!has(&hidden.id["aud"]), "{}", hidden.id);
+    db.cleanup().await;
+}
+
+/// `gui.order` orders the consent page (a missing or non-numeric order is
+/// 10000). `include.in.openid.provider.metadata` off leaves the scope out
+/// of discovery; a missing flag leaves it in, and `openid` stays first.
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_order_and_metadata_follow_the_client_scope_attributes() {
+    let (app, db, _) = setup!("kc_scope_order");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let scope = |name: &str, order: &str, metadata: Option<&str>| {
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("include.in.token.scope".into(), json!("true"));
+        attributes.insert("display.on.consent.screen".into(), json!("true"));
+        attributes.insert("consent.screen.text".into(), json!(format!("Shown {name}")));
+        attributes.insert("gui.order".into(), json!(order));
+        if let Some(metadata) = metadata {
+            attributes.insert(
+                "include.in.openid.provider.metadata".into(),
+                json!(metadata),
+            );
+        }
+        json!({
+            "name": name,
+            "protocol": "openid-connect",
+            "attributes": attributes,
+        })
+    };
+    // Requested as later, sooner, rest. The page must show 1, then 20,
+    // then the non-numeric order, whatever the request said.
+    api.create("/client-scopes", scope("sooner", "1", Some("false")))
+        .await;
+    api.create("/client-scopes", scope("later", "20", Some("TRUE")))
+        .await;
+    api.create("/client-scopes", scope("rest", "nope", None))
+        .await;
+    api.web(
+        "web",
+        json!({
+            "consentRequired": true,
+            "defaultClientScopes": ["profile"],
+            "optionalClientScopes": ["sooner", "later", "rest"]
+        }),
+    )
+    .await;
+
+    let discovery: Value = reqwest::get(app.url("/realms/acme/.well-known/openid-configuration"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scopes = discovery["scopes_supported"].as_array().unwrap();
+    assert_eq!(scopes[0], "openid", "{scopes:?}");
+    assert!(scopes.contains(&json!("later")), "{scopes:?}");
+    assert!(scopes.contains(&json!("rest")), "{scopes:?}");
+    assert!(scopes.contains(&json!("roles")), "{scopes:?}");
+    assert!(scopes.contains(&json!("profile")), "{scopes:?}");
+    assert!(!scopes.contains(&json!("sooner")), "{scopes:?}");
+
+    let (browser, landing, request) = authorize(&app, "web", "openid later sooner rest").await;
+    let page = landing.page();
+    let at = |text: &str| {
+        page.body
+            .find(text)
+            .unwrap_or_else(|| panic!("{text} missing: {}", page.body))
+    };
+    assert!(at("Shown sooner") < at("Shown later"), "{}", page.body);
+    assert!(at("Shown later") < at("Shown rest"), "{}", page.body);
+
+    let landing = browser.approve(&page).await;
+    let raw = redeem(&app, "web", &landing, &request).await;
+    let seen = see(&app, "web", raw).await;
+    assert_eq!(
+        scope_names(&seen.access),
+        ["later", "openid", "profile", "rest", "sooner"]
+    );
+    db.cleanup().await;
+}
+
+/// `acr.loa.map` on the realm, or on the client when that map is non-empty,
+/// names the issued `acr`. A numeric `acr_values` is that level's name.
+/// With no map the claim stays `urn:hekatekey:acr:1fa` or `2fa`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acr_loa_map_names_the_issued_acr() {
+    let (app, db, _) = setup!("kc_acr_loa");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let client = api.web("web", json!({})).await;
+
+    let plain = sign_in(&app, "web", "openid").await;
+    assert_eq!(plain.id["acr"], "urn:hekatekey:acr:1fa", "{}", plain.id);
+    assert_eq!(plain.access["acr"], "urn:hekatekey:acr:1fa");
+
+    let map = r#"{"silver":1,"gold":2}"#;
+    let updated = api
+        .put("", json!({ "attributes": { "acr.loa.map": map } }))
+        .await;
+    assert_eq!(updated.status, 204, "{}", updated.text);
+    let stored = api.get("").await;
+    assert_eq!(stored["attributes"]["acr.loa.map"], map);
+
+    let mapped = sign_in(&app, "web", "openid").await;
+    assert_eq!(mapped.id["acr"], "silver", "{}", mapped.id);
+    assert_eq!(mapped.access["acr"], "silver", "{}", mapped.access);
+    assert_eq!(mapped.introspection["acr"], "silver");
+
+    let numeric = sign_in_with(&app, "web", "openid", ("acr_values", "1")).await;
+    assert_eq!(numeric.id["acr"], "1", "{}", numeric.id);
+    assert_eq!(numeric.access["acr"], "1");
+
+    let essential = sign_in_with(
+        &app,
+        "web",
+        "openid",
+        (
+            "claims",
+            r#"{"id_token":{"acr":{"essential":true,"values":["silver"]}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(essential.id["acr"], "silver", "{}", essential.id);
+
+    let replaced = api
+        .put(
+            &format!("/clients/{client}"),
+            json!({ "attributes": { "acr.loa.map": r#"{"bronze":1}"# } }),
+        )
+        .await;
+    assert_eq!(replaced.status, 204, "{}", replaced.text);
+    let client_map = sign_in(&app, "web", "openid").await;
+    assert_eq!(client_map.id["acr"], "bronze", "{}", client_map.id);
+    assert_eq!(client_map.access["acr"], "bronze");
+
+    let rejected = api
+        .put(
+            &format!("/clients/{client}"),
+            json!({ "attributes": { "acr.loa.map": "not-json" } }),
+        )
+        .await;
+    assert_eq!(rejected.status, 400, "{}", rejected.text);
+    let cleared = api
+        .put(
+            &format!("/clients/{client}"),
+            json!({ "attributes": { "acr.loa.map": "" } }),
+        )
+        .await;
+    assert_eq!(cleared.status, 204, "{}", cleared.text);
+    let fallback = sign_in(&app, "web", "openid").await;
+    assert_eq!(fallback.id["acr"], "silver", "{}", fallback.id);
+    db.cleanup().await;
+}
+
+/// Leave `access.token.claim` false. `introspection` is written only when
+/// `Some`; an absent key is what the two older mappers treat as on.
+async fn set_output_switches(api: &Api<'_>, scope: &str, kind: &str, introspection: Option<&str>) {
+    let scope_id = api.scope_id(scope).await;
+    let path = format!("/client-scopes/{scope_id}/protocol-mappers/models");
+    let models = api.get(&path).await;
+    let found = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["protocolMapper"] == kind)
+        .unwrap_or_else(|| panic!("{kind} on {scope}"));
+    let id = found["id"].as_str().unwrap();
+    let name = found["name"].as_str().unwrap();
+    let mut config = json!({ "access.token.claim": "false" });
+    if let Some(value) = introspection {
+        config["introspection.token.claim"] = json!(value);
+    }
+    let updated = api
+        .put(
+            &format!("{path}/{id}"),
+            json!({
+                "name": name,
+                "protocol": "openid-connect",
+                "protocolMapper": kind,
+                "config": config
+            }),
+        )
+        .await;
+    assert_eq!(updated.status, 204, "{kind}: {}", updated.text);
+}
+
+/// `access.tokenResponse.claim` is exactly `true`: the claim is a field of
+/// the token endpoint JSON, not of the access token (`HardcodedClaim`).
+#[tokio::test(flavor = "multi_thread")]
+async fn hardcoded_claim_reaches_the_token_response_when_the_switch_is_on() {
+    let (app, db, _) = setup!("kc_tok_resp");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let claim = json!({
+        "claim.name": "department",
+        "claim.value": "eng",
+        "jsonType.label": "String",
+        "access.token.claim": "false",
+        "id.token.claim": "false",
+        "userinfo.token.claim": "false",
+        "introspection.token.claim": "false",
+        "access.tokenResponse.claim": "true"
+    });
+    let client = api
+        .web(
+            "web",
+            json!({
+                "protocolMappers": [mapper(
+                    "department",
+                    "oidc-hardcoded-claim-mapper",
+                    claim
+                )]
+            }),
+        )
+        .await;
+    let seen = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        seen.raw["department"], "eng",
+        "the token response drops the hardcoded claim: {}",
+        seen.raw
+    );
+    assert!(seen.access.get("department").is_none(), "{}", seen.access);
+    assert!(seen.id.get("department").is_none(), "{}", seen.id);
+    assert!(
+        seen.userinfo.get("department").is_none(),
+        "{}",
+        seen.userinfo
+    );
+    assert!(
+        seen.introspection.get("department").is_none(),
+        "{}",
+        seen.introspection
+    );
+    assert!(seen.raw["access_token"].as_str().is_some());
+    assert_eq!(seen.raw["token_type"], "Bearer");
+
+    let models = format!("/clients/{client}/protocol-mappers/models");
+    let stored = api.get(&models).await;
+    let found = stored
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["name"] == "department")
+        .expect("department");
+    let id = found["id"].as_str().unwrap();
+    let mut off = found.clone();
+    off["config"]["access.tokenResponse.claim"] = json!("false");
+    let updated = api.put(&format!("{models}/{id}"), off).await;
+    assert_eq!(updated.status, 204, "{}", updated.text);
+    let again = sign_in(&app, "web", "openid").await;
+    assert!(
+        again.raw.get("department").is_none(),
+        "an explicit false still writes it: {}",
+        again.raw
+    );
+    db.cleanup().await;
+}
+
+/// A role whose client is disabled is left out of `resource_access` and of
+/// the audience `oidc-audience-resolve-mapper` adds
+/// (`RoleResolveUtil.addToToken`). A realm role stays. Turning the client
+/// back on puts the client role and that audience back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_clients_role_leaves_the_token() {
+    let (app, db, _) = setup!("kc_dis_role");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({})).await;
+    let other = api.web("api", json!({})).await;
+    api.create(
+        &format!("/clients/{other}/roles"),
+        json!({ "name": "call" }),
+    )
+    .await;
+    let call = api.get(&format!("/clients/{other}/roles/call")).await;
+    let mapped = api
+        .post(
+            &format!("/users/{user}/role-mappings/clients/{other}"),
+            json!([call]),
+        )
+        .await;
+    assert_eq!(mapped.status, 204, "{}", mapped.text);
+    api.create("/roles", json!({ "name": "reader" })).await;
+    let reader = api.get("/roles/reader").await;
+    let realm = api
+        .post(
+            &format!("/users/{user}/role-mappings/realm"),
+            json!([reader]),
+        )
+        .await;
+    assert_eq!(realm.status, 204, "{}", realm.text);
+    api.web("web", json!({})).await;
+
+    let on = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        on.access["resource_access"]["api"]["roles"],
+        json!(["call"]),
+        "an enabled client role is in the token: {}",
+        on.access
+    );
+    assert!(
+        audience_of(&on.access["aud"]).contains(&"api"),
+        "an enabled client is a resolved audience: {}",
+        on.access["aud"]
+    );
+    assert!(
+        strings(&on.access["realm_access"]["roles"]).contains(&"reader"),
+        "the realm role is in the token: {}",
+        on.access
+    );
+
+    let off = api
+        .put(&format!("/clients/{other}"), json!({ "enabled": false }))
+        .await;
+    assert_eq!(off.status, 204, "{}", off.text);
+    let hidden = sign_in(&app, "web", "openid").await;
+    assert!(
+        hidden.access["resource_access"].get("api").is_none(),
+        "a disabled client role stays in the token: {}",
+        hidden.access
+    );
+    assert!(
+        !audience_of(&hidden.access["aud"]).contains(&"api"),
+        "a disabled client stays a resolved audience: {}",
+        hidden.access["aud"]
+    );
+    assert!(
+        strings(&hidden.access["realm_access"]["roles"]).contains(&"reader"),
+        "the realm role stays: {}",
+        hidden.access
+    );
+
+    let back = api
+        .put(&format!("/clients/{other}"), json!({ "enabled": true }))
+        .await;
+    assert_eq!(back.status, 204, "{}", back.text);
+    let again = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        again.access["resource_access"]["api"]["roles"],
+        json!(["call"]),
+        "the client role returns: {}",
+        again.access
+    );
+    assert!(
+        audience_of(&again.access["aud"]).contains(&"api"),
+        "the resolved audience returns: {}",
+        again.access["aud"]
+    );
+    db.cleanup().await;
+}
+
+/// `AudienceResolveProtocolMapper` and `AllowedWebOriginsProtocolMapper`
+/// include the claim in introspection when `introspection.token.claim` is
+/// absent, even if `access.token.claim` is false. An explicit false leaves
+/// both off. The access token stays off in either case.
+#[tokio::test(flavor = "multi_thread")]
+async fn audience_resolve_and_allowed_origins_stay_on_introspection_when_the_key_is_absent() {
+    let (app, db, _) = setup!("kc_aud_intro");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({})).await;
+    let other = api.web("api", json!({})).await;
+    api.create(
+        &format!("/clients/{other}/roles"),
+        json!({ "name": "call" }),
+    )
+    .await;
+    let call = api.get(&format!("/clients/{other}/roles/call")).await;
+    let mapped = api
+        .post(
+            &format!("/users/{user}/role-mappings/clients/{other}"),
+            json!([call]),
+        )
+        .await;
+    assert_eq!(mapped.status, 204, "{}", mapped.text);
+    api.web("web", json!({ "webOrigins": ["https://app.example.test"] }))
+        .await;
+
+    set_output_switches(&api, "roles", "oidc-audience-resolve-mapper", None).await;
+    set_output_switches(&api, "web-origins", "oidc-allowed-origins-mapper", None).await;
+
+    let seen = sign_in(&app, "web", "openid").await;
+    assert!(
+        !audience_of(&seen.access["aud"]).contains(&"api"),
+        "access token keeps the resolved audience: {}",
+        seen.access["aud"]
+    );
+    assert!(
+        seen.access.get("allowed-origins").is_none(),
+        "access token keeps allowed-origins: {}",
+        seen.access
+    );
+    assert!(
+        audience_of(&seen.introspection["aud"]).contains(&"api"),
+        "introspection drops the resolved audience when the key is absent: {}",
+        seen.introspection["aud"]
+    );
+    assert_eq!(
+        seen.introspection["allowed-origins"],
+        json!(["https://app.example.test"]),
+        "introspection drops allowed-origins when the key is absent: {}",
+        seen.introspection
+    );
+
+    set_output_switches(&api, "roles", "oidc-audience-resolve-mapper", Some("false")).await;
+    set_output_switches(
+        &api,
+        "web-origins",
+        "oidc-allowed-origins-mapper",
+        Some("false"),
+    )
+    .await;
+    let hidden = sign_in(&app, "web", "openid").await;
+    assert!(
+        !audience_of(&hidden.introspection["aud"]).contains(&"api"),
+        "an explicit false still writes the audience: {}",
+        hidden.introspection["aud"]
+    );
+    assert!(
+        hidden.introspection.get("allowed-origins").is_none(),
+        "an explicit false still writes allowed-origins: {}",
+        hidden.introspection
+    );
     db.cleanup().await;
 }

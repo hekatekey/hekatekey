@@ -11,7 +11,7 @@
 //! with it ([`super::contents`]); later it is managed through its own
 //! endpoints, as in Keycloak's `RealmAdminResource.updateRealm`.
 
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,6 +28,7 @@ use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
 use hekatekey_identity::storage::SettingsScope;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -119,7 +120,7 @@ struct Lifetime {
     in_force: fn(&EffectiveSettings) -> i64,
 }
 
-const LIFETIMES: [Lifetime; 6] = [
+const LIFETIMES: [Lifetime; 7] = [
     Lifetime {
         field: "accessCodeLifespan",
         range: (10, 600),
@@ -131,6 +132,12 @@ const LIFETIMES: [Lifetime; 6] = [
         range: (60, 3600),
         own: |own| &mut own.interaction_ttl_seconds,
         in_force: |settings| settings.oauth.interaction_ttl.num_seconds(),
+    },
+    Lifetime {
+        field: "accessCodeLifespanUserAction",
+        range: (60, 3600),
+        own: |own| &mut own.user_action_ttl_seconds,
+        in_force: |settings| settings.oauth.user_action_ttl.num_seconds(),
     },
     Lifetime {
         field: "oauth2DeviceCodeLifespan",
@@ -376,8 +383,8 @@ fn pages(realm: &mut Value, settings: &EffectiveSettings) {
 /// Set the per-organization settings `body` changes: the lifetimes (see
 /// [`set_lifetimes`]), the password rules and brute-force settings (see
 /// [`set_policies`]), the headers and languages of pages (see
-/// [`set_pages`]), `defaultSignatureAlgorithm` (`ML-DSA-65`,
-/// `ML-DSA-87`, `ES256`, `RS256` or `PS256`) and the sign-in switches (see
+/// [`set_pages`]), `defaultSignatureAlgorithm` (`ML-DSA-65` or
+/// `ML-DSA-87`) and the sign-in switches (see
 /// [`sign_in_switches`]). Changing settings is a platform operator's act, as
 /// at `PUT /admin/organizations/{id}/settings`.
 async fn apply_settings(
@@ -508,6 +515,20 @@ fn changed_settings(
         in_force.edit_username_allowed,
     ) {
         settings.edit_username_allowed = Some(edit);
+    }
+    if let Some(flows_val) = body.get("authenticationFlows") {
+        if let Ok(flows) = serde_json::from_value::<
+            Vec<hekatekey_identity::keycloak_import::FlowExport>,
+        >(flows_val.clone())
+        {
+            let refs = hekatekey_identity::keycloak_import::amr_references(
+                &flows,
+                body.get("authenticatorConfig"),
+            );
+            if !refs.is_empty() {
+                settings.amr_references = Some(refs);
+            }
+        }
     }
     if settings != *before {
         if !admin.operator {
@@ -704,10 +725,34 @@ async fn master_representation(state: &HekatekeyState) -> KcResult<Value> {
     Ok(realm)
 }
 
+/// Keycloak's `ModelToRepresentation.toBriefRepresentation`: `id`, `realm`,
+/// `displayName`, `displayNameHtml` and `enabled`. A null field is left out.
+fn brief_realm(full: &Value) -> Value {
+    let mut brief = Map::new();
+    if let Some(object) = full.as_object() {
+        for key in ["id", "realm", "displayName", "displayNameHtml", "enabled"] {
+            if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
+                brief.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(brief)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RealmListQuery {
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    brief_representation: Option<bool>,
+}
+
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    Query(query): Query<RealmListQuery>,
 ) -> KcResult<Json<Value>> {
+    // Keycloak defaults `briefRepresentation` to false.
+    let brief = query.brief_representation.unwrap_or(false);
     let rows = state
         .keycloak()
         .realms()
@@ -715,15 +760,23 @@ pub(super) async fn list(
         .map_err(db("listing realms"))?;
     let mut realms = Vec::new();
     if admin.operator {
-        realms.push(master_representation(&state).await?);
+        let master = master_representation(&state).await?;
+        realms.push(if brief { brief_realm(&master) } else { master });
     }
     for org in rows
         .into_iter()
         .filter(|org| org.org_id != MASTER_ORG_ID && admin.lists(org.org_id))
     {
         realms.push(if admin.sees_realm() {
-            representation(&state, &org).await?
+            let full = representation(&state, &org).await?;
+            if brief {
+                brief_realm(&full)
+            } else {
+                full
+            }
         } else {
+            // An administrator who cannot view the realm gets the name only,
+            // whether or not the brief form was asked for.
             json!({ "realm": realm_name(org.org_id, org.slug) })
         });
     }
@@ -822,6 +875,16 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
             ));
         }
     }
+    let attributes = body.get("attributes").and_then(Value::as_object);
+    if let Err(reason) = keycloak_realm::short_verification_uri(attributes) {
+        return Err(KcError::bad_request(reason));
+    }
+    if let Err(reason) = keycloak_realm::frontend_url(attributes) {
+        return Err(KcError::bad_request(reason));
+    }
+    if let Err(reason) = keycloak_realm::reset_credentials_lifespan(attributes) {
+        return Err(KcError::bad_request(reason));
+    }
     match keycloak_realm::realm_refused(body) {
         Some(reason) => Err(KcError::bad_request(reason)),
         None => Ok(()),
@@ -858,8 +921,21 @@ pub(super) async fn create(
     if !admin.operator {
         return Err(KcError::forbidden());
     }
-    let body = typed(Kind::Realm, whole_realm(&state, request).await?)?;
+    let mut body = typed(Kind::Realm, whole_realm(&state, request).await?)?;
     check_fields(&body)?;
+    // Keycloak writes RS256 on every export. A representation that also
+    // carries clients or users is that export: RS256 is not a request to
+    // sign with RSA, so the new realm keeps the deployment algorithm.
+    // A body that only names RS256 is still refused below. ES256, PS256 and
+    // any other name are refused. An update that names RS256 is refused.
+    let stock_rs256 = (body.get("clients").is_some() || body.get("users").is_some())
+        && body
+            .get(SIGNING_ALGORITHM)
+            .and_then(Value::as_str)
+            .is_some_and(|alg| alg.trim() == "RS256");
+    if stock_rs256 {
+        body.remove(SIGNING_ALGORITHM);
+    }
     let name = body
         .get("realm")
         .and_then(Value::as_str)
@@ -1105,6 +1181,23 @@ pub(super) async fn update(
     // settings are.
     if mail.is_some() && !admin.operator {
         return Err(KcError::forbidden());
+    }
+    // Realm URL overrides redirect browser and device flows; only platform
+    // operators may set or change them.
+    if !admin.operator && body.contains_key("attributes") {
+        let before_attrs = before.get("attributes").and_then(Value::as_object);
+        let next_attrs = body.get("attributes").and_then(Value::as_object);
+        let frontend_changed = keycloak_realm::frontend_url(before_attrs).ok().flatten()
+            != keycloak_realm::frontend_url(next_attrs).ok().flatten();
+        let device_uri_changed = keycloak_realm::short_verification_uri(before_attrs)
+            .ok()
+            .flatten()
+            != keycloak_realm::short_verification_uri(next_attrs)
+                .ok()
+                .flatten();
+        if frontend_changed || device_uri_changed {
+            return Err(KcError::forbidden());
+        }
     }
     let told = mail.as_ref().map(mail::Change::told).unwrap_or_default();
     // What can fail comes before anything is changed.

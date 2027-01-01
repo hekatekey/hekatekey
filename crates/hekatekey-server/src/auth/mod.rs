@@ -468,10 +468,15 @@ async fn resolve_principal(
         .map(|resolved| Some(Resolved::from_token(resolved, realm)));
     }
     if let Some(token) = bearer_token(headers) {
-        // Registration access tokens (RFC 7592) and initial access tokens
-        // (RFC 7591) are checked by the registration routes themselves;
-        // they authenticate no principal here.
-        if token.starts_with("wsr_") || token.starts_with("wsi_") {
+        // Registration access tokens (RFC 7592), initial access tokens
+        // (RFC 7591), and Keycloak UMA 2.0 Bearer `uma-ticket` requests to the
+        // realm token endpoint are checked by their own routes; they
+        // authenticate no principal here (realm tokens without an audience
+        // mapper omit `aud`).
+        if token.starts_with("wsr_")
+            || token.starts_with("wsi_")
+            || (path == "/oauth/token" && crate::keycloak::current().is_some())
+        {
             return Ok(None);
         }
         if hekatekey_identity::token::looks_like_jwt(token) {

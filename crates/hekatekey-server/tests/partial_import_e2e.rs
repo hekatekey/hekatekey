@@ -558,7 +558,11 @@ fn comparable(value: &Value) -> Value {
             let kept = members.iter().filter(|(name, _)| {
                 !matches!(
                     name.as_str(),
-                    "id" | "internalId" | "containerId" | "createdTimestamp" | "clientSecret"
+                    "id" | "internalId"
+                        | "containerId"
+                        | "createdTimestamp"
+                        | "clientSecret"
+                        | "client.secret.creation.time"
                 )
             });
             let kept: Map<String, Value> = kept

@@ -1,5 +1,6 @@
 //! A storage port that fails when the test says so.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -74,4 +75,5 @@ failing!(SessionStore {
     fn revoke_all_sessions_for_user(user_id: Uuid) -> u64;
     fn end_sign_ins(user_id: Uuid, org_id: Option<Uuid>) -> SignInsEnded;
     fn list_active_sessions_for_user(user_id: Uuid) -> Vec<Session>;
+    fn set_session_notes(session_id: Uuid, notes: &BTreeMap<String, String>) -> ();
 });

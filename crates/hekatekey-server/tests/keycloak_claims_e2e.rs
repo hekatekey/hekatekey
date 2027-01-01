@@ -140,9 +140,18 @@ async fn an_imported_realm_issues_keycloaks_claims() {
         "the Keycloak username"
     );
     assert_eq!(at["azp"], "acme-web", "azp is the Keycloak clientId");
-    let aud = at["aud"].as_array().expect("aud is a list");
-    assert!(aud.contains(&json!("acme-web")), "{aud:?}");
-    assert!(aud.contains(&json!("account")), "{aud:?}");
+    let aud = match &at["aud"] {
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        Value::Null => Vec::new(),
+        other => panic!("aud: {other}"),
+    };
+    assert!(
+        aud.contains(&"account") && aud.contains(&"realm-management"),
+        "{aud:?}"
+    );
+    assert!(!aud.contains(&"acme-web"), "{aud:?}");
+    assert!(!aud.iter().any(|name| name.contains("/realms/")), "{aud:?}");
     assert_eq!(
         at["allowed-origins"],
         json!(["https://app.acme.example.test", SPA]),

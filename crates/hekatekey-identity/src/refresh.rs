@@ -54,6 +54,8 @@
 //! globally unique. That lookup is the one unscoped read here; everything a
 //! token grants comes from its family's `org_id`, never from the request.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -153,10 +155,28 @@ pub struct GrantContext {
     /// access token of the family carries.
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
+    /// Client scopes a token exchange limited this family to. Absent on a
+    /// sign-in, so a refresh still applies the client's default scopes.
+    /// Present on a family started by token exchange: a refresh applies
+    /// these and no other client scope.
+    #[serde(default)]
+    pub issued: Option<Vec<String>>,
     /// The agent the user delegated this grant to (a CIBA request an agent
     /// made): its access tokens name the agent in `act` and `agent_id`.
     #[serde(default)]
     pub agent_id: Option<Uuid>,
+    /// Notes of the sign-in that protocol mappers read (`client_id`,
+    /// `clientHost`, `clientAddress`). Empty when the grant recorded none.
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
+    /// Whether this family was started by a downscoped token exchange, so
+    /// refreshed access tokens preserve the `downscoped` restriction.
+    #[serde(default)]
+    pub downscoped: bool,
+    /// Upper bound on the member role this family may exercise (set by token
+    /// exchange so refreshing cannot exceed the exchanged token's role).
+    #[serde(default)]
+    pub role_ceiling: Option<crate::role::Role>,
 }
 
 /// One sign-in's chain of refresh tokens.

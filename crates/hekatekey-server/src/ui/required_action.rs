@@ -65,6 +65,7 @@ use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
 use crate::ui::email_code::{self, Unverified};
+use crate::ui::i18n::Locale;
 use crate::ui::templates::Page;
 use crate::ApiError;
 
@@ -316,6 +317,41 @@ async fn at_action(
     Ok((at, cookies))
 }
 
+/// Keycloak `ClientSessionCode.isActionActive(USER)`: the required action
+/// ends `accessCodeLifespanUserAction` seconds after the sign-in started.
+/// The login interaction can still be open. One that would last longer than
+/// that interaction ends with it, because the interaction is already gone.
+async fn user_action_open(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    at: &At,
+) -> Result<(), Response> {
+    let settings = match state.org_settings(at.org_id).await {
+        Ok(settings) => settings,
+        Err(error) => return Err(error.into_response()),
+    };
+    let until = at.interaction.created_at + settings.oauth.user_action_ttl;
+    if Utc::now() < until {
+        return Ok(());
+    }
+    let locale = at
+        .interaction
+        .state
+        .locale
+        .as_deref()
+        .and_then(Locale::from_tag)
+        .unwrap_or_else(|| crate::ui::render::locale_for(headers, &[], None));
+    Err(crate::ui::render::error_page(
+        state,
+        headers,
+        Some(at.org_id),
+        locale,
+        "invalid_request",
+        "error.interaction_expired",
+    )
+    .await)
+}
+
 /// The page is shown: who came with a session may take their time at it.
 async fn opened(state: &HekatekeyState, at: &mut At) -> Result<(), ApiError> {
     let opened = at.reused_session().map(|session| (at.action, session));
@@ -433,6 +469,9 @@ pub async fn action_page(
         }
         Err(e) => return e.into_response(),
         Ok(false) => {}
+    }
+    if let Err(response) = user_action_open(&state, &headers, &at).await {
+        return interaction::with_cookies(response, cookies);
     }
     if let Err(e) = opened(&state, &mut at).await {
         return e.into_response();
@@ -700,6 +739,9 @@ pub async fn action_submit(
         }
         Err(e) => return e.into_response(),
         Ok(false) => {}
+    }
+    if let Err(response) = user_action_open(&state, &headers, &at).await {
+        return interaction::with_cookies(response, cookies);
     }
     let (action, user_id, org_id) = (at.action, at.user_id, at.org_id);
     // A form of another action, sent twice or from an earlier page, says
@@ -1054,6 +1096,7 @@ async fn second_factor_added(
             federated_org: None,
             evidence: Some(renewed),
             primary_otp_channel: None,
+            execution_times: std::collections::BTreeMap::new(),
         });
     }
     interaction::save(state, interaction).await?;

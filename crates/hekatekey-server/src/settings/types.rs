@@ -174,15 +174,12 @@ pub struct TokenSettingsDocument {
     /// A refresh family's hard limit (at least the idle timeout, at most
     /// 365 days).
     pub refresh_absolute_lifetime_seconds: i64,
-    /// `ML-DSA-65` (default), `ML-DSA-87`, `ES256`, `RS256` or `PS256`:
-    /// the algorithm access tokens are signed with.
+    /// `ML-DSA-65` (default) or `ML-DSA-87`: the algorithm access tokens
+    /// are signed with.
     pub signing_algorithm: String,
-    /// `ML-DSA-65` (default), `ML-DSA-87`, `ES256`, `RS256` or `PS256`:
-    /// the algorithm of ID tokens, JARM responses, logout tokens and JWT
-    /// introspection responses for clients that registered none. A client
-    /// can still register its own (`id_token_signed_response_alg` and
-    /// friends), e.g. `ES256` when its library cannot verify ML-DSA. FAPI
-    /// 2.0 clients always get PS256 or ES256.
+    /// `ML-DSA-65` (default) or `ML-DSA-87`: the algorithm of ID tokens,
+    /// JARM responses, logout tokens and JWT introspection responses for
+    /// clients that registered none.
     pub response_signing_algorithm: String,
     /// Require post-quantum JWS signature algorithms (`ML-DSA-65`, `ML-DSA-87`)
     /// across token signing, client registration, inbound JWS verification
@@ -496,6 +493,10 @@ pub struct OrganizationSettings {
     /// How long a sign-in at a client of this organization may take (60 to
     /// 3600 seconds).
     pub interaction_ttl_seconds: Option<i64>,
+    /// How long a required action stays open after that sign-in started
+    /// (60 to 3600 seconds). Keycloak's `accessCodeLifespanUserAction`.
+    /// Absent: five minutes. A longer value does not outlive the sign-in.
+    pub user_action_ttl_seconds: Option<i64>,
     /// How long a device code is good (60 to 3600 seconds).
     pub device_code_ttl_seconds: Option<i64>,
     /// How often a device may ask for its tokens (1 to 60 seconds).
@@ -539,17 +540,17 @@ pub struct OrganizationSettings {
     /// docs/configuration.md).
     #[schema(value_type = Option<Object>)]
     pub languages: Option<hekatekey_identity::languages::Languages>,
-    /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
-    /// algorithm access tokens of this organization are signed with. Also
-    /// becomes this organization's default for signed responses unless
-    /// `responseSigningAlgorithm` is set.
+    /// `ML-DSA-65` or `ML-DSA-87`: the algorithm access tokens of this
+    /// organization are signed with. Also becomes this organization's
+    /// default for signed responses unless `responseSigningAlgorithm` is set.
+    /// A stored classical name is ignored.
     pub signing_algorithm: Option<String>,
-    /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
-    /// algorithm ID tokens, JARM responses, back-channel logout tokens and
-    /// JWT introspection responses for clients of this organization that
-    /// registered none are signed with. Absent/`null` follows this
-    /// organization's `signingAlgorithm` when set, otherwise the global
-    /// `tokens.responseSigningAlgorithm`.
+    /// `ML-DSA-65` or `ML-DSA-87`: the algorithm ID tokens, JARM responses,
+    /// back-channel logout tokens and JWT introspection responses for
+    /// clients of this organization that registered none are signed with.
+    /// Absent/`null` follows this organization's `signingAlgorithm` when
+    /// set, otherwise the global `tokens.responseSigningAlgorithm`. A stored
+    /// classical name is ignored.
     pub response_signing_algorithm: Option<String>,
     /// This organization's look, laid over the global theme field by field.
     pub theme: Option<ThemeSettings>,
@@ -606,4 +607,13 @@ pub struct OrganizationSettings {
     /// Whether a member may change their own user name through self-service
     /// profile endpoints (default `false`; Keycloak's `editUsernameAllowed`).
     pub edit_username_allowed: Option<bool>,
+    /// Authenticator AMR references imported from a realm file
+    /// (`default.reference.value` and `default.reference.maxAge` on
+    /// `auth-username-password-form` and `auth-otp-form`). Absent, or an
+    /// empty list, leaves the session's own `amr`. A non-empty list
+    /// replaces `amr` on access and ID tokens while each reference is still
+    /// inside its max age.
+    #[schema(value_type = Option<Vec<Object>>)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amr_references: Option<Vec<hekatekey_identity::keycloak_import::AmrReference>>,
 }

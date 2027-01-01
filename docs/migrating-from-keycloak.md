@@ -72,7 +72,7 @@ errors, nothing was written), `1` any other failure.
 | Realm (`realm`, `displayName`) | Organization: slug = realm name, name = display name (or realm name). |
 | `accessTokenLifespan` | Organization `accessTokenTtlSeconds` (clamped to 60 to 3600 s, reported; never longer than the deployment's). |
 | `ssoSession*`, `clientSession*`, `offlineSession*`, `clientOfflineSession*`, `rememberMe` | Organization [`sessions`](configuration.md#session-lifetimes-of-an-organization), the same seconds. One equal to the deployment's follows the deployment. |
-| `accessCodeLifespan`, `accessCodeLifespanLogin`, `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval`, `actionTokenGeneratedBy*Lifespan` | The organization settings of the same purpose, brought into their range (reported). |
+| `accessCodeLifespan`, `accessCodeLifespanLogin`, `accessCodeLifespanUserAction`, `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval`, `actionTokenGeneratedBy*Lifespan` | The organization settings of the same purpose, brought into their range (reported). |
 | Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes; one that is out of range is reported and left out, the others are kept. |
 | `bruteForceProtected` and its settings, `permanentLockout` | The organization's `bruteForce`, the same rule. Not protected in Keycloak: the deployment's `lockout` stays on, and the report says so. |
 | `passwordPolicy` | The organization's `passwordPolicy`, for the next password set. Rules without effect are reported. |
@@ -268,12 +268,13 @@ import rows of the
 - Keycloak's built-in clients (`account`, `account-console`, `admin-cli`,
   `broker`, `realm-management`, `security-admin-console`). Every realm has its
   own `realm-management`, so roles mapped from it are kept.
-- Bearer-only clients (register the API as a resource server),
-  `client-secret-jwt` and `client-x509` clients (register them
-  in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
-  Keycloak's X.509 subject is a regular expression), clients left with no OAuth
-  2.1 grant or no exact redirect URI, and clients the registration policy
-  refuses.
+- Bearer-only clients (register the API as a resource server) and
+  `client-x509` clients (register them in Hekatekey: Keycloak's X.509 subject
+  is a regular expression). A `client-secret-jwt` client is imported when the
+  command has the unseal passphrase; without it the client is left out, because
+  a hash alone cannot check the assertion. Clients left with no OAuth 2.1 grant
+  or no exact redirect URI, and clients the registration policy refuses, are
+  also skipped.
 - A second user with an email already used in the realm, and a user whose
   username is the email of another account.
 - A user whose username a member already has whom no import wrote, unless the

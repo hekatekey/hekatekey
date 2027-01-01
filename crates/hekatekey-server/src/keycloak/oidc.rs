@@ -18,8 +18,9 @@
 //!
 //! And `GET /realms/{realm}` answers Keycloak's realm public information;
 //! keycloak-js's third-party-cookie check and login status iframe are
-//! Keycloak's (see [`super::login_status`]), and its `register()` starts the
-//! realm's hosted self-registration flow with `prompt=create`.
+//! Keycloak's (see [`super::login_status`]), its `register()` starts the
+//! realm's hosted self-registration flow with `prompt=create`, and
+//! `forgot-credentials` redirects to the password reset page.
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -299,7 +300,7 @@ async fn serve(
         }
         if matches!(
             tail.as_str(),
-            LOGIN_STATUS_IFRAME | LOGIN_STATUS_INIT | LOGIN_STATUS_SESSION
+            LOGIN_STATUS_IFRAME | LOGIN_STATUS_INIT | LOGIN_STATUS_SESSION | FORGOT_CREDENTIALS
         ) {
             if !matches!(*request.method(), Method::GET | Method::HEAD) {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -309,10 +310,14 @@ async fn serve(
             return match tail.as_str() {
                 LOGIN_STATUS_IFRAME => super::login_status::iframe(query),
                 LOGIN_STATUS_INIT => login_status_init(&state, &realm, &issuer, query).await,
-                _ => {
+                LOGIN_STATUS_SESSION => {
                     let sid = query_param(query, "sid");
                     super::login_status::session_of(&state, realm.org_id, sid.as_deref()).await
                 }
+                FORGOT_CREDENTIALS => {
+                    forgot_credentials(&state, &realm, &issuer, &parts.headers).await
+                }
+                _ => unreachable!("the path was one of the constants above"),
             };
         }
         if let Some(rest) = tail.strip_prefix("/broker/") {
@@ -358,6 +363,7 @@ const LOGIN_STATUS_IFRAME: &str = "/protocol/openid-connect/login-status-iframe.
 const LOGIN_STATUS_INIT: &str = "/protocol/openid-connect/login-status-iframe.html/init";
 const LOGIN_STATUS_SESSION: &str = "/protocol/openid-connect/login-status-iframe.html/session";
 const REGISTRATIONS: &str = "/protocol/openid-connect/registrations";
+const FORGOT_CREDENTIALS: &str = "/protocol/openid-connect/forgot-credentials";
 
 /// The value of query parameter `name` in `query`.
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {
@@ -395,6 +401,49 @@ async fn login_status_init(
 // keycloak-js's `register()` starts the same validated authorization flow
 // with `prompt=create`; the flow checks `registrationAllowed` before serving
 // the registration form.
+
+/// Keycloak's forgot-credentials (`OIDCLoginProtocolService.java:168`,
+/// `AuthorizationEndpoint.forgotCredentials`). Reset off is a 400 before
+/// the query is read. Reset on redirects to the native reset page.
+async fn forgot_credentials(
+    state: &HekatekeyState,
+    realm: &Realm,
+    issuer: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let allowed = match state.org_settings(realm.org_id).await {
+        Ok(settings) => settings.reset_password_allowed,
+        Err(error) => return error.into_response(),
+    };
+    if !allowed {
+        let locale = crate::ui::render::locale_for(headers, &[], None);
+        return crate::ui::render::error_page(
+            state,
+            headers,
+            Some(realm.org_id),
+            locale,
+            "invalid_request",
+            "error.reset_not_allowed",
+        )
+        .await;
+    }
+    let prefix = issuer_path(issuer);
+    let location = if prefix.is_empty() {
+        format!("/realms/{}/login/reset-password", realm.name)
+    } else {
+        format!("{prefix}/login/reset-password")
+    };
+    (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
+}
+
+/// The path of `issuer` (`/realms/acme` for `https://id.example/realms/acme`).
+fn issuer_path(issuer: &str) -> &str {
+    let rest = issuer.split_once("://").map_or(issuer, |(_, rest)| rest);
+    match rest.find('/') {
+        Some(start) => rest[start..].trim_end_matches('/'),
+        None => "",
+    }
+}
 
 /// Serve `request` with Hekatekey's `route`.
 async fn handle(
@@ -695,8 +744,8 @@ async fn token_response(
         .and_then(Value::as_str)
         .and_then(payload)
         .unwrap_or_default();
-    // The sign-in session: the ID token's `sid` (Hekatekey's access tokens
-    // carry their refresh family as `sid`, which is a different id).
+    // The sign-in session. The access token and the ID token carry the same
+    // `sid`.
     let session = body
         .get("id_token")
         .and_then(Value::as_str)
@@ -716,12 +765,74 @@ async fn token_response(
     }
     body.insert(
         "not-before-policy".into(),
-        json!(not_before(state, realm.org_id).await),
+        json!(not_before_policy(state, realm, &access).await),
     );
     if let Some(session) = session {
         body.insert("session_state".into(), session);
     }
+    // After the fields the server assigns, so a mapper cannot replace them.
+    if let Some(raw) = body.get("access_token").and_then(Value::as_str) {
+        let raw = raw.to_string();
+        if let Some(map) = payload(&raw) {
+            match serde_json::from_value::<hekatekey_identity::token::AccessTokenClaims>(
+                Value::Object(map),
+            ) {
+                Ok(claims) => match super::claims::token_response_claims(realm, &claims).await {
+                    Ok(extra) => {
+                        for (name, value) in extra {
+                            body.entry(name).or_insert(value);
+                        }
+                    }
+                    Err(e) => tracing::error!(error = %e, "claims on the token response"),
+                },
+                Err(e) => {
+                    tracing::error!(error = %e, "access token claims for the token response")
+                }
+            }
+        }
+    }
     body
+}
+
+/// The refresh token's `scope`. Names in `client_scopes` are granted
+/// scopes the access token left out. A bare name is skipped when the
+/// access scope already has that name or a `name:value` form, so a
+/// parameterized scope is not listed twice. With nothing to add, the
+/// access token's scope string is kept, including its order.
+fn refresh_scope(access: &Map<String, Value>) -> Option<String> {
+    let said = access.get("scope").and_then(Value::as_str);
+    let mut names: Vec<String> = said
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let mut added = false;
+    let hidden = access
+        .get(hekatekey_identity::protocol_mapper::APPLIED_SCOPES)
+        .and_then(Value::as_array);
+    if let Some(hidden) = hidden {
+        for value in hidden {
+            let Some(name) = value.as_str().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let present = names.iter().any(|have| {
+                have == name
+                    || have
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with(':'))
+            });
+            if !present {
+                names.push(name.to_string());
+                added = true;
+            }
+        }
+    }
+    if !added {
+        return said.map(str::to_string);
+    }
+    names.sort();
+    names.dedup();
+    Some(names.join(" "))
 }
 
 /// The refresh token as Keycloak shapes it: a JWT of the realm, wrapping
@@ -759,21 +870,43 @@ async fn wrap_refresh_token(
     claims.insert("jti".into(), json!(Uuid::new_v4().to_string()));
     claims.insert("iss".into(), json!(issuer));
     claims.insert("aud".into(), json!(issuer));
-    for name in ["sub", "azp", "sid", "scope"] {
+    for name in ["sub", "azp", "sid"] {
         if let Some(value) = access.get(name) {
             claims.insert(name.into(), value.clone());
         }
     }
-    // The access token's `sid` is the refresh family. Its scope does not
-    // tell: a refresh may ask for less than `offline_access`.
-    let family = access.get("sid").and_then(Value::as_str);
-    let offline = match family.and_then(|sid| Uuid::parse_str(sid).ok()) {
-        Some(family) => {
-            let status = state.tokens.refresh.family_status(family).await?;
-            status.is_some_and(|status| status.family.offline)
-        }
-        None => false,
+    // Keycloak's first refresh token uses `getScopeString(true)`, so a
+    // granted client scope stays even when `include.in.token.scope` is
+    // false. Those names are already on the access token as
+    // `client_scopes`. A later refresh copies that scope while the grant
+    // is unchanged. The access token and the token response keep the
+    // filtered scope.
+    if let Some(scope) = refresh_scope(access) {
+        claims.insert("scope".into(), json!(scope));
+    }
+    // A realm access token's `sid` is the user session. Its refresh family
+    // is `grant_id`. Outside a realm, `sid` is still the family. The scope
+    // does not tell: a refresh may ask for less than `offline_access`. The
+    // pairwise mapper does not apply to a refresh token, so its `sub` stays
+    // the local user id even when the access token's was rewritten.
+    let family_id = access
+        .get("grant_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or_else(|| {
+            access
+                .get("sid")
+                .and_then(Value::as_str)
+                .and_then(|sid| Uuid::parse_str(sid).ok())
+        });
+    let status = match family_id {
+        Some(family) => state.tokens.refresh.family_status(family).await?,
+        None => None,
     };
+    if let Some(user_id) = status.as_ref().map(|status| status.family.user_id) {
+        claims.insert("sub".into(), json!(user_id.to_string()));
+    }
+    let offline = status.is_some_and(|status| status.family.offline);
     claims.insert("typ".into(), json!(refresh_token_typ(offline)));
     claims.insert("rt".into(), json!(opaque));
     let token = state
@@ -822,14 +955,15 @@ async fn introspection_response(
         return body;
     }
     if let Some(token) = token {
-        match super::claims::introspection_claims(realm, &token.claims).await {
-            Ok(claims) => {
+        match super::claims::introspection_claims(realm, &token.claims, token.user_id).await {
+            Ok((claims, audiences)) => {
                 for name in ["auth_time", "acr", "amr"] {
                     body.remove(name);
                 }
                 for (name, value) in claims {
                     body.entry(name).or_insert(value);
                 }
+                super::claims::merge_mapped_audiences(realm, &mut body, audiences);
             }
             Err(e) => tracing::error!(error = %e, "the claims of an introspected token"),
         }
@@ -865,9 +999,100 @@ async fn introspection_response(
     body
 }
 
-/// The realm's `notBefore`, in epoch seconds; 0 when it has none. It is only
-/// told here: tokens are checked where they are read, so failing to read it
-/// does not fail the response.
+/// The later of the realm's `notBefore`, the client's and the user's. The
+/// access token names the client by its Keycloak `clientId` and the user by
+/// the refresh family (`grant_id`, or `sid` outside a realm). Failing to
+/// read a clock does not fail the response: tokens are checked where they
+/// are read.
+async fn not_before_policy(
+    state: &HekatekeyState,
+    realm: &Realm,
+    access: &Map<String, Value>,
+) -> i64 {
+    let realm_clock = not_before(state, realm.org_id).await;
+    let claimed = access
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let user_clock = user_clock(state, realm.org_id, access).await;
+    realm_clock
+        .max(client_clock(state, realm, claimed).await)
+        .max(user_clock)
+}
+
+/// The user's `notBefore` for the refresh family the access token names, or
+/// 0 when there is none (a client-credentials token has no user).
+async fn user_clock(state: &HekatekeyState, org_id: Uuid, access: &Map<String, Value>) -> i64 {
+    let family_id = access
+        .get("grant_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or_else(|| {
+            access
+                .get("sid")
+                .and_then(Value::as_str)
+                .and_then(|sid| Uuid::parse_str(sid).ok())
+        });
+    let Some(family_id) = family_id else {
+        return 0;
+    };
+    let status = match state.tokens.refresh.family_status(family_id).await {
+        Ok(status) => status,
+        Err(e) => {
+            tracing::error!(error = %e, "reading a user's notBefore");
+            return 0;
+        }
+    };
+    let Some(status) = status else {
+        return 0;
+    };
+    if status.family.org_id != org_id {
+        return 0;
+    }
+    match crate::auth::token_routes::user_not_before(state, org_id, status.family.user_id).await {
+        Ok(seconds) => seconds,
+        Err(e) => {
+            tracing::error!(error = e.message(), "reading a user's notBefore");
+            0
+        }
+    }
+}
+
+/// The client's `notBefore` for the `client_id` claim, or 0.
+async fn client_clock(state: &HekatekeyState, realm: &Realm, claimed: &str) -> i64 {
+    use hekatekey_identity::oauth_client::looks_like_client_id;
+    use hekatekey_identity::token::FIRST_PARTY_CLIENT_ID;
+    if claimed.is_empty() || claimed == FIRST_PARTY_CLIENT_ID {
+        return 0;
+    }
+    let internal = if looks_like_client_id(claimed) {
+        Some(claimed.to_string())
+    } else {
+        match realm
+            .keycloak()
+            .hekatekey_client_id(realm.org_id, claimed)
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(error = %e, "reading a client's notBefore");
+                return 0;
+            }
+        }
+    };
+    let Some(internal) = internal else {
+        return 0;
+    };
+    match crate::auth::token_routes::client_not_before(state, &internal).await {
+        Ok(seconds) => seconds,
+        Err(e) => {
+            tracing::error!(error = e.message(), "reading a client's notBefore");
+            0
+        }
+    }
+}
+
+/// The realm's `notBefore`, in epoch seconds; 0 when it has none.
 async fn not_before(state: &HekatekeyState, org_id: Uuid) -> i64 {
     match state.storage.admin.access_state(None, org_id).await {
         Ok(access) => access.tokens_not_before.map_or(0, |at| at.timestamp()),
@@ -942,9 +1167,12 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            issuer: "https://id.example.test/realms/acme".into(),
             api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),
+            amr_references: Vec::new(),
+            login_with_email_allowed: true,
             storage: std::sync::Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

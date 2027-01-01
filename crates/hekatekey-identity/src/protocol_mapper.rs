@@ -30,6 +30,7 @@ const JSON_TYPE: &str = "jsonType.label";
 const MULTIVALUED: &str = "multivalued";
 const AGGREGATE: &str = "aggregate.attrs";
 const IN_ACCESS: &str = "access.token.claim";
+const IN_LIGHTWEIGHT: &str = "lightweight.claim";
 const IN_ID: &str = "id.token.claim";
 const IN_USERINFO: &str = "userinfo.token.claim";
 const IN_INTROSPECTION: &str = "introspection.token.claim";
@@ -45,9 +46,14 @@ const CUSTOM_AUDIENCE: &str = "included.custom.audience";
 const ROLE_CLIENT_ID: &str = "usermodel.clientRoleMapping.clientId";
 const CLIENT_ROLE_PREFIX: &str = "usermodel.clientRoleMapping.rolePrefix";
 const REALM_ROLE_PREFIX: &str = "usermodel.realmRoleMapping.rolePrefix";
+/// `OrganizationMembershipMapper.PROVIDER_ID`.
+pub const ORGANIZATION_MEMBERSHIP: &str = "oidc-organization-membership-mapper";
+
 const ORGANIZATION_ID: &str = "addOrganizationId";
 const ORGANIZATION_ATTRIBUTES: &str = "addOrganizationAttributes";
 const ORGANIZATION_DOMAIN: &str = "addOrganizationDomain";
+const SECTOR_IDENTIFIER_URI: &str = "sectorIdentifierUri";
+const PAIRWISE_SALT: &str = "pairwiseSubAlgorithmSalt";
 
 const CLIENT_ID_PLACEHOLDER: &str = "${client_id}";
 
@@ -89,7 +95,30 @@ enum Kind {
     Organization,
     ClaimsParameter,
     ClaimsParameterValue,
+    /// `oidc-sha256-pairwise-sub-mapper`: replaces `sub`.
+    PairwiseSub,
+    /// `oidc-admin-api-audience-mapper`: adds the realm Admin API URL to `aud`.
+    AdminApiAudience,
+    /// `oidc-parameterized-scope-mapper`: the scope parameter, as a claim.
+    ParameterizedValue,
+    /// `oidc-parameterized-scope-audience-mapper`: the parameter, added to `aud`.
+    ParameterizedAudience,
+    /// `oidc-parameterized-scope-client-sub-mapper`: service-account id of the
+    /// client the parameter names.
+    ParameterizedClientSub,
+    /// `oidc-parameterized-scope-user-property-mapper`: a property of the user
+    /// a username parameter names, and only then.
+    ParameterizedUserProperty,
 }
+
+/// `ParameterizedScopeMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_SCOPE: &str = "oidc-parameterized-scope-mapper";
+/// `ParameterizedScopeAudienceMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_AUDIENCE: &str = "oidc-parameterized-scope-audience-mapper";
+/// `ParameterizedScopeClientSubMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_CLIENT_SUB: &str = "oidc-parameterized-scope-client-sub-mapper";
+/// `ParameterizedScopeUserPropertyMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_USER_PROPERTY: &str = "oidc-parameterized-scope-user-property-mapper";
 
 const KINDS: &[(&str, Kind)] = &[
     ("oidc-usermodel-attribute-mapper", Kind::UserAttribute),
@@ -111,12 +140,18 @@ const KINDS: &[(&str, Kind)] = &[
     ("oidc-sub-mapper", Kind::Sub),
     ("oidc-session-state-mapper", Kind::SessionState),
     ("oidc-nonce-backwards-compatible-mapper", Kind::Nonce),
-    ("oidc-organization-membership-mapper", Kind::Organization),
+    (ORGANIZATION_MEMBERSHIP, Kind::Organization),
     ("oidc-claims-param-token-mapper", Kind::ClaimsParameter),
     (
         "oidc-claims-param-value-idtoken-mapper",
         Kind::ClaimsParameterValue,
     ),
+    ("oidc-sha256-pairwise-sub-mapper", Kind::PairwiseSub),
+    ("oidc-admin-api-audience-mapper", Kind::AdminApiAudience),
+    (PARAMETERIZED_SCOPE, Kind::ParameterizedValue),
+    (PARAMETERIZED_AUDIENCE, Kind::ParameterizedAudience),
+    (PARAMETERIZED_CLIENT_SUB, Kind::ParameterizedClientSub),
+    (PARAMETERIZED_USER_PROPERTY, Kind::ParameterizedUserProperty),
 ];
 
 /// The mapper types that can be stored.
@@ -156,8 +191,89 @@ impl Kind {
                 | Kind::ClientRoles
                 | Kind::RealmRoles
                 | Kind::ClaimsParameterValue
+                | Kind::ParameterizedValue
+                | Kind::ParameterizedClientSub
+                | Kind::ParameterizedUserProperty
         )
     }
+}
+
+/// Whether `mappers` include the organization membership mapper. A client
+/// scope that does is Keycloak's `organization` scope: a request may name
+/// it as `name`, `name:*` or `name:<alias>`.
+pub fn maps_organization_membership(mappers: &[ProtocolMapper]) -> bool {
+    mappers
+        .iter()
+        .any(|mapper| mapper.protocol_mapper == ORGANIZATION_MEMBERSHIP)
+}
+
+/// How a request named one organization scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrganizationScopeForm {
+    /// `organization`: the user's only organization, or the one they picked.
+    Any,
+    /// `organization:*`: every organization the user belongs to.
+    All,
+    /// `organization:<alias>`, one or more.
+    Specific(Vec<String>),
+}
+
+/// Why those forms cannot be granted together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrganizationScopeRefusal {
+    /// `organization`, `organization:*` and `organization:<alias>` were mixed.
+    Mixed,
+}
+
+/// The organization scope `scope_name` as `requested` names it.
+///
+/// `name` is [`OrganizationScopeForm::Any`], `name:*` is
+/// [`OrganizationScopeForm::All`], and each `name:<alias>` adds an alias.
+/// The same form may repeat. Two forms are [`OrganizationScopeRefusal::Mixed`].
+/// A token that is not this scope is ignored. `None` when the request does
+/// not name it.
+pub fn classify_organization_scope(
+    requested: &[String],
+    scope_name: &str,
+) -> Result<Option<OrganizationScopeForm>, OrganizationScopeRefusal> {
+    let prefix = format!("{scope_name}:");
+    let mut form: Option<OrganizationScopeForm> = None;
+    for token in requested {
+        let value = if token == scope_name {
+            ""
+        } else if let Some(value) = token.strip_prefix(&prefix) {
+            if value.is_empty() {
+                continue;
+            }
+            value
+        } else {
+            continue;
+        };
+        let next = if value.is_empty() {
+            OrganizationScopeForm::Any
+        } else if value == "*" {
+            OrganizationScopeForm::All
+        } else {
+            OrganizationScopeForm::Specific(vec![value.to_string()])
+        };
+        form = Some(match (form, next) {
+            (None, next) => next,
+            (
+                Some(OrganizationScopeForm::Specific(mut aliases)),
+                OrganizationScopeForm::Specific(more),
+            ) => {
+                for alias in more {
+                    if !aliases.contains(&alias) {
+                        aliases.push(alias);
+                    }
+                }
+                OrganizationScopeForm::Specific(aliases)
+            }
+            (Some(current), next) if current == next => current,
+            _ => return Err(OrganizationScopeRefusal::Mixed),
+        });
+    }
+    Ok(form)
 }
 
 /// The claim naming the client scopes a realm's token was issued with that
@@ -225,6 +341,20 @@ const RESERVED_CLAIMS: &[&str] = &[
     // Members of an introspection response.
     "active",
     "token_type",
+];
+
+/// Fields of the token endpoint JSON a mapper must not replace
+/// (`OIDCAttributeMapperHelper` response property setters).
+const RESPONSE_FIELDS: &[&str] = &[
+    "access_token",
+    "token_type",
+    "session_state",
+    "expires_in",
+    "id_token",
+    "refresh_token",
+    "refresh_expires_in",
+    "not-before-policy",
+    "scope",
 ];
 
 /// Whether no mapper may write `claim` (the first segment of a claim path).
@@ -302,15 +432,45 @@ fn may_write(kind: Kind, mapper: &ProtocolMapper, path: &[String]) -> Result<(),
 
 const NOTE_AUTH_TIME: &str = "AUTH_TIME";
 
+/// `Details.IDENTITY_PROVIDER`: the provider's alias.
+pub const IDENTITY_PROVIDER: &str = "identity_provider";
+/// `Details.IDENTITY_PROVIDER_USERNAME`: the upstream username.
+pub const IDENTITY_PROVIDER_IDENTITY: &str = "identity_provider_identity";
+/// `ImpersonationSessionNote.IMPERSONATOR_CLIENT`: the impersonating client's id.
+pub const IMPERSONATOR_CLIENT: &str = "IMPERSONATOR_CLIENT";
+
 /// The session notes there is something to read from
-/// (`AuthenticationManager.AUTH_TIME`, `ServiceAccountConstants`).
+/// (`AuthenticationManager.AUTH_TIME`, `ServiceAccountConstants`,
+/// `IdentityBrokerService`, `ImpersonationSessionNote.IMPERSONATOR_CLIENT`).
+/// `IMPERSONATOR_ID` and `IMPERSONATOR_USERNAME` stay out: impersonation here
+/// is an API key, which has no user. `FEDERATED_ACCESS_TOKEN` stays out.
 const NOTES: &[&str] = &[
     NOTE_AUTH_TIME,
     "clientId",
     "client_id",
     "clientHost",
     "clientAddress",
+    IDENTITY_PROVIDER,
+    IDENTITY_PROVIDER_IDENTITY,
+    IMPERSONATOR_CLIENT,
 ];
+
+/// Prefix of the client-session note that holds one extra authorization
+/// parameter (`LOGIN_SESSION_NOTE_ADDITIONAL_REQ_PARAMS_PREFIX`).
+pub const CLIENT_REQUEST_PARAM_PREFIX: &str = "client_request_param_";
+
+/// Whether a session-note mapper may read `name`, and whether a token extra
+/// of that name is one of those notes. `client_request_param_<name>` is an
+/// extra authorization parameter. The prefix alone is not a note.
+pub fn is_session_note(name: &str) -> bool {
+    NOTES.contains(&name) || is_client_request_param(name)
+}
+
+/// An extra authorization parameter stored as a client-session note.
+pub fn is_client_request_param(name: &str) -> bool {
+    name.strip_prefix(CLIENT_REQUEST_PARAM_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+}
 
 /// UserModel's properties a property mapper can read.
 const PROPERTIES: &[&str] = &[
@@ -385,11 +545,6 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
     let Some(kind) = Kind::of(&mapper.protocol_mapper) else {
         return Err(unsupported(&mapper.protocol_mapper));
     };
-    if mapper.flag(IN_TOKEN_RESPONSE) {
-        return Err(format!(
-            "{IN_TOKEN_RESPONSE}: claims in the token response itself are not supported"
-        ));
-    }
     if let Some(json_type) = mapper.config(JSON_TYPE) {
         if !JSON_TYPES.contains(&json_type) {
             return Err(format!(
@@ -400,7 +555,7 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
     }
     if kind.names_its_claim() {
         let name = mapper
-            .config(CLAIM_NAME)
+            .claim_name()
             .ok_or_else(|| format!("{CLAIM_NAME} is required"))?;
         may_write(kind, mapper, &claim_path(name))?;
     }
@@ -423,15 +578,26 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
                 ));
             }
         }
+        // A profile attribute or a built-in property. The scope type decides
+        // later whether any user's value is copied.
+        Kind::ParameterizedUserProperty => {
+            required(USER_ATTRIBUTE)?;
+        }
         Kind::HardcodedClaim => {
             let value = mapper
                 .config
                 .get(CLAIM_VALUE)
                 .ok_or_else(|| format!("{CLAIM_VALUE} is required"))?;
-            if convert(mapper.config(JSON_TYPE), value).is_none() {
+            let json_type = mapper.config(JSON_TYPE);
+            // Keycloak stores the string. A long or int that is a number only
+            // after trimming is still stored; issuance leaves it off.
+            let parses = convert(json_type, value).is_some()
+                || (matches!(json_type, Some("long" | "int"))
+                    && convert(json_type, value.trim()).is_some());
+            if !parses {
                 return Err(format!(
                     "{CLAIM_VALUE}: not a {}",
-                    mapper.config(JSON_TYPE).unwrap_or("String")
+                    json_type.unwrap_or("String")
                 ));
             }
         }
@@ -444,9 +610,9 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
         }
         Kind::SessionNote => {
             let note = required(SESSION_NOTE)?;
-            if !NOTES.contains(&note.as_str()) {
+            if !is_session_note(&note) {
                 return Err(format!(
-                    "{SESSION_NOTE}: there is no session note {note:?} ({})",
+                    "{SESSION_NOTE}: there is no session note {note:?} ({}, or {CLIENT_REQUEST_PARAM_PREFIX}<name>)",
                     NOTES.join(", ")
                 ));
             }
@@ -462,22 +628,12 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
         // `sub` is in every token here, and the introspection response: a
         // mapper that says otherwise would not be honoured.
         Kind::Sub
-            if !mapper.included(kind, Target::Access)
-                || !mapper.included(kind, Target::Introspection) =>
+            if !mapper.included(kind, Target::Access, false)
+                || !mapper.included(kind, Target::Introspection, false) =>
         {
             return Err(format!(
                 "every access token and introspection response carries `sub`: \
                  {IN_ACCESS} and {IN_INTROSPECTION} cannot be false"
-            ));
-        }
-        // The `claims` parameter is honoured with or without the mapper.
-        Kind::ClaimsParameter
-            if [IN_ID, IN_USERINFO]
-                .iter()
-                .any(|key| mapper.config(key) == Some("false")) =>
-        {
-            return Err(format!(
-                "the claims parameter is always honoured: {IN_ID} and {IN_USERINFO} cannot be false"
             ));
         }
         Kind::Organization => {
@@ -490,9 +646,118 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
                 may_write(kind, mapper, &claim_path(name))?;
             }
         }
+        Kind::PairwiseSub => {
+            if mapper.config(PAIRWISE_SALT).is_none() {
+                return Err(format!("{PAIRWISE_SALT} is required"));
+            }
+            if let Some(uri) = mapper.config(SECTOR_IDENTIFIER_URI) {
+                if uri_host(uri).is_none() {
+                    return Err(format!(
+                        "{SECTOR_IDENTIFIER_URI} must be an absolute URI with a host"
+                    ));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// Host of an absolute URI, lowercase and without the port. `None` when
+/// `raw` has no scheme or no host (`URI.getHost`).
+fn uri_host(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme().is_empty() {
+        return None;
+    }
+    url.host_str().map(str::to_ascii_lowercase)
+}
+
+/// Host of a redirect. A relative one is `rootUrl` plus the path, with a
+/// leading slash left as it is.
+fn redirect_host(raw: &str, root: Option<&str>) -> Option<String> {
+    if let Some(host) = uri_host(raw) {
+        return Some(host);
+    }
+    let root = root?;
+    let relative = raw.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let joined = if relative.starts_with('/') {
+        format!("{root}{relative}")
+    } else {
+        format!("{root}/{relative}")
+    };
+    uri_host(&joined)
+}
+
+/// The sector Keycloak's pairwise mapper uses: the host of
+/// `sectorIdentifierUri` when that is set, else the single host shared by
+/// the client's redirects. Several hosts, or none, resolve to nothing.
+fn sector_host(mapper: &ProtocolMapper, client: &TokenClient) -> Option<String> {
+    if let Some(uri) = mapper.config(SECTOR_IDENTIFIER_URI) {
+        return uri_host(uri);
+    }
+    let mut hosts = Vec::<String>::new();
+    for uri in &client.redirect_uris {
+        let Some(host) = redirect_host(uri, client.root_url.as_deref()) else {
+            continue;
+        };
+        if !hosts.iter().any(|known| known == &host) {
+            hosts.push(host);
+        }
+    }
+    (hosts.len() == 1).then(|| hosts.remove(0))
+}
+
+fn pairwise_of(mapper: &ProtocolMapper, client: &TokenClient, local_sub: &str) -> Option<String> {
+    if Kind::of(&mapper.protocol_mapper) != Some(Kind::PairwiseSub) || local_sub.is_empty() {
+        return None;
+    }
+    let salt = mapper.config(PAIRWISE_SALT)?;
+    let sector = sector_host(mapper, client)?;
+    Some(crate::subject::keycloak_pairwise_sub(
+        &sector, local_sub, salt,
+    ))
+}
+
+/// The `sub` the pairwise mappers among `mappers` write for `local_sub`.
+/// The last mapper that resolves a sector wins. `None` when none does, and
+/// the token keeps the `sub` it already has.
+pub fn pairwise_subject(
+    mappers: &[ProtocolMapper],
+    client: &TokenClient,
+    local_sub: &str,
+) -> Option<String> {
+    let mut subject = None;
+    for mapper in mappers {
+        if mapper.protocol != OPENID_CONNECT {
+            continue;
+        }
+        if let Some(sub) = pairwise_of(mapper, client, local_sub) {
+            subject = Some(sub);
+        }
+    }
+    subject
+}
+
+/// Whether `presented` is the `sub` one of these pairwise mappers writes for
+/// `local_sub`. Each mapper is tried on its own, so a token issued when only
+/// some of them applied still names this user.
+pub fn accepts_pairwise_sub(
+    mappers: &[ProtocolMapper],
+    client: &TokenClient,
+    local_sub: &str,
+    presented: &str,
+) -> bool {
+    if presented.is_empty() {
+        return false;
+    }
+    mappers.iter().any(|mapper| {
+        mapper.protocol == OPENID_CONNECT
+            && pairwise_of(mapper, client, local_sub).as_deref() == Some(presented)
+    })
 }
 
 fn unsupported(protocol_mapper: &str) -> String {
@@ -500,12 +765,6 @@ fn unsupported(protocol_mapper: &str) -> String {
         return format!(
             "protocolMapper {protocol_mapper:?}: script mappers are not supported; no code \
              supplied by an administrator runs on this server"
-        );
-    }
-    if protocol_mapper.contains("pairwise") {
-        return format!(
-            "protocolMapper {protocol_mapper:?} is not supported: set the client's subject type \
-             to pairwise instead"
         );
     }
     format!("protocolMapper {protocol_mapper:?} is not supported")
@@ -528,6 +787,11 @@ pub enum Target {
     Id,
     UserInfo,
     Introspection,
+    /// The token endpoint JSON, outside the access token
+    /// (`OIDCAccessTokenResponseMapper`). Only a hardcoded claim and a
+    /// session note implement it. The switch is exactly `"true"` and
+    /// defaults to off.
+    TokenResponse,
 }
 
 impl ProtocolMapper {
@@ -538,7 +802,7 @@ impl ProtocolMapper {
             .as_object()
             .ok_or("a protocol mapper must be an object")?;
         let text = |name: &str| body.get(name).and_then(Value::as_str);
-        let mapper = Self {
+        let mut mapper = Self {
             id: Uuid::now_v7(),
             name: text("name").unwrap_or_default().to_string(),
             protocol: text("protocol").unwrap_or(OPENID_CONNECT).to_string(),
@@ -556,6 +820,19 @@ impl ProtocolMapper {
                 })
                 .collect(),
         };
+        // Keycloak's `validateAdditionalConfig` stores a generated salt when
+        // the administrator left it blank, so a later export keeps the same
+        // pairwise subjects.
+        if Kind::of(&mapper.protocol_mapper) == Some(Kind::PairwiseSub)
+            && mapper
+                .config
+                .get(PAIRWISE_SALT)
+                .is_none_or(|salt| salt.trim().is_empty())
+        {
+            mapper
+                .config
+                .insert(PAIRWISE_SALT.to_string(), Uuid::new_v4().to_string());
+        }
         validate(&mapper).map_err(|e| format!("Invalid protocol mapper configuration: {e}"))?;
         Ok(mapper)
     }
@@ -565,6 +842,16 @@ impl ProtocolMapper {
             .get(key)
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
+    }
+
+    /// `claim.name` as stored. Keycloak reads it raw: a name of spaces is
+    /// still that name, and an empty string is absent. `config` drops a
+    /// trim-empty string, so this read does not use it.
+    fn claim_name(&self) -> Option<&str> {
+        self.config
+            .get(CLAIM_NAME)
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
     }
 
     fn flag(&self, key: &str) -> bool {
@@ -587,7 +874,7 @@ impl ProtocolMapper {
             ] {
                 mapper
                     .config
-                    .insert(key.into(), self.included(kind, target).to_string());
+                    .insert(key.into(), self.included(kind, target, false).to_string());
             }
             return mapper;
         }
@@ -601,17 +888,32 @@ impl ProtocolMapper {
 
     /// Whether the mapper's configuration puts its claim in `target`
     /// (`OIDCAttributeMapperHelper.includeIn…`).
-    fn included(&self, kind: Kind, target: Target) -> bool {
+    ///
+    /// When `lightweight` is true, the access token uses `lightweight.claim`
+    /// instead of `access.token.claim`. That switch is exactly `"true"` and
+    /// defaults to off, including for audience-resolve and allowed-origins.
+    fn included(&self, kind: Kind, target: Target, lightweight: bool) -> bool {
+        // The pairwise mapper has no access/id/userinfo switches. It always
+        // sets `sub` on the four tokens Keycloak's class implements.
+        if kind == Kind::PairwiseSub {
+            return true;
+        }
         let is = |key: &str| self.config.get(key).map(|v| v == "true");
-        // Two mappers predate their switches and default to on.
+        // Two mappers predate their switches and default to on. Their
+        // introspection switch does not follow the access-token one: a
+        // missing key stays on even when access is `"false"`.
         let default = matches!(kind, Kind::AllowedOrigins | Kind::AudienceResolve);
         match target {
+            Target::Access if lightweight => is(IN_LIGHTWEIGHT).unwrap_or(false),
             Target::Access => is(IN_ACCESS).unwrap_or(default),
             Target::Id => is(IN_ID).unwrap_or(false),
             Target::UserInfo => is(IN_USERINFO).or_else(|| is(IN_ID)).unwrap_or(false),
+            Target::Introspection if default => is(IN_INTROSPECTION).unwrap_or(true),
             Target::Introspection => is(IN_INTROSPECTION)
                 .or_else(|| is(IN_ACCESS))
-                .unwrap_or(default),
+                .unwrap_or(false),
+            // `"true".equals`: absent, `TRUE` and `false` all stay off.
+            Target::TokenResponse => is(IN_TOKEN_RESPONSE).unwrap_or(false),
         }
     }
 }
@@ -619,16 +921,32 @@ impl ProtocolMapper {
 /// Which targets a type writes to at all (the token mapper interfaces each
 /// Keycloak class implements).
 fn applies(kind: Kind, target: Target) -> bool {
+    // `HardcodedClaim` and `UserSessionNoteMapper` implement
+    // `OIDCAccessTokenResponseMapper`. The other types do not, so the
+    // switch on them is stored and ignored.
+    if target == Target::TokenResponse {
+        return matches!(kind, Kind::HardcodedClaim | Kind::SessionNote);
+    }
     match kind {
-        Kind::Audience => target != Target::UserInfo,
-        Kind::AudienceResolve | Kind::AllowedOrigins | Kind::Nonce | Kind::Sub => {
+        Kind::Audience
+        | Kind::ParameterizedValue
+        | Kind::ParameterizedAudience
+        | Kind::ParameterizedClientSub
+        | Kind::ParameterizedUserProperty => target != Target::UserInfo,
+        Kind::AudienceResolve
+        | Kind::AdminApiAudience
+        | Kind::AllowedOrigins
+        | Kind::Nonce
+        | Kind::Sub => {
             matches!(target, Target::Access | Target::Introspection)
         }
-        Kind::Acr | Kind::SessionState => target != Target::UserInfo,
+        // `AcrProtocolMapper` has no UserInfo. `SessionStateMapper` does.
+        Kind::Acr => target != Target::UserInfo,
+        Kind::SessionState => true,
         Kind::Amr => matches!(target, Target::Access | Target::Id),
         Kind::ClaimsParameterValue => target == Target::Id,
-        // Already honoured by the endpoints themselves.
-        Kind::ClaimsParameter => false,
+        // `ClaimsParameterTokenMapper` implements the ID token and UserInfo.
+        Kind::ClaimsParameter => matches!(target, Target::Id | Target::UserInfo),
         _ => true,
     }
 }
@@ -673,6 +991,27 @@ pub struct SignIn {
     pub notes: BTreeMap<String, String>,
 }
 
+/// One parameterized client scope as this token was asked for it.
+///
+/// A mapper finds the grant whose `mapper_ids` contain its id: Keycloak
+/// resolves the parameterized client scope that holds the mapper, then the
+/// parameter values of that scope.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParameterizedGrant {
+    pub mapper_ids: Vec<Uuid>,
+    /// `parameterized.scope.type`.
+    pub scope_type: String,
+    /// `TokenManager.isRepeatableScope`. Boolean is never repeatable.
+    pub repeatable: bool,
+    /// `parameterized.scope.allow.user.data`. Off unless an administrator set it.
+    pub allow_user_data: bool,
+    /// Non-blank parameter values, in request order.
+    pub values: Vec<String>,
+    /// Target users for `values`, and only where copying that user is allowed.
+    /// `None` entries are skipped.
+    pub users: Vec<Option<Subject>>,
+}
+
 /// The client a token is for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenClient {
@@ -682,6 +1021,29 @@ pub struct TokenClient {
     /// Every `clientId` an audience mapper of this evaluation names and the
     /// realm has.
     pub known_audiences: Vec<String>,
+    /// Redirect URIs. A pairwise mapper with no sector URI uses their host
+    /// when they all share one.
+    pub redirect_uris: Vec<String>,
+    /// `rootUrl`, joined in front of a relative redirect before its host is read.
+    pub root_url: Option<String>,
+    /// `{frontend}/admin/realms/{realm}`, for the admin-api audience mapper.
+    pub admin_api_audience: Option<String>,
+    /// Parameterized scopes this evaluation can see. Empty means those
+    /// mappers write nothing.
+    pub parameterized: Vec<ParameterizedGrant>,
+    /// Keycloak `clientId` to the service-account user id, for the client-sub
+    /// mapper. A missing client, or one without a service account, is absent.
+    pub service_account_subs: BTreeMap<String, String>,
+}
+
+/// Keycloak `AdminApiAudienceMapper.getAdminApiAudience`: the frontend base
+/// of `issuer` (`{frontend}/realms/{realm}`) plus `/admin/realms/{realm}`,
+/// with no trailing slash.
+pub fn admin_api_audience(issuer: &str, realm: &str) -> String {
+    let issuer = issuer.trim().trim_end_matches('/');
+    let suffix = format!("/realms/{realm}");
+    let frontend = issuer.strip_suffix(&suffix).unwrap_or(issuer);
+    format!("{}/admin/realms/{realm}", frontend.trim_end_matches('/'))
 }
 
 /// What a set of mappers says.
@@ -690,6 +1052,9 @@ pub struct Mapped {
     pub claims: Map<String, Value>,
     /// To add to `aud`, in order, without repeats.
     pub audiences: Vec<String>,
+    /// Keycloak's pairwise `sub`, when a pairwise mapper resolved a sector.
+    /// The last such mapper wins. Absent means the token keeps its own `sub`.
+    pub subject: Option<String>,
 }
 
 /// The `clientId`s the audience mappers among `mappers` name.
@@ -731,6 +1096,27 @@ pub fn evaluate(
     roles: TokenRoles<'_>,
     budget: usize,
 ) -> Mapped {
+    evaluate_mode(
+        mappers, target, client, subject, sign_in, roles, budget, false,
+    )
+}
+
+/// [`evaluate`] for a client with lightweight access tokens on.
+///
+/// `lightweight` changes only the access token: `lightweight.claim` replaces
+/// `access.token.claim`. The ID token, UserInfo and introspection keep
+/// their own switches.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_mode(
+    mappers: &[ProtocolMapper],
+    target: Target,
+    client: &TokenClient,
+    subject: &Subject,
+    sign_in: &SignIn,
+    roles: TokenRoles<'_>,
+    budget: usize,
+    lightweight: bool,
+) -> Mapped {
     let mut ordered: Vec<(Kind, &ProtocolMapper)> = mappers
         .iter()
         .filter(|m| m.protocol == OPENID_CONNECT)
@@ -751,6 +1137,7 @@ pub fn evaluate(
         roles: roles.held.clone(),
         out: Mapped::default(),
         budget,
+        target,
     };
     // Always: the role mappers after them decide what is written.
     for (kind, mapper) in &ordered {
@@ -764,7 +1151,7 @@ pub fn evaluate(
         run.roles = run.roles.common_with(only);
     }
     for (kind, mapper) in ordered {
-        if applies(kind, target) && mapper.included(kind, target) {
+        if applies(kind, target) && mapper.included(kind, target, lightweight) {
             run.apply(kind, mapper);
         }
     }
@@ -811,6 +1198,7 @@ struct Run<'a> {
     out: Mapped,
     /// The bytes still free for claims and audiences.
     budget: usize,
+    target: Target,
 }
 
 impl Run<'_> {
@@ -846,7 +1234,35 @@ impl Run<'_> {
         match kind {
             Kind::UserAttribute => {
                 let name = mapper.config(USER_ATTRIBUTE).unwrap_or_default();
-                let values = subject.attribute(name, mapper.flag(AGGREGATE));
+                let aggregate = mapper.flag(AGGREGATE);
+                // `getAttributeStream` is `Stream.of(null)` when the account
+                // column is empty. `mapAttributeValue` drops that null unless
+                // `multivalued` is the exact word true. With aggregate on,
+                // `resolveAttribute` keeps that null and adds the group
+                // values. `write` would drop the null, so this path writes
+                // the list itself. A stored attribute of the same name is
+                // not read.
+                if mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true")
+                    && matches!(name, "username" | "email" | "firstName" | "lastName")
+                    && subject
+                        .property(name)
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                {
+                    let mut items = vec![Value::Null];
+                    if aggregate {
+                        let json_type = mapper.config(JSON_TYPE);
+                        items.extend(
+                            subject
+                                .attribute(name, true)
+                                .into_iter()
+                                .map(|value| convert(json_type, &value).unwrap_or(Value::Null)),
+                        );
+                    }
+                    self.put(kind, mapper, None, Value::Array(items), true);
+                    return;
+                }
+                let values = subject.attribute(name, aggregate);
                 self.write(kind, mapper, values);
             }
             Kind::UserProperty => {
@@ -855,18 +1271,7 @@ impl Run<'_> {
                 self.write(kind, mapper, value.into_iter().collect());
             }
             Kind::FullName => {
-                let parts: Vec<&str> = [&subject.profile.given_name, &subject.profile.family_name]
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                // An account may have only a display name here.
-                let name = if parts.is_empty() {
-                    subject.profile.name.clone().unwrap_or_default()
-                } else {
-                    parts.join(" ")
-                };
+                let name = self.full_name();
                 if !name.is_empty() {
                     self.set(mapper, "name", name.into());
                 }
@@ -885,25 +1290,32 @@ impl Run<'_> {
                 self.write(kind, mapper, value.into_iter().collect());
             }
             Kind::Groups => {
-                // `useFullPath`: on unless switched off.
-                let full = mapper.config(FULL_PATH).is_none_or(|v| v == "true");
+                // Keycloak `useFullPath` is `"true".equals`. A missing key is
+                // the group name. `create` does not store the admin default.
+                let full = mapper.config(FULL_PATH) == Some("true");
                 let groups: Vec<Value> = subject
                     .groups
                     .iter()
                     .map(|g| Value::from(if full { g.path.clone() } else { g.name.clone() }))
                     .collect();
                 if !groups.is_empty() {
-                    self.put(kind, mapper, None, Value::Array(groups));
+                    // `GroupMembershipMapper` forces `multivalued` to true
+                    // and passes the list through `mapClaim`.
+                    self.put(kind, mapper, None, Value::Array(groups), true);
                 }
             }
             Kind::Audience => {
-                let audience = match mapper.config(CLIENT_AUDIENCE) {
+                // Keycloak `setClaim` treats a present `included.client.audience`,
+                // including "", as the client id. A missing or disabled client
+                // adds nothing and does not fall back to the custom audience.
+                // `config` drops a trim-empty string, so the stored map is read.
+                let audience = match mapper.config.get(CLIENT_AUDIENCE) {
                     Some(client) => self
                         .client
                         .known_audiences
                         .iter()
                         .any(|known| known == client)
-                        .then_some(client),
+                        .then_some(client.as_str()),
                     None => mapper.config(CUSTOM_AUDIENCE),
                 };
                 if let Some(audience) = audience {
@@ -922,6 +1334,11 @@ impl Run<'_> {
                     .collect();
                 for client in clients {
                     self.audience(mapper, client);
+                }
+            }
+            Kind::AdminApiAudience => {
+                if let Some(audience) = self.client.admin_api_audience.clone() {
+                    self.audience(mapper, audience);
                 }
             }
             Kind::AllowedOrigins => {
@@ -951,13 +1368,98 @@ impl Run<'_> {
             ),
             Kind::RealmRoles => {
                 let roles = self.roles.realm.clone();
-                let prefix = mapper.config(REALM_ROLE_PREFIX).unwrap_or_default();
+                // `setClaim` prefixes when the prefix is not null and not
+                // `isEmpty`. A prefix of spaces is still that prefix.
+                // `config` drops a trim-empty string, so the stored map is read.
+                let prefix = mapper
+                    .config
+                    .get(REALM_ROLE_PREFIX)
+                    .map(String::as_str)
+                    .filter(|prefix| !prefix.is_empty())
+                    .unwrap_or("");
                 self.write_roles(kind, mapper, None, &roles, prefix);
             }
             Kind::ClientRoles => self.client_roles(mapper),
             Kind::Organization => self.organization(mapper),
             Kind::ClaimsParameterValue => self.requested_value(mapper),
-            Kind::HardcodedRole | Kind::RoleName | Kind::Sub | Kind::ClaimsParameter => {}
+            Kind::ClaimsParameter => self.requested_standard(mapper),
+            Kind::PairwiseSub => {
+                if !subject.id.is_empty() {
+                    if let Some(sub) = pairwise_of(mapper, self.client, &subject.id) {
+                        self.out.subject = Some(sub);
+                    }
+                }
+            }
+            Kind::ParameterizedValue
+            | Kind::ParameterizedAudience
+            | Kind::ParameterizedClientSub
+            | Kind::ParameterizedUserProperty => self.parameterized(kind, mapper),
+            Kind::HardcodedRole | Kind::RoleName | Kind::Sub => {}
+        }
+    }
+
+    /// The parameterized scope this mapper hangs on, when the token asked for it.
+    fn grant(&self, mapper: &ProtocolMapper) -> Option<&ParameterizedGrant> {
+        self.client
+            .parameterized
+            .iter()
+            .find(|grant| grant.mapper_ids.contains(&mapper.id))
+    }
+
+    /// Keycloak's parameterized-scope mappers. `multivalued` comes from
+    /// `TokenManager.isRepeatableScope`, not from the stored config.
+    /// The user-property mapper copies nothing unless the scope type is
+    /// username and `parameterized.scope.allow.user.data` is on: Keycloak
+    /// 26.8.4 returns unless the type is username, then skips the value
+    /// unless `canAccessTargetUser`. This server has no FGAP `canView`, so
+    /// the attribute is the only way in.
+    fn parameterized(&mut self, kind: Kind, mapper: &ProtocolMapper) {
+        let Some(grant) = self.grant(mapper) else {
+            return;
+        };
+        let values = grant.values.clone();
+        let repeatable = grant.repeatable;
+        let scope_type = grant.scope_type.clone();
+        let allow_user_data = grant.allow_user_data;
+        let users = grant.users.clone();
+        match kind {
+            Kind::ParameterizedAudience => {
+                for value in values {
+                    self.audience(mapper, value);
+                }
+            }
+            Kind::ParameterizedClientSub => {
+                let ids: Vec<String> = values
+                    .iter()
+                    .filter_map(|client_id| {
+                        self.client.service_account_subs.get(client_id).cloned()
+                    })
+                    .collect();
+                self.write_at(kind, mapper, None, ids, repeatable);
+            }
+            Kind::ParameterizedUserProperty => {
+                if scope_type != "username" || !allow_user_data {
+                    return;
+                }
+                let name = mapper.config(USER_ATTRIBUTE).unwrap_or("");
+                if name.is_empty() {
+                    return;
+                }
+                let mut resolved = Vec::new();
+                for user in users.iter().flatten() {
+                    let found = user.attribute(name, false);
+                    if !found.is_empty() {
+                        resolved.extend(found);
+                        continue;
+                    }
+                    if let Some(property) = user.property(&property_name(name)) {
+                        resolved.push(property);
+                    }
+                }
+                self.write_at(kind, mapper, None, resolved, repeatable);
+            }
+            Kind::ParameterizedValue => self.write_at(kind, mapper, None, values, repeatable),
+            _ => {}
         }
     }
 
@@ -977,7 +1479,47 @@ impl Run<'_> {
     /// Convert `values` as the mapper says and write them to its claim
     /// (`mapAttributeValue`, `mapClaim`).
     fn write(&mut self, kind: Kind, mapper: &ProtocolMapper, values: Vec<String>) {
-        self.write_at(kind, mapper, None, values);
+        // Keycloak passes a user attribute as a collection. `isMultivalued`
+        // is `"true".equals`, so `TRUE` is one value: the first attribute.
+        // With the exact word, `mapAttributeValue` keeps a value that does
+        // not convert as null in that list.
+        if kind == Kind::UserAttribute {
+            if mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true") {
+                let json_type = mapper.config(JSON_TYPE);
+                let all: Vec<Value> = values
+                    .iter()
+                    .map(|v| convert(json_type, v).unwrap_or(Value::Null))
+                    .collect();
+                if !all.is_empty() {
+                    self.put(kind, mapper, None, Value::Array(all), true);
+                }
+            } else {
+                self.write_at(kind, mapper, None, values, false);
+            }
+            return;
+        }
+        // A property, a note, or a hardcoded claim is one string.
+        // `mapAttributeValue` does not wrap it. `mapClaim` stores that
+        // string on the first write even when `multivalued` is the exact
+        // word true. A later multivalued write, including a list, joins a set.
+        let multivalued = mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true");
+        self.write_scalar(kind, mapper, values, multivalued);
+    }
+
+    /// One string claim. A failed conversion is omitted. Exact `multivalued`
+    /// asks `mapClaim` to join a later value; the first write stays a scalar.
+    fn write_scalar(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        values: Vec<String>,
+        multivalued: bool,
+    ) {
+        let json_type = mapper.config(JSON_TYPE);
+        let Some(value) = values.first().and_then(|raw| convert(json_type, raw)) else {
+            return;
+        };
+        self.put(kind, mapper, None, value, multivalued);
     }
 
     fn write_at(
@@ -986,9 +1528,10 @@ impl Run<'_> {
         mapper: &ProtocolMapper,
         client: Option<&str>,
         values: Vec<String>,
+        multivalued: bool,
     ) {
         let json_type = mapper.config(JSON_TYPE);
-        let value = if mapper.flag(MULTIVALUED) {
+        let value = if multivalued {
             let all: Vec<Value> = values
                 .iter()
                 .filter_map(|v| convert(json_type, v))
@@ -998,12 +1541,19 @@ impl Run<'_> {
             values.first().and_then(|v| convert(json_type, v))
         };
         if let Some(value) = value {
-            self.put(kind, mapper, client, value);
+            self.put(kind, mapper, client, value, multivalued);
         }
     }
 
-    fn put(&mut self, kind: Kind, mapper: &ProtocolMapper, client: Option<&str>, value: Value) {
-        let Some(name) = mapper.config(CLAIM_NAME) else {
+    fn put(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        client: Option<&str>,
+        value: Value,
+        multivalued: bool,
+    ) {
+        let Some(name) = mapper.claim_name() else {
             return;
         };
         let name = match client {
@@ -1011,14 +1561,43 @@ impl Run<'_> {
             None => name.to_string(),
         };
         let path = claim_path(&name);
-        self.put_at(kind, mapper, &path, value);
+        self.put_at(kind, mapper, &path, value, multivalued, true);
     }
 
-    fn put_at(&mut self, kind: Kind, mapper: &ProtocolMapper, path: &[String], value: Value) {
+    fn put_at(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        path: &[String],
+        value: Value,
+        multivalued: bool,
+        promote_scalar: bool,
+    ) {
+        if self.target == Target::TokenResponse {
+            let first = path.first().map(String::as_str).unwrap_or("");
+            // A known response field, or a path under one, is ignored.
+            if RESPONSE_FIELDS.contains(&first) {
+                return;
+            }
+        }
         if let Err(why) = may_write(kind, mapper, path) {
             skipped(mapper, &why);
         } else if self.fits(mapper, path, &value) {
-            insert_at(&mut self.out.claims, path, value);
+            // A role list uses `addAll`, which writes a role again. An access
+            // token and introspection receive an `AccessToken`, so
+            // `realm_access.roles` and `resource_access.{client}.roles` go
+            // through `Access.addRole`, which is a set.
+            let repeat = !promote_scalar
+                && !(matches!(self.target, Target::Access | Target::Introspection)
+                    && access_role_claim(path));
+            insert_at(
+                &mut self.out.claims,
+                path,
+                value,
+                multivalued,
+                promote_scalar,
+                repeat,
+            );
         }
     }
 
@@ -1032,10 +1611,19 @@ impl Run<'_> {
             ("country", "country"),
             ("formatted", "formatted"),
         ] {
+            // A present name, including "", is the attribute. Only a
+            // missing key falls back to the claim name. `config` drops a
+            // trim-empty string, so the stored map is read.
             let attribute = mapper
-                .config(&format!("user.attribute.{part}"))
+                .config
+                .get(&format!("user.attribute.{part}"))
+                .map(String::as_str)
                 .unwrap_or(part);
-            let value = self.subject.attribute(attribute, false).into_iter().next();
+            // `AddressMapper` calls `user.getFirstAttribute`, not
+            // `resolveAttribute`. A group attribute stays out. The user's
+            // own stored value, or the account field of that name, is the
+            // first one written.
+            let value = self.subject.own_attribute(attribute).into_iter().next();
             if let Some(value) = value {
                 address.insert(member.into(), value.into());
             }
@@ -1046,7 +1634,8 @@ impl Run<'_> {
     }
 
     /// Roles as `realm_access.roles`, `resource_access.{client}.roles` or any
-    /// other claim, joined with what an earlier mapper wrote there.
+    /// other claim. A list joins a list already there. A value that is not a
+    /// list is replaced (`AbstractUserRoleMappingMapper.mapClaim`).
     fn write_roles(
         &mut self,
         kind: Kind,
@@ -1055,13 +1644,62 @@ impl Run<'_> {
         roles: &[String],
         prefix: &str,
     ) {
-        let roles = roles.iter().map(|r| format!("{prefix}{r}")).collect();
-        self.write_at(kind, mapper, client, roles);
+        let roles: Vec<String> = roles.iter().map(|r| format!("{prefix}{r}")).collect();
+        // `isMultivalued` is `"true".equals`. `TRUE` writes one role.
+        let multivalued = mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true");
+        if !multivalued {
+            self.write_at(kind, mapper, client, roles, false);
+            return;
+        }
+        let json_type = mapper.config(JSON_TYPE);
+        let all: Vec<Value> = roles
+            .iter()
+            .filter_map(|value| convert(json_type, value))
+            .collect();
+        if all.is_empty() {
+            return;
+        }
+        let Some(name) = mapper.claim_name() else {
+            return;
+        };
+        let name = match client {
+            Some(client) => name.replace(CLIENT_ID_PLACEHOLDER, &escape(client)),
+            None => name.to_string(),
+        };
+        // `addAll` runs only when the claim is already a collection. Do not
+        // keep a string in that list.
+        self.put_at(
+            kind,
+            mapper,
+            &claim_path(&name),
+            Value::Array(all),
+            true,
+            false,
+        );
     }
 
     fn client_roles(&mut self, mapper: &ProtocolMapper) {
-        let prefix = mapper.config(CLIENT_ROLE_PREFIX).unwrap_or_default();
-        match mapper.config(ROLE_CLIENT_ID) {
+        // `setClaim` prefixes when the prefix is not null and not
+        // `isEmpty`. A prefix of spaces is still that prefix.
+        // `config` drops a trim-empty string, so the stored map is read.
+        // With no client id, a trim-empty prefix is not substituted. A
+        // space has no `${client_id}` in it, so the later replace leaves it.
+        let prefix = mapper
+            .config
+            .get(CLIENT_ROLE_PREFIX)
+            .map(String::as_str)
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or("");
+        // A client id is set when it is not null and not `isEmpty`.
+        // A client id of spaces is still that id. `config` drops a
+        // trim-empty string, so the stored map is read. No such client
+        // means the claim stays off. An empty string is still every client.
+        match mapper
+            .config
+            .get(ROLE_CLIENT_ID)
+            .map(String::as_str)
+            .filter(|client| !client.is_empty())
+        {
             Some(client) => {
                 if let Some(roles) = self.roles.clients.get(client).cloned() {
                     self.write_roles(Kind::ClientRoles, mapper, Some(client), &roles, prefix);
@@ -1129,7 +1767,70 @@ impl Run<'_> {
             json!([alias])
         };
         let path = claim_path(mapper.config(CLAIM_NAME).unwrap_or("organization"));
-        self.put_at(Kind::Organization, mapper, &path, value);
+        // The organization value is already the whole claim. Joining applies
+        // only when both sides are lists, which is what this mapper wrote before.
+        self.put_at(Kind::Organization, mapper, &path, value, false, true);
+    }
+
+    /// `firstName` and `lastName` joined. Empty when both are empty.
+    /// `FullNameMapper.setClaim` omits `name` in that case. The account
+    /// display name is not the claim.
+    fn full_name(&self) -> String {
+        let parts: Vec<&str> = [
+            &self.subject.profile.given_name,
+            &self.subject.profile.family_name,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|part| !part.is_empty())
+        .collect();
+        parts.join(" ")
+    }
+
+    /// Standard claims named in the `claims` parameter whose `essential` is
+    /// boolean true (`ClaimsParameterTokenMapper.putClaims`). A missing
+    /// `essential`, a false one, or any other JSON type stays out. Only
+    /// `name`, `given_name`, `family_name`, `preferred_username` and `email`
+    /// are copied; the other supported names are already on the token.
+    fn requested_standard(&mut self, mapper: &ProtocolMapper) {
+        let section = match self.target {
+            Target::Id => "id_token",
+            Target::UserInfo => "userinfo",
+            Target::Access | Target::Introspection | Target::TokenResponse => return,
+        };
+        let Some(claims) = self
+            .sign_in
+            .claims_request
+            .as_ref()
+            .and_then(|request| request.get(section))
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        for name in [
+            "name",
+            "given_name",
+            "family_name",
+            "preferred_username",
+            "email",
+        ] {
+            if claims.get(name).and_then(|entry| entry.get("essential")) != Some(&Value::Bool(true))
+            {
+                continue;
+            }
+            let value = match name {
+                "name" => self.full_name(),
+                "given_name" => self.subject.profile.given_name.clone().unwrap_or_default(),
+                "family_name" => self.subject.profile.family_name.clone().unwrap_or_default(),
+                "preferred_username" => self.subject.username.clone().unwrap_or_default(),
+                "email" => self.subject.profile.email.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            if !value.is_empty() {
+                self.set(mapper, name, Value::String(value));
+            }
+        }
     }
 
     /// An essential claim the client asked for with a value
@@ -1147,7 +1848,13 @@ impl Run<'_> {
             return;
         }
         if let Some(value) = requested.get("value").and_then(Value::as_str) {
-            self.put(Kind::ClaimsParameterValue, mapper, None, json!(value));
+            self.put(
+                Kind::ClaimsParameterValue,
+                mapper,
+                None,
+                json!(value),
+                false,
+            );
         }
     }
 }
@@ -1168,8 +1875,9 @@ fn escape(name: &str) -> String {
 fn convert(json_type: Option<&str>, raw: &str) -> Option<Value> {
     match json_type {
         Some("boolean") => Some(Value::Bool(raw.eq_ignore_ascii_case("true"))),
-        Some("long") => raw.trim().parse::<i64>().ok().map(Value::from),
-        Some("int") => raw.trim().parse::<i32>().ok().map(Value::from),
+        // Keycloak `Long.valueOf` / `Integer.valueOf` do not trim.
+        Some("long") => java_integer::<i64>(raw).map(Value::from),
+        Some("int") => java_integer::<i32>(raw).map(Value::from),
         Some("JSON") => serde_json::from_str(raw)
             .ok()
             .filter(|value| shallow(value, MAX_CLAIM_DEPTH)),
@@ -1177,9 +1885,42 @@ fn convert(json_type: Option<&str>, raw: &str) -> Option<Value> {
     }
 }
 
-/// Write `value` at `path`, making the objects on the way. Lists join; a
-/// path through something that is not an object writes nothing.
-fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value) {
+/// A surrounding space is not part of a Java integer literal.
+fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
+    if raw != raw.trim() {
+        None
+    } else {
+        raw.parse().ok()
+    }
+}
+
+/// `checkAccessToken` writes these paths with `Access.addRole` (a set).
+fn access_role_claim(path: &[String]) -> bool {
+    match path {
+        [realm, roles] if realm == "realm_access" && roles == "roles" => true,
+        [resource, _, roles] if resource == "resource_access" && roles == "roles" => true,
+        _ => false,
+    }
+}
+
+/// Write `value` at `path`, making the objects on the way. A path through
+/// something that is not an object writes nothing. `multivalued` is
+/// `JsonUtils.mapClaim`: a value that is not a list is kept and the new
+/// value is added to that set. A single-valued write replaces. Two lists
+/// still join when the write is not multivalued, so an organization claim
+/// keeps the list it already built. `promote_scalar` is false for a role
+/// list: `AbstractUserRoleMappingMapper.mapClaim` replaces a value that is
+/// not already a collection. `repeat` is that role list's `addAll`: a role
+/// already in the list is written again, except on an access-token or
+/// introspection role set.
+fn insert_at(
+    claims: &mut Map<String, Value>,
+    path: &[String],
+    value: Value,
+    multivalued: bool,
+    promote_scalar: bool,
+    repeat: bool,
+) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
@@ -1191,6 +1932,29 @@ fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value) {
         match next {
             Value::Object(next) => object = next,
             _ => return,
+        }
+    }
+    if multivalued {
+        if let Some(existing) = object.get(last).cloned() {
+            if !promote_scalar && !matches!(existing, Value::Array(_)) {
+                object.insert(last.clone(), value);
+                return;
+            }
+            let mut items = match existing {
+                Value::Array(items) => items,
+                other => vec![other],
+            };
+            let incoming = match value {
+                Value::Array(more) => more,
+                one => vec![one],
+            };
+            for item in incoming {
+                if repeat || !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+            object.insert(last.clone(), Value::Array(items));
+            return;
         }
     }
     match (object.get_mut(last), value) {
@@ -1271,6 +2035,16 @@ impl Subject {
 
     /// The user's own values of an attribute.
     fn own_attribute(&self, name: &str) -> Vec<String> {
+        // `UserAdapter.getAttributeStream` returns `Stream.of(column)` for
+        // these names, one element even when the column is null. A stored
+        // attribute of the same name is not read.
+        if matches!(name, "username" | "email" | "firstName" | "lastName") {
+            return self
+                .property(name)
+                .filter(|value| !value.is_empty())
+                .into_iter()
+                .collect();
+        }
         // Whether a number is verified is about the number beside it: both
         // come from the same place.
         let stored = if name == "phoneNumberVerified" {
@@ -1289,6 +2063,11 @@ impl Subject {
     /// first group's that has any (its parents' when it has none itself);
     /// with `aggregate`, all of them together.
     fn attribute(&self, name: &str, aggregate: bool) -> Vec<String> {
+        // That column stream is never empty, so an empty account field still
+        // keeps a group attribute out unless aggregate is on.
+        if !aggregate && matches!(name, "username" | "email" | "firstName" | "lastName") {
+            return self.own_attribute(name);
+        }
         let mut values = self.own_attribute(name);
         if !values.is_empty() && !aggregate {
             return values;
@@ -1675,24 +2454,51 @@ mod tests {
             );
             assert_eq!(claims, json!({"org": {"dept": expected}}), "{json_type}");
         }
-        // What does not convert is left out, not written as null.
-        for (json_type, raw) in [("long", "x"), ("int", "9000000000"), ("JSON", "{")] {
+        // A single-valued claim leaves out what does not convert.
+        // `Long.valueOf` and `Integer.valueOf` reject a surrounding space.
+        for (json_type, raw) in [
+            ("long", "x"),
+            ("int", "9000000000"),
+            ("JSON", "{"),
+            ("int", " 7"),
+            ("int", "7 "),
+            ("long", " 9"),
+            ("long", "9 "),
+        ] {
             let claims = run(
                 &[attribute("c", json_type, &[])],
                 Target::Access,
                 &user(json!({"a": [raw]})),
             );
-            assert_eq!(claims, json!({}), "{json_type}");
+            assert_eq!(claims, json!({}), "{json_type} {raw:?}");
         }
     }
 
     #[test]
     fn multivalued_attributes_are_lists_and_join_at_one_claim() {
         let all = attribute("c", "int", &[(MULTIVALUED, "true")]);
+        // A value `Integer.valueOf` rejects stays in the list as null.
+        let subject = user(json!({"a": ["8", " 7"]}));
+        assert_eq!(
+            run(std::slice::from_ref(&all), Target::Access, &subject),
+            json!({"c": [8, null]})
+        );
+        let subject = user(json!({"a": [" 7"]}));
+        assert_eq!(
+            run(std::slice::from_ref(&all), Target::Access, &subject),
+            json!({"c": [null]})
+        );
         let subject = user(json!({"a": ["1", "2"]}));
         assert_eq!(
             run(&[all.clone(), all], Target::Access, &subject),
             json!({"c": [1, 2]})
+        );
+        // `"true".equals`: `TRUE` is not multivalued, so only the first value.
+        let upper = attribute("c", "int", &[(MULTIVALUED, "TRUE")]);
+        let subject = user(json!({"a": ["8", "9"]}));
+        assert_eq!(
+            run(std::slice::from_ref(&upper), Target::Access, &subject),
+            json!({"c": 8})
         );
     }
 
@@ -1783,6 +2589,18 @@ mod tests {
             run(&[groups("false")], Target::Access, &subject),
             json!({"groups": ["child"]})
         );
+        let omitted = access("oidc-group-membership-mapper", &[(CLAIM_NAME, "groups")]);
+        assert_eq!(
+            run(&[omitted], Target::Access, &subject),
+            json!({"groups": ["child"]})
+        );
+        for stored in ["", "TRUE"] {
+            assert_eq!(
+                run(&[groups(stored)], Target::Access, &subject),
+                json!({"groups": ["child"]}),
+                "{stored:?}"
+            );
+        }
     }
 
     #[test]
@@ -1855,6 +2673,87 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_client_audience_does_not_fall_back() {
+        let empty = access(
+            "oidc-audience-mapper",
+            &[
+                (CLIENT_AUDIENCE, ""),
+                (CUSTOM_AUDIENCE, "https://custom.example.test"),
+            ],
+        );
+        let blank = access(
+            "oidc-audience-mapper",
+            &[
+                (CLIENT_AUDIENCE, "   "),
+                (CUSTOM_AUDIENCE, "https://custom.example.test"),
+            ],
+        );
+        assert!(with_roles(&[empty], Target::Access).audiences.is_empty());
+        assert!(with_roles(&[blank], Target::Access).audiences.is_empty());
+    }
+
+    #[test]
+    fn an_admin_api_audience_is_the_realm_admin_url() {
+        let issuer = "https://id.example.test/realms/acme";
+        let url = "https://id.example.test/admin/realms/acme";
+        assert_eq!(admin_api_audience(issuer, "acme"), url);
+        assert_eq!(admin_api_audience(&format!("{issuer}/"), "acme"), url);
+        let on = access(
+            "oidc-admin-api-audience-mapper",
+            &[
+                (IN_INTROSPECTION, "true"),
+                ("id.token.claim", "true"),
+                ("lightweight.claim", "true"),
+            ],
+        );
+        assert_eq!(validate(&on), Ok(()));
+        let client = TokenClient {
+            admin_api_audience: Some(url.into()),
+            ..TokenClient::default()
+        };
+        let run_at = |mappers: &[ProtocolMapper], target: Target| {
+            evaluate(
+                mappers,
+                target,
+                &client,
+                &Subject::default(),
+                &SignIn::default(),
+                (&RoleClaims::default()).into(),
+                usize::MAX,
+            )
+        };
+        assert_eq!(
+            run_at(std::slice::from_ref(&on), Target::Access).audiences,
+            [url]
+        );
+        assert_eq!(
+            run_at(std::slice::from_ref(&on), Target::Introspection).audiences,
+            [url]
+        );
+        assert!(run_at(std::slice::from_ref(&on), Target::Id)
+            .audiences
+            .is_empty());
+        assert!(run_at(&[on], Target::UserInfo).audiences.is_empty());
+        let intro_only = mapper(
+            "oidc-admin-api-audience-mapper",
+            &[(IN_ACCESS, "false"), (IN_INTROSPECTION, "true")],
+        );
+        assert!(run_at(std::slice::from_ref(&intro_only), Target::Access)
+            .audiences
+            .is_empty());
+        assert_eq!(
+            run_at(&[intro_only], Target::Introspection).audiences,
+            [url]
+        );
+        assert!(run_at(
+            &[mapper("oidc-admin-api-audience-mapper", &[])],
+            Target::Access
+        )
+        .audiences
+        .is_empty());
+    }
+
+    #[test]
     fn no_mapper_writes_a_claim_the_server_relies_on() {
         for claim in RESERVED_CLAIMS {
             let mapper = attribute(claim, "String", &[]);
@@ -1895,7 +2794,6 @@ mod tests {
             mapper("oidc-audience-mapper", &[]),
             mapper("oidc-sub-mapper", &[(IN_ACCESS, "false")]),
             attribute("c", "decimal", &[]),
-            attribute("c", "String", &[(IN_TOKEN_RESPONSE, "true")]),
             attribute("a..b", "String", &[]),
             ProtocolMapper {
                 protocol: "saml".into(),
@@ -1905,6 +2803,256 @@ mod tests {
         for mapper in refused {
             assert!(validate(&mapper).is_err(), "accepted {mapper:?}");
         }
+        for note in [
+            IDENTITY_PROVIDER,
+            IDENTITY_PROVIDER_IDENTITY,
+            IMPERSONATOR_CLIENT,
+        ] {
+            let accepted = mapper(
+                "oidc-usersessionmodel-note-mapper",
+                &[(CLAIM_NAME, "c"), (SESSION_NOTE, note)],
+            );
+            assert!(validate(&accepted).is_ok(), "{note}");
+            assert!(is_session_note(note));
+        }
+        assert!(!is_session_note("FEDERATED_ACCESS_TOKEN"));
+        assert!(!is_session_note("IMPERSONATOR_ID"));
+        assert!(!is_session_note("IMPERSONATOR_USERNAME"));
+        let extra = mapper(
+            "oidc-usersessionmodel-note-mapper",
+            &[
+                (CLAIM_NAME, "c"),
+                (SESSION_NOTE, "client_request_param_custom"),
+            ],
+        );
+        assert!(validate(&extra).is_ok());
+        assert!(is_session_note("client_request_param_custom"));
+        assert!(is_client_request_param("client_request_param_custom"));
+        assert!(!is_session_note("client_request_param_"));
+        assert!(!is_client_request_param("client_request_param_"));
+        assert!(!is_session_note("client_request_param"));
+    }
+
+    #[test]
+    fn the_token_response_switch_is_exactly_true() {
+        let subject = user(json!({"a": ["forged"]}));
+        let on = mapper(
+            "oidc-hardcoded-claim-mapper",
+            &[
+                (CLAIM_NAME, "department"),
+                (CLAIM_VALUE, "eng"),
+                (JSON_TYPE, "String"),
+                (IN_ACCESS, "false"),
+                (IN_TOKEN_RESPONSE, "true"),
+            ],
+        );
+        assert!(validate(&on).is_ok());
+        assert_eq!(
+            run(std::slice::from_ref(&on), Target::TokenResponse, &subject)["department"],
+            "eng"
+        );
+        assert!(run(&[on], Target::Access, &subject)
+            .as_object()
+            .unwrap()
+            .get("department")
+            .is_none());
+        for stored in ["false", "TRUE", "yes"] {
+            let off = mapper(
+                "oidc-hardcoded-claim-mapper",
+                &[
+                    (CLAIM_NAME, "department"),
+                    (CLAIM_VALUE, "eng"),
+                    (JSON_TYPE, "String"),
+                    (IN_TOKEN_RESPONSE, stored),
+                ],
+            );
+            assert!(
+                run(&[off], Target::TokenResponse, &subject)
+                    .as_object()
+                    .unwrap()
+                    .is_empty(),
+                "{stored}"
+            );
+        }
+        let absent = mapper(
+            "oidc-hardcoded-claim-mapper",
+            &[
+                (CLAIM_NAME, "department"),
+                (CLAIM_VALUE, "eng"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        assert!(run(&[absent], Target::TokenResponse, &subject)
+            .as_object()
+            .unwrap()
+            .is_empty());
+        let flagged = attribute("c", "String", &[(IN_TOKEN_RESPONSE, "true")]);
+        assert!(validate(&flagged).is_ok());
+        assert!(run(
+            std::slice::from_ref(&flagged),
+            Target::TokenResponse,
+            &subject
+        )
+        .as_object()
+        .unwrap()
+        .get("c")
+        .is_none());
+        assert_eq!(run(&[flagged], Target::Access, &subject)["c"], "forged");
+        let reserved = mapper(
+            "oidc-hardcoded-claim-mapper",
+            &[
+                (CLAIM_NAME, "access_token"),
+                (CLAIM_VALUE, "nope"),
+                (JSON_TYPE, "String"),
+                (IN_TOKEN_RESPONSE, "true"),
+            ],
+        );
+        assert!(validate(&reserved).is_ok());
+        assert!(run(&[reserved], Target::TokenResponse, &subject)
+            .as_object()
+            .unwrap()
+            .is_empty());
+        let note = mapper(
+            "oidc-usersessionmodel-note-mapper",
+            &[
+                (CLAIM_NAME, "from"),
+                (SESSION_NOTE, "client_id"),
+                (IN_ACCESS, "false"),
+                (IN_TOKEN_RESPONSE, "true"),
+            ],
+        );
+        let sign_in = SignIn {
+            notes: BTreeMap::from([("client_id".into(), "web".into())]),
+            ..SignIn::default()
+        };
+        let response = evaluate(
+            std::slice::from_ref(&note),
+            Target::TokenResponse,
+            &TokenClient::default(),
+            &subject,
+            &sign_in,
+            (&RoleClaims::default()).into(),
+            usize::MAX,
+        );
+        assert_eq!(response.claims.get("from"), Some(&json!("web")));
+        let access = evaluate(
+            &[note],
+            Target::Access,
+            &TokenClient::default(),
+            &subject,
+            &sign_in,
+            (&RoleClaims::default()).into(),
+            usize::MAX,
+        );
+        assert!(access.claims.get("from").is_none());
+    }
+
+    #[test]
+    fn a_pairwise_mapper_keeps_its_salt_and_sets_sub() {
+        let body = |config: Value| {
+            json!({
+                "name": "pairwise",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-sha256-pairwise-sub-mapper",
+                "config": config
+            })
+        };
+        let kept = ProtocolMapper::parse(&body(json!({
+            "pairwiseSubAlgorithmSalt": "salt-0123456789abcdef",
+            "sectorIdentifierUri": "https://app.example.test/sector.json"
+        })))
+        .unwrap();
+        assert_eq!(kept.config(PAIRWISE_SALT), Some("salt-0123456789abcdef"));
+        let generated = ProtocolMapper::parse(&body(json!({
+            "sectorIdentifierUri": "https://App.Example.Test/sector.json"
+        })))
+        .unwrap();
+        let salt = generated.config(PAIRWISE_SALT).unwrap();
+        assert!(Uuid::parse_str(salt).is_ok(), "{salt}");
+        assert!(ProtocolMapper::parse(&body(json!({
+            "pairwiseSubAlgorithmSalt": "salt",
+            "sectorIdentifierUri": "not a uri"
+        })))
+        .is_err());
+
+        let local = "6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f";
+        let subject = Subject {
+            id: local.into(),
+            ..Subject::default()
+        };
+        let client = TokenClient {
+            redirect_uris: vec!["https://web.example.test/cb".into()],
+            ..TokenClient::default()
+        };
+        let expected = "f4aa5950-c926-304b-b32e-1c57201ae990";
+        for target in [
+            Target::Access,
+            Target::Id,
+            Target::UserInfo,
+            Target::Introspection,
+        ] {
+            let mapped = evaluate(
+                std::slice::from_ref(&kept),
+                target,
+                &client,
+                &subject,
+                &SignIn::default(),
+                (&RoleClaims::default()).into(),
+                usize::MAX,
+            );
+            assert_eq!(mapped.subject.as_deref(), Some(expected), "{target:?}");
+            assert!(mapped.claims.get("sub").is_none());
+        }
+        assert_eq!(
+            pairwise_subject(std::slice::from_ref(&kept), &client, local).as_deref(),
+            Some(expected)
+        );
+        assert!(accepts_pairwise_sub(
+            std::slice::from_ref(&kept),
+            &client,
+            local,
+            expected
+        ));
+        assert!(!accepts_pairwise_sub(
+            std::slice::from_ref(&kept),
+            &client,
+            local,
+            local
+        ));
+
+        let redirects = ProtocolMapper::parse(&body(json!({
+            "pairwiseSubAlgorithmSalt": "salt-0123456789abcdef"
+        })))
+        .unwrap();
+        let one_host = TokenClient {
+            redirect_uris: vec![
+                "https://app.example.test/cb".into(),
+                "https://APP.example.test/other".into(),
+            ],
+            ..TokenClient::default()
+        };
+        assert_eq!(
+            pairwise_subject(std::slice::from_ref(&redirects), &one_host, local).as_deref(),
+            Some(expected)
+        );
+        let relative = TokenClient {
+            redirect_uris: vec!["/cb".into()],
+            root_url: Some("https://app.example.test".into()),
+            ..TokenClient::default()
+        };
+        assert_eq!(
+            pairwise_subject(std::slice::from_ref(&redirects), &relative, local).as_deref(),
+            Some(expected)
+        );
+        let split = TokenClient {
+            redirect_uris: vec![
+                "https://app.example.test/cb".into(),
+                "https://other.example.test/cb".into(),
+            ],
+            ..TokenClient::default()
+        };
+        assert_eq!(pairwise_subject(&[redirects], &split, local), None);
+        assert_eq!(pairwise_subject(&[kept], &client, ""), None);
     }
 
     #[test]
@@ -1955,6 +3103,19 @@ mod tests {
     }
 
     #[test]
+    fn a_display_name_is_not_the_full_name_claim() {
+        let mut subject = user(json!({}));
+        subject.profile.name = Some("Shown Name".into());
+        let claims = run(&builtin_mappers("profile"), Target::Id, &subject);
+        assert!(claims.get("name").is_none(), "{claims}");
+
+        subject.profile.given_name = Some("Ada".into());
+        subject.profile.family_name = Some("Lovelace".into());
+        let claims = run(&builtin_mappers("profile"), Target::Access, &subject);
+        assert_eq!(claims["name"], "Ada Lovelace");
+    }
+
+    #[test]
     fn a_phone_number_and_its_verification_come_from_one_place() {
         let mut subject = user(json!({"phoneNumberVerified": ["true"]}));
         subject.profile.phone_number = Some("+5511999990000".into());
@@ -1997,6 +3158,45 @@ mod tests {
     }
 
     #[test]
+    fn session_state_reaches_userinfo_with_the_same_switch_as_keycloak() {
+        let sign_in = SignIn {
+            session_id: Some("s".into()),
+            nonce: Some("n".into()),
+            ..SignIn::default()
+        };
+        let held = RoleClaims::default();
+        let roles = TokenRoles::from(&held);
+        let userinfo = |mapper: ProtocolMapper| {
+            evaluate(
+                &[mapper],
+                Target::UserInfo,
+                &TokenClient::default(),
+                &Subject::default(),
+                &sign_in,
+                roles,
+                usize::MAX,
+            )
+        };
+        let on = userinfo(mapper(
+            "oidc-session-state-mapper",
+            &[(IN_ACCESS, "true"), (IN_ID, "true"), (IN_USERINFO, "true")],
+        ));
+        assert_eq!(on.claims.get("session_state"), Some(&json!("s")));
+        let followed = userinfo(mapper("oidc-session-state-mapper", &[(IN_ID, "true")]));
+        assert_eq!(followed.claims.get("session_state"), Some(&json!("s")));
+        let off = userinfo(mapper(
+            "oidc-session-state-mapper",
+            &[(IN_ID, "true"), (IN_USERINFO, "false")],
+        ));
+        assert!(off.claims.get("session_state").is_none());
+        let nonce = userinfo(mapper(
+            "oidc-nonce-backwards-compatible-mapper",
+            &[(IN_USERINFO, "true")],
+        ));
+        assert!(nonce.claims.get("nonce").is_none());
+    }
+
+    #[test]
     fn older_exports_get_the_switches_keycloak_shows() {
         let effective = mapper(
             "oidc-usermodel-attribute-mapper",
@@ -2008,5 +3208,256 @@ mod tests {
         let origins = mapper("oidc-allowed-origins-mapper", &[]).effective();
         assert_eq!(origins.config[IN_ACCESS], "true");
         assert_eq!(origins.config[IN_INTROSPECTION], "true");
+    }
+
+    #[test]
+    fn older_mappers_keep_introspection_when_only_the_access_switch_is_false() {
+        let mut held = RoleClaims::default();
+        held.clients.insert("api".into(), vec!["call".into()]);
+        let roles = TokenRoles::from(&held);
+        let client = TokenClient {
+            client_id: "web".into(),
+            allowed_origins: vec!["https://app.example.test".into()],
+            ..TokenClient::default()
+        };
+        let seen = |kind: &str, config: &[(&str, &str)], target: Target| {
+            evaluate(
+                &[mapper(kind, config)],
+                target,
+                &client,
+                &Subject::default(),
+                &SignIn::default(),
+                roles,
+                usize::MAX,
+            )
+        };
+        let absent = [(IN_ACCESS, "false")];
+        let off = [(IN_ACCESS, "false"), (IN_INTROSPECTION, "false")];
+        let resolve = "oidc-audience-resolve-mapper";
+        assert_eq!(
+            seen(resolve, &absent, Target::Introspection).audiences,
+            ["api"]
+        );
+        assert!(seen(resolve, &absent, Target::Access).audiences.is_empty());
+        assert!(seen(resolve, &off, Target::Introspection)
+            .audiences
+            .is_empty());
+        let origins = "oidc-allowed-origins-mapper";
+        assert_eq!(
+            seen(origins, &absent, Target::Introspection).claims["allowed-origins"],
+            json!(["https://app.example.test"])
+        );
+        assert!(seen(origins, &absent, Target::Access)
+            .claims
+            .get("allowed-origins")
+            .is_none());
+        assert!(seen(origins, &off, Target::Introspection)
+            .claims
+            .get("allowed-origins")
+            .is_none());
+        let shown = mapper(resolve, &absent).effective();
+        assert_eq!(shown.config[IN_ACCESS], "false");
+        assert_eq!(shown.config[IN_INTROSPECTION], "true");
+        assert_eq!(
+            mapper(origins, &absent).effective().config[IN_INTROSPECTION],
+            "true"
+        );
+    }
+
+    #[test]
+    fn organization_scope_forms_do_not_mix() {
+        let asked = [
+            "openid".into(),
+            "organization:acme".into(),
+            "organization:other".into(),
+        ];
+        let form = classify_organization_scope(&asked, "organization").unwrap();
+        assert_eq!(
+            form,
+            Some(OrganizationScopeForm::Specific(vec![
+                "acme".into(),
+                "other".into()
+            ]))
+        );
+        assert_eq!(
+            classify_organization_scope(&["organization:*".into()], "organization").unwrap(),
+            Some(OrganizationScopeForm::All)
+        );
+        assert_eq!(
+            classify_organization_scope(&["organization".into()], "organization").unwrap(),
+            Some(OrganizationScopeForm::Any)
+        );
+        assert_eq!(
+            classify_organization_scope(
+                &["organization".into(), "organization:*".into()],
+                "organization"
+            ),
+            Err(OrganizationScopeRefusal::Mixed)
+        );
+        assert_eq!(
+            classify_organization_scope(&["reports:read".into()], "organization").unwrap(),
+            None
+        );
+        assert_eq!(
+            classify_organization_scope(&["organization:".into()], "organization").unwrap(),
+            None
+        );
+    }
+
+    fn on(kind: &str, config: &[(&str, &str)]) -> ProtocolMapper {
+        let mut mapper = mapper(kind, config);
+        for (key, value) in [
+            (IN_ACCESS, "true"),
+            (IN_ID, "true"),
+            (IN_INTROSPECTION, "true"),
+        ] {
+            mapper.config.entry(key.into()).or_insert(value.into());
+        }
+        mapper
+    }
+
+    #[test]
+    fn parameterized_scope_mappers_write_the_grant() {
+        let label = on(
+            PARAMETERIZED_SCOPE,
+            &[(CLAIM_NAME, "label"), (JSON_TYPE, "String")],
+        );
+        let mut quiet = on(
+            PARAMETERIZED_SCOPE,
+            &[(CLAIM_NAME, "quiet"), (JSON_TYPE, "String")],
+        );
+        quiet.config.insert(IN_ID.into(), "false".into());
+        quiet.config.insert(IN_INTROSPECTION.into(), "false".into());
+        let stolen = on(
+            PARAMETERIZED_USER_PROPERTY,
+            &[
+                (CLAIM_NAME, "stolen"),
+                (USER_ATTRIBUTE, "department"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        let flag = on(
+            PARAMETERIZED_SCOPE,
+            &[(CLAIM_NAME, "flag"), (JSON_TYPE, "boolean")],
+        );
+        let heard = on(PARAMETERIZED_AUDIENCE, &[]);
+        let actor = on(
+            PARAMETERIZED_CLIENT_SUB,
+            &[(CLAIM_NAME, "actor"), (JSON_TYPE, "String")],
+        );
+        let hidden = on(
+            PARAMETERIZED_USER_PROPERTY,
+            &[
+                (CLAIM_NAME, "hidden"),
+                (USER_ATTRIBUTE, "department"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        let seen = on(
+            PARAMETERIZED_USER_PROPERTY,
+            &[
+                (CLAIM_NAME, "seen"),
+                (USER_ATTRIBUTE, "department"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        for mapper in [
+            &label, &quiet, &stolen, &flag, &heard, &actor, &hidden, &seen,
+        ] {
+            assert_eq!(validate(mapper), Ok(()));
+        }
+        assert!(validate(&on(PARAMETERIZED_USER_PROPERTY, &[(CLAIM_NAME, "seen")])).is_err());
+
+        let bob = Subject {
+            attributes: json!({ "department": ["press"] })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            ..Subject::default()
+        };
+        let client = TokenClient {
+            parameterized: vec![
+                ParameterizedGrant {
+                    mapper_ids: vec![label.id, quiet.id, stolen.id],
+                    scope_type: "string".into(),
+                    repeatable: true,
+                    allow_user_data: true,
+                    values: vec!["west".into(), "east".into()],
+                    users: vec![Some(bob.clone())],
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![flag.id],
+                    scope_type: "boolean".into(),
+                    repeatable: false,
+                    values: vec!["TRUE".into(), "false".into()],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![heard.id],
+                    scope_type: "string".into(),
+                    values: vec!["https://api.example.test".into()],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![actor.id],
+                    scope_type: "string".into(),
+                    values: vec!["robot".into(), "missing".into()],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![hidden.id],
+                    scope_type: "username".into(),
+                    values: vec!["bob".into()],
+                    users: vec![Some(bob.clone())],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![seen.id],
+                    scope_type: "username".into(),
+                    repeatable: false,
+                    allow_user_data: true,
+                    values: vec!["bob".into()],
+                    users: vec![Some(bob)],
+                },
+            ],
+            service_account_subs: BTreeMap::from([("robot".into(), "sa-robot".into())]),
+            ..TokenClient::default()
+        };
+        let mappers = [label, quiet, stolen, flag, heard, actor, hidden, seen];
+        let run = |target: Target| {
+            evaluate(
+                &mappers,
+                target,
+                &client,
+                &Subject::default(),
+                &SignIn::default(),
+                (&RoleClaims::default()).into(),
+                usize::MAX,
+            )
+        };
+        let access = run(Target::Access);
+        assert_eq!(access.claims["label"], json!(["west", "east"]));
+        assert_eq!(access.claims["quiet"], json!(["west", "east"]));
+        assert_eq!(access.claims["flag"], json!(true));
+        assert!(access.claims.get("stolen").is_none());
+        assert_eq!(access.audiences, ["https://api.example.test"]);
+        assert_eq!(access.claims["actor"], json!("sa-robot"));
+        assert!(access.claims.get("hidden").is_none());
+        assert_eq!(access.claims["seen"], json!("press"));
+
+        let id = run(Target::Id);
+        assert_eq!(id.claims["label"], json!(["west", "east"]));
+        assert!(id.claims.get("quiet").is_none());
+        assert_eq!(id.claims["seen"], json!("press"));
+        assert_eq!(id.audiences, ["https://api.example.test"]);
+
+        let introspection = run(Target::Introspection);
+        assert_eq!(introspection.claims["label"], json!(["west", "east"]));
+        assert!(introspection.claims.get("quiet").is_none());
+        assert_eq!(introspection.claims["actor"], json!("sa-robot"));
+
+        let userinfo = run(Target::UserInfo);
+        assert!(userinfo.claims.is_empty());
+        assert!(userinfo.audiences.is_empty());
     }
 }

@@ -63,7 +63,12 @@ pub(super) async fn start(
         .split(' ')
         .map(str::to_string)
         .collect();
-    let locale = crate::ui::render::locale_for(headers, &ui_locales, None);
+    let kc_locale = crate::ui::render::selected_kc_locale(params.get("kc_locale").ok().flatten());
+    let locale = crate::ui::render::locale_for(
+        headers,
+        &ui_locales,
+        kc_locale.map(crate::ui::i18n::Locale::tag),
+    );
     let (request, client, policy) =
         match parse_request(state, &config, params, headers, Origin::Front).await {
             Ok(parsed) => parsed,
@@ -86,15 +91,27 @@ pub(super) async fn start(
         cookies: Vec::new(),
         in_browser: true,
         pending_step_up: None,
+        kc_locale,
     };
     let step = match advance(state, headers, client_ctx, &mut flow).await {
         Ok(step) => step,
         Err(rejection) => {
-            return rejection_response(state, headers, client_ctx, rejection, locale).await
+            let response = rejection_response(state, headers, client_ctx, rejection, locale).await;
+            return crate::ui::render::with_chosen_locale_cookie(
+                state,
+                response,
+                kc_locale.map(|picked| picked.tag()),
+            )
+            .await;
         }
     };
     if let Step::Done(response) = step {
-        return response;
+        return crate::ui::render::with_chosen_locale_cookie(
+            state,
+            response,
+            kc_locale.map(|picked| picked.tag()),
+        )
+        .await;
     }
     // A page is needed: store the interaction, bound to this browser.
     let secure = match state.global_settings().await {
@@ -111,15 +128,28 @@ pub(super) async fn start(
         Ok(created) => created,
         Err(e) => return e.into_response(),
     };
+    let mut needs_save = false;
     if let Some((org_id, pending)) = flow.pending_step_up.take() {
         created.state.organization_id = Some(org_id);
         created.state.pending_second_factor = Some(pending);
+        needs_save = true;
+    }
+    if let Some(picked) = kc_locale {
+        created.state.locale = Some(picked.tag().to_string());
+        needs_save = true;
+    }
+    if needs_save {
         if let Err(e) = interaction::save(state, &created).await {
             return e.into_response();
         }
     }
     let mut cookies = std::mem::take(&mut flow.cookies);
     cookies.extend(binding_cookie);
+    if let Some(picked) = kc_locale {
+        if let Some(cookie) = crate::ui::render::locale_cookie(secure, picked.tag()) {
+            cookies.push(cookie);
+        }
+    }
 
     if let Some(hint) = hint {
         if let Some(url) = provider_to_go_to(state, &flow, hint.as_deref(), created.id).await {
@@ -420,17 +450,20 @@ pub(crate) async fn flow_for(
         cookies: Vec::new(),
         in_browser,
         pending_step_up: None,
+        kc_locale: None,
     })
 }
 
 /// Descriptions for the consent screen, per scope. In a realm a client scope
 /// is shown with its own text, or not at all, as it says
-/// (`display.on.consent.screen`, `consent.screen.text`).
+/// (`display.on.consent.screen`, `consent.screen.text`). A client is a line
+/// of its own only when its attribute is the word `true`.
 pub(crate) async fn scope_descriptions(
-    client_id: &str,
+    client: &OAuthClient,
     scopes: &[String],
     strings: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, ApiError> {
+    let client_id = client.client_id.as_str();
     let client_scopes = match crate::keycloak::current() {
         Some(realm) => {
             crate::keycloak::claims::configuration(&realm, client_id)
@@ -445,17 +478,26 @@ pub(crate) async fn scope_descriptions(
             .iter()
             .find(|s| !s.api && s.matches_requested(name))
     };
-    Ok(scopes
+    // `OrderedModelComparator`: lower `gui.order` first. A scope with no
+    // order, or one that is not a client scope, sorts as 10000, and equal
+    // orders keep the order they were asked in.
+    let mut shown: Vec<(i32, Value)> = scopes
         .iter()
         .filter(|name| client_scope(name).is_none_or(|s| s.on_consent_screen()))
         .map(|scope| {
+            let order = client_scope(scope)
+                .map(|scope| scope.gui_order())
+                .unwrap_or(10_000);
             // `${…}` names a message of Keycloak's themes: the built-in
             // scopes, which have texts here.
             if let Some(text) = client_scope(scope)
                 .and_then(|s| s.consent_text())
                 .filter(|text| !text.starts_with("${"))
             {
-                return serde_json::json!({ "name": scope, "description": text });
+                return (
+                    order,
+                    serde_json::json!({ "name": scope, "description": text }),
+                );
             }
             let key = format!("scope.{scope}");
             let description = strings.get(&key).cloned().unwrap_or_else(|| {
@@ -464,7 +506,57 @@ pub(crate) async fn scope_descriptions(
                     strings.get("scope.api").cloned().unwrap_or_default()
                 )
             });
-            serde_json::json!({ "name": scope, "description": description })
+            (
+                order,
+                serde_json::json!({ "name": scope, "description": description }),
+            )
         })
-        .collect())
+        .collect();
+    if let Some((order, text)) = client_consent_line(client).await? {
+        shown.push((
+            order,
+            serde_json::json!({ "name": client_id, "description": text }),
+        ));
+    }
+    shown.sort_by_key(|(order, _)| *order);
+    Ok(shown.into_iter().map(|(_, scope)| scope).collect())
+}
+
+/// The client as one consent line (`ClientModel.isDisplayOnConsentScreen`).
+/// Off unless `display.on.consent.screen` is the word `true`. The text is
+/// `consent.screen.text` when it is not blank, else the client name, else
+/// the Keycloak `clientId`.
+async fn client_consent_line(client: &OAuthClient) -> Result<Option<(i32, String)>, ApiError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(None);
+    };
+    let extras = realm
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("the client's consent line", e))?;
+    let attr = |name: &str| {
+        extras
+            .as_ref()
+            .and_then(|extras| extras.pointer(&format!("/attributes/{name}")))
+            .and_then(Value::as_str)
+    };
+    if !attr("display.on.consent.screen").is_some_and(|value| value.eq_ignore_ascii_case("true")) {
+        return Ok(None);
+    }
+    let order = hekatekey_identity::keycloak_storage::gui_order_of(attr("gui.order"));
+    let text = match attr("consent.screen.text") {
+        Some(text) if !text.trim().is_empty() => text.to_string(),
+        _ => match client
+            .metadata
+            .localized_value("client_name", None)
+            .filter(|name| !name.trim().is_empty())
+        {
+            Some(name) => name.to_string(),
+            None => crate::keycloak::client_ids::published(&client.client_id)
+                .await
+                .map_err(|e| crate::internal_error("the client's id", e))?,
+        },
+    };
+    Ok(Some((order, text)))
 }

@@ -437,6 +437,68 @@ fn redirect_uris_match_exactly() {
     }
 }
 
+// req: keycloak-redirect-oidc-params
+
+#[test]
+fn a_redirect_uri_that_already_carries_an_oidc_response_parameter_is_refused() {
+    for uri in [
+        "https://app.example.com/cb?state=1",
+        "https://app.example.com/cb?STATE=1",
+        "https://app.example.com/cb?%73tate=1",
+        "https://app.example.com/cb?from=1&code=2",
+        "https://app.example.com/cb?session_state=s",
+        "https://app.example.com/cb?kc_action=UPDATE_PASSWORD",
+        "https://app.example.com/cb?kc_action_status=success",
+        "https://app.example.com/bye?iss=https://idp.example",
+    ] {
+        let err = validate(json!({ "redirect_uris": [uri] })).unwrap_err();
+        assert_eq!(err.code, RegistrationErrorCode::InvalidRedirectUri, "{uri}");
+        assert!(
+            err.description.contains("OIDC response parameter"),
+            "{uri}: {}",
+            err.description
+        );
+    }
+    let logout = validate(json!({
+        "redirect_uris": ["https://app.example.com/cb"],
+        "post_logout_redirect_uris": ["https://app.example.com/bye?session_state=s"]
+    }))
+    .unwrap_err();
+    assert!(
+        logout.description.contains("OIDC response parameter"),
+        "{}",
+        logout.description
+    );
+    let kept = "https://app.example.com/cb?from=desk";
+    let meta = validate(json!({
+        "redirect_uris": [kept],
+        "post_logout_redirect_uris": ["https://app.example.com/bye?from=desk"]
+    }))
+    .unwrap();
+    let c = client(meta);
+    assert!(c.redirect_uri_matches(kept));
+    assert!(!c.redirect_uri_matches("https://app.example.com/cb?from=desk&state=1"));
+    assert!(c.post_logout_redirect_uri_matches("https://app.example.com/bye?from=desk"));
+    // A URI stored before this check still does not match.
+    let stored = ClientMetadata::from_json(&json!({
+        "redirect_uris": ["https://app.example.com/cb?state=1"],
+        "post_logout_redirect_uris": ["https://app.example.com/bye?iss=1"]
+    }))
+    .unwrap();
+    let stored = client(stored);
+    assert!(!stored.redirect_uri_matches("https://app.example.com/cb?state=1"));
+    assert!(!stored.post_logout_redirect_uri_matches("https://app.example.com/bye?iss=1"));
+    assert!(redirect_uri_carries_oidc_response_param(
+        "https://app.example.com/cb#error=access_denied"
+    ));
+    assert!(!redirect_uri_carries_oidc_response_param(
+        "https://app.example.com/cb#from=desk"
+    ));
+    assert!(!redirect_uri_carries_oidc_response_param(
+        "https://app.example.com/cb?code_challenge=abc"
+    ));
+}
+
 // req: rfc8252-7.3-a, rfc9700-4.1.3-b
 
 #[test]

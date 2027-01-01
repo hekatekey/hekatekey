@@ -267,20 +267,37 @@ async fn client(
     check_policy(admin, &before, wanted, fapi, &settings.tokens)
         .map_err(|e| problem(e.status, &e.message))?;
     let policy = administrator_policy(settings);
-    let metadata = prepare_metadata(state, settings, &policy, &new.parts.metadata)
+    let mut raw = new.parts.metadata.clone();
+    super::clients::absorb_rotated_secret(&mut raw)
+        .await
+        .map_err(|e| problem(e.status, &e.message))?;
+    let metadata = prepare_metadata(state, settings, &policy, &raw)
         .await
         .map_err(|_| {
             let message = "its software statement or its sector_identifier_uri was refused";
             problem(StatusCode::BAD_REQUEST, message)
         })?;
     let client_id = hekatekey_client_id(realm, &new.client_id);
+    let mut extras = new.parts.extras;
     let issued = if metadata.auth_method().uses_secret() {
+        let generated = new.secret.is_none();
         let plaintext = new.secret.as_ref().map(|secret| secret.to_string());
         let plaintext = plaintext.unwrap_or_else(generate_client_secret);
         let ttl = settings.clients.secret_ttl;
         let issued = issue_given_secret(state, &client_id, true, ttl, plaintext)
             .await
             .map_err(|reply| KcError::raw(axum::response::IntoResponse::into_response(reply)))?;
+        if generated {
+            let attrs = extras
+                .entry("attributes")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(map) = attrs.as_object_mut() {
+                map.entry("client.secret.creation.time".to_string())
+                    .or_insert_with(|| {
+                        serde_json::json!(chrono::Utc::now().timestamp().to_string())
+                    });
+            }
+        }
         Some(IssuedSecret {
             hash: issued.hash,
             sealed: issued.sealed,
@@ -295,9 +312,11 @@ async fn client(
         metadata,
         secret: None,
         secret_generated: false,
+        rotated_secret: None,
+        rotated_secret_masked: false,
         issued,
         policy: new.parts.policy,
-        extras: new.parts.extras,
+        extras,
         scopes: new.scopes,
         enabled: new.enabled,
         authorization: new.authorization,

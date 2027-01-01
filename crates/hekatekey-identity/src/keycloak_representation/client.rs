@@ -6,12 +6,15 @@
 //! takes them back from there. The parts without a place (`rootUrl`,
 //! `description`, other attributes, ...) are stored as they are and returned.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{flag, mapper, Refusal};
+use crate::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
 use crate::keycloak_client::{
-    apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
+    apply_attributes, attributes_of, post_logout_uris, set_grant, stray_grant_switch, PKCE_METHOD,
     POST_LOGOUT_REDIRECT_URIS,
 };
 use crate::keycloak_realm::{self, client_lifetimes};
@@ -20,12 +23,16 @@ use crate::oauth_client::{
     OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
     GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
+use crate::parameterized_scope;
 use crate::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use crate::storage::StoredClientPolicy;
 use crate::web_origin::is_origin;
 
 /// The namespace of client representation ids.
 const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x6b9f_1d3e_8a4c_4f0e_9d2b_7c5a_3e1f_0a01);
+
+/// Keycloak `Constants.REALM_CLIENT`. Computed on read, never stored.
+const REALM_CLIENT: &str = "realm_client";
 
 /// Keys of a ClientRepresentation kept as they are.
 const EXTRA_KEYS: &[&str] = &[
@@ -38,7 +45,25 @@ const EXTRA_KEYS: &[&str] = &[
     "alwaysDisplayInConsole",
     "fullScopeAllowed",
     "surrogateAuthRequired",
+    "notBefore",
 ];
+
+/// The client's `notBefore`, in epoch seconds. Missing, `0`, and anything
+/// outside `1..=i32::MAX` are no clock.
+pub fn not_before_seconds(extras: &Map<String, Value>) -> i64 {
+    extras
+        .get("notBefore")
+        .and_then(Value::as_i64)
+        .filter(|seconds| (1..=i64::from(i32::MAX)).contains(seconds))
+        .unwrap_or(0)
+}
+
+/// Whether a token from `issued_at` (epoch seconds) is older than
+/// `not_before`. The same second is accepted, as in Keycloak
+/// (`TokenManager.NotBeforeCheck`).
+pub fn issued_before(not_before: i64, issued_at: i64) -> bool {
+    not_before > 0 && issued_at < not_before
+}
 
 /// The representation id of a client.
 pub fn client_uuid(client_id: &str) -> Uuid {
@@ -62,13 +87,20 @@ fn redirect_origin_of(uri: &str) -> Option<String> {
     is_origin(&origin).then_some(origin)
 }
 
-/// The origins `webOrigins` names besides the redirect URIs' own (`+`),
-/// which are always allowed.
+/// The stored `webOrigins`: explicit origins, and `+` when it is written.
+/// `+` is Keycloak's include-redirects sentinel. It is kept so a later
+/// token expands the redirect URIs only then.
 fn origins(value: &Value) -> Result<Vec<String>, String> {
     let mut origins = Vec::new();
     for raw in value.as_array().into_iter().flatten() {
         let raw = raw.as_str().unwrap_or_default();
-        if raw == "+" || raw.is_empty() {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw == "+" {
+            if !origins.iter().any(|origin| origin == "+") {
+                origins.push("+".to_string());
+            }
             continue;
         }
         let origin = raw.trim_end_matches('/').to_ascii_lowercase();
@@ -135,7 +167,17 @@ fn attributes(
     all.extend(keycloak_realm::client_lifetime_attributes(
         &policy.lifetimes,
     ));
+    // A padded `true` for a grant that is off has no home in `grant_types`.
+    // Leaving it here makes the next update trim it on.
+    all.retain(|name, value| !stray_grant_switch(name, value, metadata));
     all
+}
+
+/// Keycloak `ModelToRepresentation.isRealmClient` for a normal realm: only
+/// `realm-management` and `broker`. There is no admin realm, so a client id
+/// ending in `-realm` is not one.
+fn is_realm_client(client_id: &str) -> bool {
+    client_id == REALM_MANAGEMENT || client_id == BROKER
 }
 
 fn frontchannel_logout(metadata: &Map<String, Value>, extras: &Map<String, Value>) -> bool {
@@ -160,7 +202,12 @@ pub fn representation(
             .cloned()
             .unwrap_or_else(|| Value::Array(vec![]))
     };
-    let attributes = attributes(&metadata, extras, policy);
+    let mut attributes = attributes(&metadata, extras, policy);
+    // `String.valueOf(boolean)`: always present, and it replaces a stored value.
+    attributes.insert(
+        REALM_CLIENT.into(),
+        is_realm_client(keycloak_id).to_string().into(),
+    );
     // As written (with `+` or explicit redirect-URI origins kept by realm
     // import) while it still matches the extra origins in force on the policy.
     let redirect_origins: Vec<String> = metadata
@@ -204,7 +251,7 @@ pub fn representation(
         "alwaysDisplayInConsole": extras.get("alwaysDisplayInConsole").cloned().unwrap_or(Value::Bool(false)),
         "surrogateAuthRequired": extras.get("surrogateAuthRequired").cloned().unwrap_or(Value::Bool(false)),
         "nodeReRegistrationTimeout": -1,
-        "notBefore": 0,
+        "notBefore": not_before_seconds(extras),
         "attributes": attributes,
         "access": { "view": true, "configure": true, "manage": true }
     });
@@ -262,6 +309,11 @@ pub fn given_scopes(
                     "{key}: client scope {name} has protocol {protocol:?}, expected {:?}",
                     crate::protocol_mapper::OPENID_CONNECT
                 )));
+            }
+            if !optional && parameterized_scope::stored(scope) {
+                return Err(Refusal::invalid(
+                    "Can't assign a Parameterized Scope to a Client as a Default Scope",
+                ));
             }
             if !links.iter().any(|(id, _)| *id == scope.scope_id) {
                 links.push((scope.scope_id, optional));
@@ -357,6 +409,8 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         mut policy,
     } = base;
     let mut attributes = attributes(&base, &extras, &policy);
+    // Keycloak skips this key on write. A value already stored is dropped too.
+    attributes.remove(REALM_CLIENT);
     let uses_frontchannel =
         flag(body, "frontchannelLogout").unwrap_or_else(|| frontchannel_logout(&base, &extras));
     if let Some(protocol) = body.get("protocol").and_then(Value::as_str) {
@@ -424,8 +478,15 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
             None => metadata.remove("client_name"),
         };
     }
+    if let Some(root) = nonempty_str(body.get("rootUrl")) {
+        safe_root(root).map_err(Refusal::invalid)?;
+    }
     if let Some(uris) = body.get("redirectUris") {
-        metadata.insert("redirect_uris".into(), uris.clone());
+        let root = requested_root(body, &extras);
+        metadata.insert(
+            "redirect_uris".into(),
+            resolve_redirect_uris(root, uris).map_err(Refusal::invalid)?,
+        );
     }
     let kind = body.get("clientAuthenticatorType").and_then(Value::as_str);
     let current_method = metadata
@@ -474,6 +535,9 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         .into_iter()
         .flatten()
     {
+        if name == REALM_CLIENT {
+            continue;
+        }
         match value {
             Value::Null => attributes.remove(name),
             Value::String(s) if s.trim().is_empty() => attributes.remove(name),
@@ -481,7 +545,30 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
             other => attributes.insert(name.clone(), Value::String(other.to_string())),
         };
     }
+    let saved_jwt_idp = metadata.get("jwt_authorization_grant_idp").cloned();
+    let saved_jwt_aud = metadata.get("jwt_authorization_grant_audience").cloned();
     apply_attributes(&attributes, uses_frontchannel, &mut metadata).map_err(Refusal::invalid)?;
+    let incoming_attrs = body.get("attributes").and_then(Value::as_object);
+    if !incoming_attrs.is_some_and(|a| a.contains_key("oauth2.jwt.authorization.grant.idp")) {
+        match saved_jwt_idp {
+            Some(raw) => {
+                metadata.insert("jwt_authorization_grant_idp".into(), raw);
+            }
+            None => {
+                metadata.remove("jwt_authorization_grant_idp");
+            }
+        }
+    }
+    if !incoming_attrs.is_some_and(|a| a.contains_key("oauth2.jwt.authorization.grant.audience")) {
+        match saved_jwt_aud {
+            Some(raw) => {
+                metadata.insert("jwt_authorization_grant_audience".into(), raw);
+            }
+            None => {
+                metadata.remove("jwt_authorization_grant_audience");
+            }
+        }
+    }
     if metadata.get("grant_types") == Some(&json!([])) {
         return Err(Refusal::invalid(
             "a client needs a flow: the standard flow, direct access grants, service accounts, \
@@ -512,12 +599,134 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
     if (body.get("fullScopeAllowed")).is_some_and(|full| !full.is_null() && !full.is_boolean()) {
         return Err(Refusal::invalid("fullScopeAllowed is true or false"));
     }
-    let extras = kept_fields(body, attributes, &metadata, extras);
+    let mut extras = kept_fields(body, attributes, &metadata, extras);
+    // `0` and `null` remove the key, so a later read is 0. An omitted field
+    // stays. A value outside `0..=i32::MAX` is the same refusal as a realm.
+    normalize_not_before(body, &mut extras)?;
     Ok(ClientParts {
         metadata,
         extras,
         policy,
     })
+}
+
+/// Store `notBefore` as a positive `i32` of epoch seconds, or drop it.
+fn normalize_not_before(
+    body: &Map<String, Value>,
+    extras: &mut Map<String, Value>,
+) -> Result<(), Refusal> {
+    match body.get("notBefore") {
+        None => Ok(()),
+        Some(Value::Null) => {
+            extras.remove("notBefore");
+            Ok(())
+        }
+        Some(value) => {
+            let seconds = value
+                .as_i64()
+                .filter(|seconds| (0..=i64::from(i32::MAX)).contains(seconds));
+            let Some(seconds) = seconds else {
+                return Err(Refusal::invalid(
+                    "notBefore: seconds since the epoch, or 0 for no limit",
+                ));
+            };
+            if seconds == 0 {
+                extras.remove("notBefore");
+            } else {
+                extras.insert("notBefore".into(), json!(seconds));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `rootUrl` from this update, or the one already stored when the update
+/// leaves it out. An empty value clears it.
+fn requested_root<'a>(
+    body: &'a Map<String, Value>,
+    extras: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    if body.contains_key("rootUrl") {
+        nonempty_str(body.get("rootUrl"))
+    } else {
+        nonempty_str(extras.get("rootUrl"))
+    }
+}
+
+fn nonempty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Redirect URIs as stored. One that starts with a single `/` is joined to
+/// `rootUrl`. Keycloak resolves that at request time; here the absolute URI
+/// is what authorization matches. `//host` is not a path. A relative URI
+/// needs an https root, or http on a loopback host.
+fn resolve_redirect_uris(root: Option<&str>, uris: &Value) -> Result<Value, String> {
+    let list = uris
+        .as_array()
+        .ok_or_else(|| "redirectUris must be a list".to_string())?;
+    let mut resolved = Vec::with_capacity(list.len());
+    for uri in list {
+        let raw = uri
+            .as_str()
+            .ok_or_else(|| "redirectUris must be strings".to_string())?
+            .trim();
+        resolved.push(resolve_redirect_uri(root, raw)?);
+    }
+    Ok(json!(resolved))
+}
+
+fn resolve_redirect_uri(root: Option<&str>, raw: &str) -> Result<String, String> {
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        let root = root.ok_or_else(|| format!("{raw:?} is relative and rootUrl is not set"))?;
+        let base = safe_root(root)?;
+        return Ok(format!("{base}{raw}"));
+    }
+    Ok(raw.to_string())
+}
+
+/// An absolute https origin, or http on a loopback host, with no userinfo,
+/// query or fragment. A trailing slash on the path is dropped so `/callback`
+/// joins once.
+fn safe_root(raw: &str) -> Result<String, String> {
+    let url =
+        url::Url::parse(raw).map_err(|_| "rootUrl must be a valid absolute URL".to_string())?;
+    if url.fragment().is_some() {
+        return Err("rootUrl must not contain a fragment".into());
+    }
+    if url.query().is_some() {
+        return Err("rootUrl must not contain a query".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("rootUrl must not contain userinfo".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "rootUrl must be an http or https URL with a host".to_string())?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err("rootUrl must use https (http only on a loopback host)".into());
+        }
+        _ => return Err("rootUrl must be an http or https URL".into()),
+    }
+    let port = match (url.scheme(), url.port()) {
+        ("https", None | Some(443)) | ("http", None | Some(80)) => String::new(),
+        (_, Some(port)) => format!(":{port}"),
+        _ => String::new(),
+    };
+    let path = url.path().trim_end_matches('/');
+    Ok(format!("{}://{host}{port}{path}", url.scheme()))
 }
 
 /// The fields of `body`, over the ones `kept` before, and those of its
@@ -546,6 +755,7 @@ pub(crate) fn kept_fields(
         POST_LOGOUT_REDIRECT_URIS => value.as_str().is_some_and(|v| v.contains('+')),
         PKCE_METHOD => public,
         name if keycloak_realm::is_client_lifetime(name) => false,
+        name if stray_grant_switch(name, value, metadata) => false,
         _ => !in_force.contains_key(name),
     });
     kept.insert("attributes".into(), Value::Object(attributes));
@@ -594,6 +804,11 @@ pub fn authorization_services(
     }
     Ok(AuthorizationServices { enabled, settings })
 }
+
+/// Why [`is_valid_client_id`] refused `clientId`.
+pub const CLIENT_ID_REFUSAL: &str =
+    "clientId: 1 to 255 safe URI characters (letters, digits, - . _ ~ : / without \
+     traversal, query, fragment or percent-encoding)";
 
 /// Validate a Keycloak `clientId`.
 ///
@@ -649,6 +864,74 @@ pub fn is_valid_client_id(raw: &str) -> bool {
     !raw.split('/').any(|seg| seg == "." || seg == "..")
 }
 
+const UNTERMINATED_ESCAPE: &str = "Invalid search query: unterminated escape sequence";
+
+/// Keycloak `SearchQueryUtils.getFields`: the `q` parameter of `GET /clients`.
+///
+/// Pairs are `name:value`, separated by spaces. Quotes wrap a name or a value
+/// that contains a space. A backslash escapes a quote or another backslash;
+/// a backslash at the end is refused. A token with no colon is skipped. When
+/// a name is repeated, the last value wins.
+pub fn attribute_query(query: &str) -> Result<HashMap<String, String>, &'static str> {
+    let chars: Vec<char> = query.trim().chars().collect();
+    let mut fields = HashMap::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (name, next) = read_search_token(&chars, i, true)?;
+        i = next;
+        if i >= chars.len() || chars[i] == ' ' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let (value, next) = read_search_token(&chars, i, false)?;
+        i = next + 1;
+        fields.insert(name, value);
+    }
+    Ok(fields)
+}
+
+/// One name or value, as `SearchQueryUtils.getFields` reads it.
+///
+/// `stop_at_colon` is the name: the loop ends on `:`. A value does not.
+fn read_search_token(
+    chars: &[char],
+    mut i: usize,
+    stop_at_colon: bool,
+) -> Result<(String, usize), &'static str> {
+    let mut in_quotes = false;
+    let mut internal = false;
+    let mut token = String::new();
+    while i < chars.len() && !(stop_at_colon && chars[i] == ':') {
+        if chars[i] == '\\' {
+            if i + 1 >= chars.len() {
+                return Err(UNTERMINATED_ESCAPE);
+            }
+            if chars[i + 1] == '"' {
+                i += 1;
+            } else if chars[i + 1] == '\\' {
+                i += 2;
+                continue;
+            }
+        } else if chars[i] == '"' {
+            if !in_quotes && !token.is_empty() {
+                internal = true;
+            } else if internal {
+                internal = false;
+            } else {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+        } else if chars[i] == ' ' && !in_quotes {
+            break;
+        }
+        token.push(chars[i]);
+        i += 1;
+    }
+    Ok((token, i))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,13 +962,166 @@ mod tests {
             ])
         );
         assert!(!parts.policy.first_party && parts.policy.require_pkce);
-        assert_eq!(parts.policy.web_origins, ["https://b.test"]);
+        assert_eq!(parts.policy.web_origins, ["+", "https://b.test"]);
         assert_eq!(parts.extras["description"], "Ours");
         assert_eq!(parts.extras["attributes"], json!({ "acme.owner": "ops" }));
         // What is left out stays.
         let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
         assert!(!again.metadata.contains_key("client_name"));
         assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn a_padded_true_grant_stays_off_when_the_update_omits_it() {
+        let mut base = ClientParts::new(false);
+        base.metadata.insert(
+            "grant_types".into(),
+            json!(["authorization_code", "refresh_token"]),
+        );
+        base.extras.insert(
+            "attributes".into(),
+            json!({
+                "oidc.ciba.grant.enabled": " true ",
+                "oauth2.device.authorization.grant.enabled": " true ",
+                "standard.token.exchange.enabled": " TRUE ",
+                "oauth2.jwt.authorization.grant.enabled": "true",
+                "acme.note": "keep",
+            }),
+        );
+        let parts = asked(json!({ "name": "Renamed" }), base).unwrap();
+        assert_eq!(parts.metadata["client_name"], "Renamed");
+        assert_eq!(
+            parts.metadata["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+        assert_eq!(parts.extras["attributes"], json!({ "acme.note": "keep" }));
+
+        // The Admin API still trims a value this request sends.
+        let turned = asked(
+            json!({ "attributes": { "oidc.ciba.grant.enabled": " true " } }),
+            parts,
+        )
+        .unwrap();
+        let grants = turned.metadata["grant_types"].as_array().unwrap();
+        assert!(
+            grants
+                .iter()
+                .any(|grant| grant == "urn:openid:params:grant-type:ciba"),
+            "an Admin value of padded true still registers CIBA"
+        );
+        assert!(
+            !grants
+                .iter()
+                .any(|grant| grant == "urn:ietf:params:oauth:grant-type:device_code"),
+            "the device grant stays off"
+        );
+    }
+
+    #[test]
+    fn realm_client_is_not_stored() {
+        let written = asked(
+            json!({ "attributes": { "realm_client": "true", "acme.note": "kept" } }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        let attrs = written.extras["attributes"].as_object().unwrap();
+        assert!(attrs.get("realm_client").is_none());
+        assert_eq!(attrs.get("acme.note").and_then(Value::as_str), Some("kept"));
+
+        let mut base = ClientParts::new(false);
+        base.extras.insert(
+            "attributes".into(),
+            json!({ "realm_client": "true", "acme.note": "kept" }),
+        );
+        let cleared = asked(json!({ "description": "still" }), base).unwrap();
+        let attrs = cleared.extras["attributes"].as_object().unwrap();
+        assert!(attrs.get("realm_client").is_none());
+        assert_eq!(attrs.get("acme.note").and_then(Value::as_str), Some("kept"));
+        assert!(!is_realm_client("web"));
+        assert!(is_realm_client("realm-management") && is_realm_client("broker"));
+    }
+
+    #[test]
+    fn a_client_not_before_is_kept_until_cleared() {
+        let set = asked(
+            json!({ "notBefore": 1_700_000_000 }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        assert_eq!(set.extras["notBefore"].as_i64(), Some(1_700_000_000));
+        let kept = asked(json!({ "description": "still" }), set.clone()).unwrap();
+        assert_eq!(kept.extras["notBefore"].as_i64(), Some(1_700_000_000));
+        let cleared = asked(json!({ "notBefore": 0 }), kept.clone()).unwrap();
+        assert!(cleared.extras.get("notBefore").is_none());
+        let gone = asked(json!({ "notBefore": null }), set).unwrap();
+        assert!(gone.extras.get("notBefore").is_none());
+        let message = "notBefore: seconds since the epoch, or 0 for no limit";
+        let early = asked(json!({ "notBefore": -1 }), ClientParts::new(false)).unwrap_err();
+        assert_eq!(early.message(), message);
+        let huge = asked(
+            json!({ "notBefore": i64::from(i32::MAX) + 1 }),
+            ClientParts::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(huge.message(), message);
+        assert!(!issued_before(1_700_000_000, 1_700_000_000));
+        assert!(issued_before(1_700_000_000, 1_699_999_999));
+    }
+
+    #[test]
+    fn a_relative_redirect_resolves_against_an_https_root() {
+        let parts = asked(
+            json!({
+                "rootUrl": "https://app.example.test/",
+                "redirectUris": ["/callback"],
+                "attributes": {
+                    "logoUri": "https://app.example.test/logo.png",
+                    "policyUri": "https://app.example.test/privacy",
+                    "tosUri": "https://app.example.test/terms",
+                }
+            }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            parts.metadata["redirect_uris"],
+            json!(["https://app.example.test/callback"])
+        );
+        assert_eq!(
+            parts.metadata["logo_uri"],
+            "https://app.example.test/logo.png"
+        );
+        assert_eq!(
+            parts.metadata["policy_uri"],
+            "https://app.example.test/privacy"
+        );
+        assert_eq!(parts.metadata["tos_uri"], "https://app.example.test/terms");
+        assert_eq!(parts.extras["rootUrl"], "https://app.example.test/");
+
+        let missing = asked(
+            json!({ "rootUrl": "", "redirectUris": ["/callback"] }),
+            ClientParts::new(false),
+        );
+        assert!(missing.is_err(), "a relative redirect without rootUrl");
+        let http = asked(
+            json!({
+                "rootUrl": "http://evil.example",
+                "redirectUris": ["/callback"],
+            }),
+            ClientParts::new(false),
+        );
+        assert!(http.is_err(), "a non-loopback http rootUrl");
+        let script = asked(
+            json!({
+                "rootUrl": "javascript:alert(1)",
+                "redirectUris": ["https://app.example.test/callback"],
+            }),
+            ClientParts::new(false),
+        );
+        assert!(
+            script.is_err(),
+            "an unsafe rootUrl beside an absolute redirect"
+        );
     }
 
     #[test]
@@ -755,6 +1191,17 @@ mod tests {
             Ok(Some(vec![(a, false), (b, true)]))
         );
         assert!(given(json!({ "defaultClientScopes": ["c"] })).is_err());
+        let mut parameterized = scope("p");
+        parameterized.representation = json!({
+            "attributes": {
+                "is.parameterized.scope": "true",
+                "parameterized.scope.type": "string"
+            }
+        });
+        let realm = [scope("a"), parameterized];
+        let given = |body: Value| given_scopes(body.as_object().unwrap(), &realm);
+        assert!(given(json!({ "defaultClientScopes": ["p"] })).is_err());
+        assert!(given(json!({ "optionalClientScopes": ["p"] })).is_ok());
     }
 
     #[test]
@@ -817,6 +1264,69 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(!is_valid_client_id(bad), "expected invalid: {bad}");
+        }
+    }
+
+    #[test]
+    fn an_attribute_query_is_keycloaks() {
+        let parsed = |query| attribute_query(query).unwrap();
+        let mut one = HashMap::new();
+        one.insert("key1".into(), "val1".into());
+        one.insert("key2".into(), "val 2".into());
+        one.insert("key3".into(), "val3".into());
+        assert_eq!(
+            parsed("   key1:val1 nokey key2:\"val 2\" key3:val3   "),
+            one
+        );
+        assert_eq!(
+            parsed("   key1:val1   "),
+            HashMap::from([("key1".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("   key1:\"val1\"   "),
+            HashMap::from([("key1".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("key1:val=\"123456\""),
+            HashMap::from([("key1".into(), "val=\"123456\"".into())])
+        );
+        assert_eq!(
+            parsed("key1:\"val=\\\"12 34 56\\\"\""),
+            HashMap::from([("key1".into(), "val=\"12 34 56\"".into())])
+        );
+        assert_eq!(
+            parsed("   \"key 1\":val1"),
+            HashMap::from([("key 1".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("\"key \\\"1\\\"\":val1"),
+            HashMap::from([("key \"1\"".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("\"key \\\"1\\\"\":\"val \\\"1\\\"\""),
+            HashMap::from([("key \"1\"".into(), "val \"1\"".into())])
+        );
+        assert_eq!(
+            parsed("key\"1\":val1"),
+            HashMap::from([("key\"1\"".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("k:val1"),
+            HashMap::from([("k".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("key:val\\\\"),
+            HashMap::from([("key".into(), "val".into())])
+        );
+        assert_eq!(
+            parsed("key:\\\\"),
+            HashMap::from([("key".into(), "".into())])
+        );
+        assert!(parsed("\"key \\\"1\\\"\"").is_empty());
+        assert!(parsed("\"key \\\"").is_empty());
+        assert!(parsed("key \"").is_empty());
+        for query in ["key:val\\", "key\\", "key:\"val\\", "\\"] {
+            assert_eq!(attribute_query(query), Err(UNTERMINATED_ESCAPE), "{query}");
         }
     }
 }

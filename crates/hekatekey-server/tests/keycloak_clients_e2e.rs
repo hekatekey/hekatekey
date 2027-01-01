@@ -4,12 +4,15 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::mtls::certificate_thumbprint;
+use hekatekey_server::testing::oauth::DpopKey;
 use hekatekey_server::testing::oidc::{
     decode_jwt, make_operator, register, set_policy, signup, web_client, Authorize, Browser,
     Landing, User, PASSWORD,
 };
 use hekatekey_server::testing::scim::{send, Resp};
 use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use serde_json::{json, Value};
 
 const REDIRECT: &str = "https://app.example.test/cb";
@@ -443,6 +446,7 @@ async fn the_platform_keeps_what_it_decided_for_a_client() {
     let mut metadata = web_client(REDIRECT);
     metadata["token_endpoint_auth_method"] = json!("private_key_jwt");
     metadata["jwks_uri"] = json!("https://app.example.test/jwks");
+    metadata["id_token_signed_response_alg"] = json!("PS256");
     let (strict, _) = register(&realm.app, &realm.owner, metadata).await;
     set_policy(
         &realm.app,
@@ -512,6 +516,23 @@ async fn a_disabled_client_can_do_nothing_until_it_is_enabled_again() {
     };
     let path = realm.client(body("web")).await;
     realm.client(body("api")).await;
+    // `api` has to be in `aud`: another client cannot introspect otherwise.
+    let mapped = realm
+        .call(
+            "POST",
+            &format!("{path}/protocol-mappers/models"),
+            json!({
+                "name": "api",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-audience-mapper",
+                "config": {
+                    "included.client.audience": "api",
+                    "access.token.claim": "true"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(mapped.status, 201, "{}", mapped.text);
     let endpoint = |name: &str| {
         realm
             .app
@@ -590,5 +611,508 @@ async fn a_disabled_client_can_do_nothing_until_it_is_enabled_again() {
         .client(json!({ "clientId": "off", "redirectUris": [REDIRECT], "enabled": false }))
         .await;
     assert_eq!(realm.get(&made).await["enabled"], false);
+    realm.db.cleanup().await;
+}
+
+/// A client certificate the token endpoint can see through the trusted proxy.
+struct IssuedCert {
+    header: String,
+    thumbprint: String,
+}
+
+fn issued_cert(ca_name: &str) -> (String, IssuedCert) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, ca_name);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name.push(DnType::CommonName, "bound");
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+    let header = cert
+        .pem()
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    (
+        ca.pem(),
+        IssuedCert {
+            header,
+            thumbprint: certificate_thumbprint(cert.der()),
+        },
+    )
+}
+
+/// `POST` the realm token endpoint for `client`.
+async fn realm_token(
+    app: &App,
+    client: &str,
+    form: &[(&str, &str)],
+    dpop: Option<&str>,
+    certificate: Option<&str>,
+) -> Resp {
+    let mut request = reqwest::Client::new()
+        .post(app.url("/realms/acme/protocol/openid-connect/token"))
+        .basic_auth(client, Some(SECRET))
+        .form(form);
+    if let Some(proof) = dpop {
+        request = request.header("DPoP", proof);
+    }
+    if let Some(certificate) = certificate {
+        request = request.header("X-Client-Cert", certificate);
+    }
+    send(request).await
+}
+
+/// The code from a confidential client's sign-in, with no PKCE.
+async fn code_for(realm: &Realm, client_id: &str) -> String {
+    let (landing, _) = realm.sign_in(client_id, false).await;
+    landing.param("code").expect("a code")
+}
+
+// req: oidc-dpop-true-case
+#[tokio::test(flavor = "multi_thread")]
+async fn true_in_any_case_requires_a_dpop_proof() {
+    let Some(realm) = Realm::new("kc_dpop_true").await else {
+        return;
+    };
+    let code_form = [
+        ("grant_type", "authorization_code"),
+        ("code", ""),
+        ("redirect_uri", REDIRECT),
+    ];
+
+    let _ = realm
+        .client(json!({
+            "clientId": "dpop", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "dpop.bound.access.tokens": "TRUE" }
+        }))
+        .await;
+    let code = code_for(&realm, "dpop").await;
+    let mut form = code_form;
+    form[1].1 = code.as_str();
+    let bare = realm_token(&realm.app, "dpop", &form, None, None).await;
+    assert_eq!(
+        bare.status, 400,
+        "TRUE requires a DPoP proof the way Boolean.parseBoolean does: {}",
+        bare.text
+    );
+    assert_eq!(bare.body["error"], "invalid_dpop_proof");
+
+    let _ = realm
+        .client(json!({
+            "clientId": "plain", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "dpop.bound.access.tokens": "yes" }
+        }))
+        .await;
+    let code = code_for(&realm, "plain").await;
+    form[1].1 = code.as_str();
+    let open = realm_token(&realm.app, "plain", &form, None, None).await;
+    assert_eq!(open.status, 200, "yes does not require DPoP: {}", open.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_set_to_require_bound_tokens_refuses_a_plain_bearer_token() {
+    let (ca_pem, certificate) = issued_cert("Acme Client CA");
+    let Some(realm) = Realm::with(
+        "kc_client_bound",
+        json!({
+            "trustedProxies": ["127.0.0.1"],
+            "mtls": {
+                "enabled": true,
+                "clientCertificateHeader": "X-Client-Cert",
+                "trustedCaCertificates": [ca_pem]
+            }
+        }),
+    )
+    .await
+    else {
+        return;
+    };
+    let token_url = realm.app.url("/realms/acme/protocol/openid-connect/token");
+
+    let dpop = realm
+        .client(json!({
+            "clientId": "dpop", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "dpop.bound.access.tokens": "true" }
+        }))
+        .await;
+    assert_eq!(
+        realm.get(&dpop).await["attributes"]["dpop.bound.access.tokens"],
+        "true"
+    );
+    let code = code_for(&realm, "dpop").await;
+    let code_form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", REDIRECT),
+    ];
+    let bare = realm_token(&realm.app, "dpop", &code_form, None, None).await;
+    assert_eq!(bare.status, 400, "{}", bare.text);
+    assert_eq!(bare.body["error"], "invalid_dpop_proof");
+    let key = DpopKey::generate();
+    let proof = key.proof("POST", &token_url, None, None);
+    let bound = realm_token(&realm.app, "dpop", &code_form, Some(&proof), None).await;
+    assert_eq!(bound.status, 200, "{}", bound.text);
+    assert_eq!(bound.body["token_type"], "DPoP");
+    let (_, claims) = decode_jwt(bound.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["cnf"]["jkt"], key.thumbprint());
+    let refresh = bound.body["refresh_token"].as_str().unwrap().to_string();
+    let refresh_form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh.as_str()),
+    ];
+    let again = realm_token(&realm.app, "dpop", &refresh_form, None, None).await;
+    assert_eq!(again.status, 400, "{}", again.text);
+    assert_eq!(again.body["error"], "invalid_dpop_proof");
+    let refreshed = realm_token(
+        &realm.app,
+        "dpop",
+        &refresh_form,
+        Some(&key.proof("POST", &token_url, None, None)),
+        None,
+    )
+    .await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+    assert_eq!(refreshed.body["token_type"], "DPoP");
+
+    let mtls = realm
+        .client(json!({
+            "clientId": "mtls", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "tls.client.certificate.bound.access.tokens": "true" }
+        }))
+        .await;
+    assert_eq!(
+        realm.get(&mtls).await["attributes"]["tls.client.certificate.bound.access.tokens"],
+        "true"
+    );
+    let code = code_for(&realm, "mtls").await;
+    let code_form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", REDIRECT),
+    ];
+    let bare = realm_token(&realm.app, "mtls", &code_form, None, None).await;
+    assert_eq!(bare.status, 400, "{}", bare.text);
+    assert_eq!(bare.body["error"], "invalid_request");
+    assert!(
+        bare.text
+            .contains("tls_client_certificate_bound_access_tokens"),
+        "{}",
+        bare.text
+    );
+    let bound = realm_token(
+        &realm.app,
+        "mtls",
+        &code_form,
+        None,
+        Some(&certificate.header),
+    )
+    .await;
+    assert_eq!(bound.status, 200, "{}", bound.text);
+    assert_eq!(bound.body["token_type"], "Bearer");
+    let (_, claims) = decode_jwt(bound.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["cnf"]["x5t#S256"], certificate.thumbprint);
+
+    realm.db.cleanup().await;
+}
+
+/// A redirect URI that already carries an OIDC response parameter is refused
+/// on create and on update, and at authorization if one was stored. The
+/// deprecated attribute `allow.oidc.params.in.redirect.uris` does not turn
+/// that off. A query parameter that is not one of those names still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_response_parameters_in_a_redirect_uri_stay_refused() {
+    let Some(realm) = Realm::new("kc_redirect_params").await else {
+        return;
+    };
+    for uri in [
+        "https://app.example.test/cb?state=1",
+        "https://app.example.test/cb?STATE=1",
+        "https://app.example.test/cb?%73tate=1",
+        "https://app.example.test/cb?code=1",
+        "https://app.example.test/cb?session_state=s",
+        "https://app.example.test/cb?iss=https://idp.example.test",
+    ] {
+        let refused = realm
+            .call(
+                "POST",
+                CLIENTS,
+                json!({
+                    "clientId": "polluted",
+                    "redirectUris": [uri],
+                    "secret": SECRET,
+                    "attributes": { "allow.oidc.params.in.redirect.uris": "true" }
+                }),
+            )
+            .await;
+        assert_eq!(refused.status, 400, "{uri}: {}", refused.text);
+        assert!(
+            refused.text.contains("OIDC response parameter"),
+            "{uri}: {}",
+            refused.text
+        );
+    }
+
+    let logout = realm
+        .call(
+            "POST",
+            CLIENTS,
+            json!({
+                "clientId": "bye",
+                "redirectUris": [REDIRECT],
+                "secret": SECRET,
+                "attributes": {
+                    "allow.oidc.params.in.redirect.uris": "true",
+                    "post.logout.redirect.uris": "https://app.example.test/bye?error=1"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(logout.status, 400, "{}", logout.text);
+    assert!(
+        logout.text.contains("OIDC response parameter"),
+        "{}",
+        logout.text
+    );
+
+    let kept = "https://app.example.test/cb?from=desk";
+    let path = realm
+        .client(json!({
+            "clientId": "kept",
+            "redirectUris": [kept],
+            "secret": SECRET,
+            "attributes": {
+                "allow.oidc.params.in.redirect.uris": "true",
+                "post.logout.redirect.uris": "https://app.example.test/bye?from=desk"
+            }
+        }))
+        .await;
+    assert_eq!(realm.get(&path).await["redirectUris"], json!([kept]));
+    let updated = realm
+        .call(
+            "PUT",
+            &path,
+            json!({ "redirectUris": ["https://app.example.test/cb?id_token=x"] }),
+        )
+        .await;
+    assert_eq!(updated.status, 400, "{}", updated.text);
+    assert_eq!(realm.get(&path).await["redirectUris"], json!([kept]));
+
+    let mut request = Authorize::new("kept", kept).set("scope", "openid email");
+    request = request
+        .remove("code_challenge")
+        .remove("code_challenge_method");
+    let url = request
+        .url(&realm.app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let browser = Browser::new(&realm.app);
+    let opened = browser.open(&url).await;
+    let landing = match opened {
+        Landing::Page(page) if page.has("input#password") => {
+            browser.login(&page, &realm.owner.email, PASSWORD).await
+        }
+        other => other,
+    };
+    let (redirected, params) = landing.client();
+    assert!(redirected.contains("from=desk"), "{redirected}");
+    assert_eq!(
+        params.iter().filter(|(name, _)| name == "code").count(),
+        1,
+        "{params:?}"
+    );
+    assert_eq!(
+        params.iter().filter(|(name, _)| name == "state").count(),
+        1,
+        "{params:?}"
+    );
+    realm.db.cleanup().await;
+}
+
+/// `exclude.session.state.from.auth.response` and
+/// `exclude.issuer.from.auth.response` drop those parameters when the value
+/// is `true` in any letter case. Any other value leaves them. An error
+/// redirect never carries `session_state`, and drops `iss` under the same
+/// issuer attribute. `id.token.as.detached.signature` does not put an ID
+/// token on the redirect.
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_response_omits_session_state_and_issuer_when_asked() {
+    let Some(realm) = Realm::new("kc_auth_response_excludes").await else {
+        return;
+    };
+
+    async fn answer(realm: &Realm, client_id: &str, prompt_none: bool) -> Landing {
+        let mut request = Authorize::new(client_id, REDIRECT).set("scope", "openid");
+        request = request
+            .remove("code_challenge")
+            .remove("code_challenge_method");
+        if prompt_none {
+            request = request.set("prompt", "none");
+        }
+        let url = request
+            .url(&realm.app.url("/realms/acme"))
+            .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+        let browser = Browser::new(&realm.app);
+        if prompt_none {
+            return browser.open(&url).await;
+        }
+        match browser.open(&url).await {
+            Landing::Page(page) if page.has("input#password") => {
+                browser.login(&page, &realm.owner.email, PASSWORD).await
+            }
+            other => other,
+        }
+    }
+
+    let plain = realm
+        .client(json!({
+            "clientId": "plain",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET
+        }))
+        .await;
+    assert!(realm.get(&plain).await["attributes"]
+        .get("exclude.session.state.from.auth.response")
+        .is_none());
+    let ok = answer(&realm, "plain", false).await;
+    assert!(ok.param("code").is_some(), "{ok:?}");
+    assert!(ok.param("session_state").is_some(), "{ok:?}");
+    let iss = ok.param("iss").expect("iss");
+    assert!(iss.contains("/realms/acme"), "{iss}");
+    let quiet = answer(&realm, "plain", true).await;
+    assert_eq!(
+        quiet.param("error").as_deref(),
+        Some("login_required"),
+        "{quiet:?}"
+    );
+    assert!(quiet.param("session_state").is_none(), "{quiet:?}");
+    assert!(quiet.param("iss").is_some(), "{quiet:?}");
+
+    let created = realm
+        .call(
+            "POST",
+            CLIENTS,
+            json!({
+                "clientId": "no-state",
+                "redirectUris": [REDIRECT],
+                "secret": SECRET,
+                "attributes": { "exclude.session.state.from.auth.response": "true" }
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let warning = created
+        .header("hekatekey-without-effect")
+        .unwrap_or_default();
+    assert!(!warning.contains("exclude.session.state"), "{warning}");
+    let path = format!(
+        "{CLIENTS}/{}",
+        created
+            .header("location")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+    );
+    assert_eq!(
+        realm.get(&path).await["attributes"]["exclude.session.state.from.auth.response"],
+        "true"
+    );
+    let dropped = answer(&realm, "no-state", false).await;
+    assert!(dropped.param("code").is_some(), "{dropped:?}");
+    assert!(dropped.param("session_state").is_none(), "{dropped:?}");
+    assert!(dropped.param("iss").is_some(), "{dropped:?}");
+
+    realm
+        .client(json!({
+            "clientId": "no-iss",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET,
+            "attributes": { "exclude.issuer.from.auth.response": "true" }
+        }))
+        .await;
+    let no_iss = answer(&realm, "no-iss", false).await;
+    assert!(no_iss.param("code").is_some(), "{no_iss:?}");
+    assert!(no_iss.param("session_state").is_some(), "{no_iss:?}");
+    assert!(no_iss.param("iss").is_none(), "{no_iss:?}");
+    let no_iss_error = answer(&realm, "no-iss", true).await;
+    assert_eq!(
+        no_iss_error.param("error").as_deref(),
+        Some("login_required"),
+        "{no_iss_error:?}"
+    );
+    assert!(no_iss_error.param("iss").is_none(), "{no_iss_error:?}");
+    assert!(
+        no_iss_error.param("session_state").is_none(),
+        "{no_iss_error:?}"
+    );
+
+    realm
+        .client(json!({
+            "clientId": "shouted",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET,
+            "attributes": {
+                "exclude.session.state.from.auth.response": "TRUE",
+                "exclude.issuer.from.auth.response": "True"
+            }
+        }))
+        .await;
+    let both = answer(&realm, "shouted", false).await;
+    assert!(both.param("code").is_some(), "{both:?}");
+    assert!(both.param("session_state").is_none(), "{both:?}");
+    assert!(both.param("iss").is_none(), "{both:?}");
+
+    realm
+        .client(json!({
+            "clientId": "kept-params",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET,
+            "attributes": {
+                "exclude.session.state.from.auth.response": "false",
+                "exclude.issuer.from.auth.response": "false"
+            }
+        }))
+        .await;
+    let kept = answer(&realm, "kept-params", false).await;
+    assert!(kept.param("code").is_some(), "{kept:?}");
+    assert!(kept.param("session_state").is_some(), "{kept:?}");
+    assert!(kept.param("iss").is_some(), "{kept:?}");
+
+    let detached = realm
+        .call(
+            "POST",
+            CLIENTS,
+            json!({
+                "clientId": "detached",
+                "redirectUris": [REDIRECT],
+                "secret": SECRET,
+                "attributes": { "id.token.as.detached.signature": "true" }
+            }),
+        )
+        .await;
+    assert_eq!(detached.status, 201, "{}", detached.text);
+    let warning = detached
+        .header("hekatekey-without-effect")
+        .unwrap_or_default();
+    assert!(
+        warning.contains("id.token.as.detached.signature"),
+        "{warning}"
+    );
+    let front = answer(&realm, "detached", false).await;
+    assert!(front.param("id_token").is_none(), "{front:?}");
+    assert!(front.param("code").is_some(), "{front:?}");
+    assert!(front.param("session_state").is_some(), "{front:?}");
+    assert!(front.param("iss").is_some(), "{front:?}");
+
     realm.db.cleanup().await;
 }

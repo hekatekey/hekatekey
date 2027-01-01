@@ -2268,6 +2268,7 @@ dependencies = [
  "flate2",
  "hekatekey-core",
  "hmac 0.12.1",
+ "md-5 0.10.6",
  "ml-dsa",
  "ml-kem",
  "proptest",

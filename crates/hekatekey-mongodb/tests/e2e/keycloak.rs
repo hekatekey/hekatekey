@@ -18,12 +18,15 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::models::{NewSamlServiceProvider, SamlClientSettings};
 use hekatekey_identity::saml::store::SamlServiceProviderStore;
 use hekatekey_identity::saml::NAMEID_FORMAT_PERSISTENT;
+use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::scim::store::{AccountEmail, ScimStore, UserWrite};
 use hekatekey_identity::signing_key::SealedPrivateKey;
-use hekatekey_mongodb::bson::{doc, Document};
+use hekatekey_mongodb::bson::{doc, Bson, Document, Uuid as BsonUuid};
 use hekatekey_mongodb::store::{
     MongoCredentialStore, MongoGroupStore, MongoKeycloakStore, MongoOAuthClientStore,
-    MongoOrganizationStore, MongoSamlStore,
+    MongoOrganizationStore, MongoSamlStore, MongoScimStore,
 };
+use hekatekey_mongodb::Db;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -406,6 +409,95 @@ async fn scopes_roles_service_accounts_and_orphans_respect_liveness_and_lineariz
         .await
         .unwrap()
         .is_empty());
+
+    test.drop().await;
+}
+
+fn bson_uuid(id: Uuid) -> Bson {
+    Bson::from(BsonUuid::from_bytes(*id.as_bytes()))
+}
+
+async fn stored_clocks(db: &Db, org: Uuid) -> u64 {
+    db.collection::<Document>("user_not_before")
+        .count_documents(doc! { "org_id": bson_uuid(org) })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn leaving_a_realm_drops_the_user_not_before_clock() {
+    let Some(test) = migrated().await else { return };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let keycloak = MongoKeycloakStore::new(test.db.clone());
+    let scim = MongoScimStore::new(test.db.clone());
+
+    let org = orgs.create_organization("Acme").await.unwrap().org_id;
+    let ada = Uuid::now_v7();
+    orgs.upsert_user(ada, Some("ada@acme.test"), Some("Ada"))
+        .await
+        .unwrap();
+    orgs.add_member(org, ada, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    keycloak.set_user_not_before(org, ada, 1).await.unwrap();
+
+    orgs.remove_member(org, ada).await.unwrap();
+    assert!(
+        keycloak
+            .user_not_before(org, &[ada])
+            .await
+            .unwrap()
+            .is_empty(),
+        "removing the member leaves the clock"
+    );
+    assert_eq!(stored_clocks(&test.db, org).await, 0);
+    orgs.add_member(org, ada, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    assert!(
+        keycloak
+            .user_not_before(org, &[ada])
+            .await
+            .unwrap()
+            .is_empty(),
+        "re-adding the member resurrects the old clock"
+    );
+
+    let write = UserWrite {
+        user_name: "bob".into(),
+        user_name_key: user_name_key("bob").unwrap(),
+        document: serde_json::Map::new(),
+        domain: String::new(),
+        external_id: None,
+        role: Some(Role::Member),
+        active: Some(true),
+        password_hash: None,
+        keep_passwords: 0,
+        account_email: AccountEmail::Set(Some("bob@acme.test".into())),
+        account_display_name: Some("Bob".into()),
+        acting_as: Role::Owner,
+        required_actions: Vec::new(),
+        allow_existing_account: false,
+    };
+    let bob = scim.create_user(org, &write).await.unwrap();
+    keycloak
+        .set_user_not_before(org, bob.user_id, 1)
+        .await
+        .unwrap();
+    scim.delete_user(org, bob.user_id).await.unwrap();
+    assert_eq!(stored_clocks(&test.db, org).await, 0);
+
+    let other = orgs.create_organization("Other").await.unwrap().org_id;
+    let cio = Uuid::now_v7();
+    orgs.upsert_user(cio, Some("cio@other.test"), Some("Cio"))
+        .await
+        .unwrap();
+    orgs.add_member(other, cio, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    keycloak.set_user_not_before(other, cio, 1).await.unwrap();
+    orgs.delete_organization(other).await.unwrap();
+    assert_eq!(stored_clocks(&test.db, other).await, 0);
 
     test.drop().await;
 }

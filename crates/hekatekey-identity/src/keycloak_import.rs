@@ -44,6 +44,7 @@ use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
+use crate::delegation::TOKEN_EXCHANGE_GRANT;
 use crate::device::GRANT_DEVICE_CODE;
 use crate::idp_mapper;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
@@ -67,8 +68,9 @@ use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
 use crate::oauth_client::{
-    ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
+    client_secret_seal_label, ClientMetadata, RegistrationPolicy, TokenEndpointAuthMethod,
+    CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER,
+    GRANT_PASSWORD, GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
@@ -328,7 +330,10 @@ pub struct RealmExport {
     pub identity_provider_mappers: Vec<Value>,
     pub organizations: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
-    pub authentication_flows: Vec<Value>,
+    /// `None` when the export omits the collection, so a partial import does
+    /// not clear references already stored. `Some`, including an empty list,
+    /// replaces them.
+    pub authentication_flows: Option<Vec<Value>>,
     pub authenticator_config: Vec<Value>,
     pub required_actions: Vec<RequiredActionExport>,
     pub components: BTreeMap<String, Vec<Value>>,
@@ -377,6 +382,16 @@ pub struct GroupExport {
     pub attributes: BTreeMap<String, Vec<String>>,
     pub realm_roles: Vec<String>,
     pub client_roles: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FlowExport {
+    pub alias: String,
+    pub top_level: bool,
+    pub built_in: bool,
+    #[serde(default)]
+    pub authentication_executions: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -440,6 +455,9 @@ pub struct UserExport {
     pub federated_identities: Vec<Value>,
     pub client_consents: Vec<Value>,
     pub totp: bool,
+    /// Keycloak's user `notBefore`. Absent leaves an existing clock.
+    /// `Some(0)` clears it.
+    pub not_before: Option<i64>,
 }
 
 /// One Keycloak credential. `secretData` and `credentialData` are JSON
@@ -556,6 +574,211 @@ pub struct ImportOptions {
     pub slug: Option<String>,
 }
 
+/// Keycloak `Constants.AUTHENTICATION_EXECUTION_REFERENCE_VALUE`.
+pub const AMR_REFERENCE_VALUE: &str = "default.reference.value";
+/// Keycloak `Constants.AUTHENTICATION_EXECUTION_REFERENCE_MAX_AGE`.
+pub const AMR_REFERENCE_MAX_AGE: &str = "default.reference.maxAge";
+
+pub const AMR_PASSWORD_FORM: &str = "auth-username-password-form";
+pub const AMR_OTP_FORM: &str = "auth-otp-form";
+const AMR_WEBAUTHN_PASSWORDLESS: &str = "webauthn-authenticator-passwordless";
+const AMR_PASSKEYS: &str = "passkeys-authenticator";
+/// User-session note: authenticator provider id → unix seconds it completed.
+/// Keycloak stores execution ids in `authenticators-completed`. This server
+/// has one password form and one OTP form, so the provider id is the key.
+pub const AMR_COMPLETED_NOTE: &str = "authenticators-completed";
+
+/// One `default.reference.value` linked from an authenticator execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrReference {
+    /// Keycloak authenticator provider id (`auth-username-password-form`).
+    pub authenticator: String,
+    /// The reference written on `amr` while it is still inside the max age.
+    pub value: String,
+    /// Raw `default.reference.maxAge`. Absent is Keycloak's `"0"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<String>,
+}
+
+/// References linked from `flows`, in execution priority. A config is kept
+/// only when every key is `default.reference.value` or
+/// `default.reference.maxAge`. An empty value is kept so issuance can drop
+/// it and still know a reference was configured.
+pub fn amr_references(flows: &[FlowExport], configs: Option<&Value>) -> Vec<AmrReference> {
+    let mut by_alias = BTreeMap::new();
+    if let Some(items) = configs.and_then(Value::as_array) {
+        for item in items {
+            let Some(alias) = item.get("alias").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(config) = item.get("config").and_then(Value::as_object) else {
+                continue;
+            };
+            let only_reference = config
+                .keys()
+                .all(|key| key == AMR_REFERENCE_VALUE || key == AMR_REFERENCE_MAX_AGE);
+            if !only_reference {
+                continue;
+            }
+            by_alias.insert(alias.to_string(), config);
+        }
+    }
+    let mut references = Vec::new();
+    for flow in flows {
+        let mut executions = flow.authentication_executions.clone();
+        executions.sort_by_key(|execution| {
+            execution
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        });
+        for execution in executions {
+            let Some(alias) = execution.get("authenticatorConfig").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(config) = by_alias.get(alias) else {
+                continue;
+            };
+            let Some(authenticator) = execution.get("authenticator").and_then(Value::as_str) else {
+                continue;
+            };
+            if authenticator.is_empty() {
+                continue;
+            }
+            let Some(value) = config.get(AMR_REFERENCE_VALUE).and_then(Value::as_str) else {
+                continue;
+            };
+            references.push(AmrReference {
+                authenticator: authenticator.to_string(),
+                value: value.to_string(),
+                max_age: config
+                    .get(AMR_REFERENCE_MAX_AGE)
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    references
+}
+
+/// The `amr` claim when `references` is not empty.
+///
+/// `None` means nothing was configured, so the caller keeps the session's
+/// own list. `Some` replaces that list. Every completed form ages from
+/// `auth_time`. [`amr_from_references_at`] ages the password form and the
+/// OTP form from their own completion times.
+pub fn amr_from_references(
+    internal: &[String],
+    auth_time: Option<i64>,
+    references: &[AmrReference],
+    now: i64,
+) -> Option<Vec<String>> {
+    amr_from_references_at(internal, auth_time, &BTreeMap::new(), references, now)
+}
+
+/// [`amr_from_references`], with a completion time per authenticator provider
+/// id. A missing clock falls back to `auth_time`. A passwordless passkey
+/// (`hwk` and not `pwd`) still ages from `auth_time`. The second-factor
+/// `webauthn-authenticator` is not matched. An empty value is dropped. A max
+/// age that is not an integer is dropped. A missing max age is `"0"`, valid
+/// only in the same second as that form's clock. `Some([])` is an empty claim.
+pub fn amr_from_references_at(
+    internal: &[String],
+    auth_time: Option<i64>,
+    clocks: &BTreeMap<String, i64>,
+    references: &[AmrReference],
+    now: i64,
+) -> Option<Vec<String>> {
+    if references.is_empty() {
+        return None;
+    }
+    let mut issued = Vec::new();
+    for (authenticator, completed) in [
+        (
+            AMR_PASSWORD_FORM,
+            internal.iter().any(|method| method == "pwd"),
+        ),
+        (AMR_OTP_FORM, internal.iter().any(|method| method == "otp")),
+    ] {
+        if !completed {
+            continue;
+        }
+        let at = clocks.get(authenticator).copied().or(auth_time);
+        push_matching(&mut issued, references, authenticator, at, now);
+    }
+    let passwordless = internal.iter().any(|method| method == "hwk")
+        && !internal.iter().any(|method| method == "pwd");
+    if passwordless {
+        for reference in references {
+            if reference.authenticator != AMR_WEBAUTHN_PASSWORDLESS
+                && reference.authenticator != AMR_PASSKEYS
+            {
+                continue;
+            }
+            if let Some(value) = reference_value(reference, auth_time, now) {
+                issued.push(value);
+            }
+        }
+    }
+    for marker in ["fed", "imp"] {
+        if internal.iter().any(|method| method == marker)
+            && !issued.iter().any(|method| method == marker)
+        {
+            issued.push(marker.to_string());
+        }
+    }
+    Some(issued)
+}
+
+/// Completion times stored in [`AMR_COMPLETED_NOTE`]. A missing or unreadable
+/// note is an empty map, so issuance falls back to the session clock.
+pub fn amr_execution_clocks(note: Option<&str>) -> BTreeMap<String, i64> {
+    let Some(note) = note.filter(|note| !note.is_empty()) else {
+        return BTreeMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(note) else {
+        return BTreeMap::new();
+    };
+    let Some(object) = value.as_object() else {
+        return BTreeMap::new();
+    };
+    object
+        .iter()
+        .filter_map(|(authenticator, at)| Some((authenticator.clone(), at.as_i64()?)))
+        .collect()
+}
+
+fn push_matching(
+    issued: &mut Vec<String>,
+    references: &[AmrReference],
+    authenticator: &str,
+    auth_time: Option<i64>,
+    now: i64,
+) {
+    for reference in references
+        .iter()
+        .filter(|reference| reference.authenticator == authenticator)
+    {
+        if let Some(value) = reference_value(reference, auth_time, now) {
+            issued.push(value);
+        }
+    }
+}
+
+/// The reference value when it is still inside the max age.
+fn reference_value(reference: &AmrReference, auth_time: Option<i64>, now: i64) -> Option<String> {
+    if reference.value.is_empty() {
+        return None;
+    }
+    let max_age = reference.max_age.as_deref().unwrap_or("0");
+    let Ok(max_age) = max_age.parse::<i32>() else {
+        return None;
+    };
+    let auth_time = auth_time?;
+    (auth_time.saturating_add(i64::from(max_age)) >= now).then(|| reference.value.clone())
+}
+
 /// Organization-level settings (Hekatekey's `OrganizationSettings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -566,6 +789,8 @@ pub struct OrganizationSettingsPatch {
     pub authorization_code_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interaction_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_action_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_code_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -596,6 +821,10 @@ pub struct OrganizationSettingsPatch {
     pub reset_password_allowed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_username_allowed: Option<bool>,
+    /// Authenticator AMR references. `None` leaves a stored list alone.
+    /// `Some`, including empty, replaces it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amr_references: Option<Vec<AmrReference>>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -627,6 +856,13 @@ pub struct PlannedClient {
     /// Whether [`Self::secret`] was generated because the export masked
     /// Keycloak's.
     pub secret_generated: bool,
+    /// Plaintext `client.secret.rotated`, hashed before the row is written.
+    /// `None` when the export has none, or only a mask.
+    pub rotated_secret: Option<String>,
+    /// The export masked `client.secret.rotated`. On update the stored hash
+    /// stays, and so does a creation or expiration time this metadata omits.
+    /// On create a mask stores nothing.
+    pub rotated_secret_masked: bool,
     /// [`Self::secret`] made ready before the import.
     pub issued: Option<IssuedSecret>,
     /// Consent, PKCE, its lifetimes, and its CORS origins besides the
@@ -649,6 +885,49 @@ pub struct IssuedSecret {
     pub hash: String,
     pub sealed: Option<SealedPrivateKey>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// What [`seal_client_secret_jwt`] decided for one planned client.
+pub enum ImportedClientSecret {
+    /// This client does not authenticate with `client_secret_jwt`, or its
+    /// secret is already sealed.
+    Ready,
+    /// Leave the client out. A hash alone cannot check the HMAC assertion.
+    NeedsPassphrase,
+    /// Seal this under the client's stored id before the row is written.
+    Sealed(SealedPrivateKey),
+}
+
+/// Seal the plaintext secret of a `client_secret_jwt` client under `kek`,
+/// bound to the label the token endpoint opens. `kek` is the import's
+/// unseal key. A client that already carries a sealed secret is left as it is.
+pub fn seal_client_secret_jwt(
+    client: &PlannedClient,
+    stored_client_id: &str,
+    kek: Option<&KeyEncryptionKey>,
+) -> Result<ImportedClientSecret, Error> {
+    if client.metadata.auth_method() != TokenEndpointAuthMethod::ClientSecretJwt {
+        return Ok(ImportedClientSecret::Ready);
+    }
+    if client
+        .issued
+        .as_ref()
+        .is_some_and(|issued| issued.sealed.is_some())
+    {
+        return Ok(ImportedClientSecret::Ready);
+    }
+    let Some(kek) = kek else {
+        return Ok(ImportedClientSecret::NeedsPassphrase);
+    };
+    let Some(secret) = client.secret.as_deref().filter(|secret| !secret.is_empty()) else {
+        return Ok(ImportedClientSecret::NeedsPassphrase);
+    };
+    let sealed = seal_private_key(
+        kek,
+        &client_secret_seal_label(stored_client_id),
+        secret.as_bytes(),
+    )?;
+    Ok(ImportedClientSecret::Sealed(sealed))
 }
 
 /// The roles in the scope of a client or of a client scope.
@@ -674,6 +953,23 @@ impl std::fmt::Debug for PlannedClient {
             .field("keycloak_client_id", &self.keycloak_client_id)
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// A re-import whose `client.secret.rotated` is only a mask keeps the hash
+/// already stored, and any creation or expiration time the new metadata left
+/// out. The caller sets a new plaintext hash before this runs.
+pub fn keep_masked_rotated_secret(metadata: &mut ClientMetadata, stored: &ClientMetadata) {
+    if metadata.secret_rotated_hash.is_none() {
+        metadata
+            .secret_rotated_hash
+            .clone_from(&stored.secret_rotated_hash);
+    }
+    if metadata.secret_rotated_creation_time.is_none() {
+        metadata.secret_rotated_creation_time = stored.secret_rotated_creation_time;
+    }
+    if metadata.secret_rotated_expiration_time.is_none() {
+        metadata.secret_rotated_expiration_time = stored.secret_rotated_expiration_time;
     }
 }
 
@@ -782,6 +1078,8 @@ pub struct PlannedUser {
     pub federated_identities: Vec<PlannedFederatedIdentity>,
     /// Pre-granted OAuth client consents.
     pub consents: Vec<PlannedConsent>,
+    /// `None` leaves a clock already stored. `Some(0)` clears it.
+    pub not_before: Option<i64>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -1232,6 +1530,12 @@ fn plan_lifetimes(export: &RealmExport, org: &mut OrganizationSettingsPatch, rep
             3600,
         ),
         (
+            "accessCodeLifespanUserAction",
+            &mut org.user_action_ttl_seconds,
+            60,
+            3600,
+        ),
+        (
             "oauth2DeviceCodeLifespan",
             &mut org.device_code_ttl_seconds,
             60,
@@ -1478,7 +1782,7 @@ fn plan_settings(
                 format!(
                     "Keycloak signed with {raw}, which Hekatekey does not sign with; tokens will \
                      use the deployment's tokens.signingAlgorithm (supported per-realm values: \
-                     ML-DSA-65, ML-DSA-87, ES256, RS256, PS256)"
+                     ML-DSA-65, ML-DSA-87)"
                 ),
             );
         }
@@ -1513,6 +1817,20 @@ fn plan_settings(
              Keycloak Admin API; until then the deployment's mail server ([smtp] in \
              hekatekey.toml) delivers",
         );
+    }
+    if let Some(raw_flows) = &export.authentication_flows {
+        let flows: Vec<FlowExport> = raw_flows
+            .iter()
+            .filter_map(|value| serde_json::from_value(value.clone()).ok())
+            .collect();
+        let configs = (!export.authenticator_config.is_empty())
+            .then(|| Value::Array(export.authenticator_config.clone()));
+        org.amr_references = Some(amr_references(
+            &flows,
+            configs
+                .as_ref()
+                .or_else(|| export.rest.get("authenticatorConfig")),
+        ));
     }
     let federated = export.rest.get("federatedUsers").and_then(Value::as_array);
     if let Some(users) = federated.filter(|users| !users.is_empty()) {
@@ -1645,6 +1963,29 @@ fn is_masked(secret: &str) -> bool {
     !secret.is_empty() && secret.chars().all(|c| c == '*')
 }
 
+/// Epoch seconds from a client attribute. A non-integer is reported and left
+/// in the extras. Zero counts as set: a rotated secret with creation time 0
+/// is still tried.
+fn rotated_epoch(
+    client: &ClientExport,
+    name: &str,
+    subject: &str,
+    report: &mut Report,
+) -> Option<i64> {
+    let raw = client.attribute(name)?;
+    match raw.parse::<i64>() {
+        Ok(seconds) => Some(seconds),
+        Err(_) => {
+            report.push(
+                Severity::Changed,
+                subject,
+                format!("{name} ({raw:?}) is not epoch seconds and was not imported"),
+            );
+            None
+        }
+    }
+}
+
 fn resolve_uri(client: &ClientExport, raw: &str) -> Result<String, String> {
     if raw.starts_with('/') {
         match client.root_url.as_deref() {
@@ -1695,6 +2036,15 @@ fn plan_uris(
             continue;
         }
         match resolve_uri(client, uri) {
+            Ok(uri) if crate::oauth_client::redirect_uri_carries_oidc_response_param(&uri) => {
+                report.push(
+                    Severity::Changed,
+                    subject,
+                    format!(
+                        "{field} {uri:?} dropped: it already contains an OIDC response parameter"
+                    ),
+                );
+            }
             Ok(uri) if !out.contains(&uri) => out.push(uri),
             Ok(_) => {}
             Err(e) => report.push(Severity::Changed, subject, format!("{field} dropped: {e}")),
@@ -1906,34 +2256,40 @@ fn plan_client(
     if client.public_client {
         metadata.token_endpoint_auth_method = Some("none".to_string());
     } else {
-        match client
+        let authenticator = client
             .client_authenticator_type
             .as_deref()
-            .unwrap_or("client-secret")
-        {
+            .unwrap_or("client-secret");
+        match authenticator {
             "client-secret" | "client-secret-jwt" => {
-                let is_jwt =
-                    client.client_authenticator_type.as_deref() == Some("client-secret-jwt");
-                metadata.token_endpoint_auth_method = Some(if is_jwt {
-                    "client_secret_jwt".to_string()
-                } else {
-                    "client_secret_basic".to_string()
-                });
-                if is_jwt {
+                let hmac = authenticator == "client-secret-jwt";
+                metadata.token_endpoint_auth_method = Some(
+                    if hmac {
+                        "client_secret_jwt"
+                    } else {
+                        "client_secret_basic"
+                    }
+                    .to_string(),
+                );
+                if hmac {
                     if let Some(alg) = client
                         .attribute("token.endpoint.auth.signing.alg")
                         .filter(|a| !matches!(*a, "any" | "unsigned"))
                     {
                         metadata.token_endpoint_auth_signing_alg = Some(alg.to_string());
                     }
-                } else {
-                    report.push(
-                        Severity::Info,
-                        subject.clone(),
-                        "client secret: registered for client_secret_basic (Keycloak also accepted \
-                         client_secret_post)",
-                    );
                 }
+                report.push(
+                    Severity::Info,
+                    subject.clone(),
+                    if hmac {
+                        "client-secret-jwt: the secret is sealed when the import has the unseal \
+                         passphrase, and the client is left out without it"
+                    } else {
+                        "client secret: registered for client_secret_basic (Keycloak also \
+                         accepted client_secret_post)"
+                    },
+                );
                 match client.secret.as_deref() {
                     Some(s) if !s.is_empty() && !is_masked(s) => secret = Some(s.to_string()),
                     _ => {
@@ -1966,13 +2322,44 @@ fn plan_client(
                     {
                         Some(Ok(jwks)) => metadata.jwks = Some(jwks),
                         _ => {
-                            report.push(
-                                Severity::Skipped,
-                                subject,
-                                "signed-JWT authentication with a certificate attribute only: \
-                                 register its JWKS in Hekatekey",
-                            );
-                            return None;
+                            let certificate = client.attribute("jwt.credential.certificate");
+                            let public_key = client.attribute("jwt.credential.public.key");
+                            match (certificate, public_key) {
+                                (Some(pem), None)
+                                    if crate::saml::jwk_from_certificate_pem(pem).is_ok() =>
+                                {
+                                    metadata.jwt_credential_certificate = Some(pem.to_string());
+                                    metadata.jwt_credential_kid =
+                                        client.attribute("jwt.credential.kid").map(str::to_string);
+                                }
+                                (None, Some(pem))
+                                    if crate::saml::jwk_from_public_key_pem(pem).is_ok() =>
+                                {
+                                    metadata.jwt_credential_public_key = Some(pem.to_string());
+                                    metadata.jwt_credential_kid =
+                                        client.attribute("jwt.credential.kid").map(str::to_string);
+                                }
+                                (Some(_), Some(_)) => {
+                                    report.push(
+                                        Severity::Skipped,
+                                        subject,
+                                        "signed-JWT authentication has both \
+                                         jwt.credential.certificate and \
+                                         jwt.credential.public.key",
+                                    );
+                                    return None;
+                                }
+                                _ => {
+                                    report.push(
+                                        Severity::Skipped,
+                                        subject,
+                                        "signed-JWT authentication needs a JWKS, \
+                                         jwt.credential.certificate, or \
+                                         jwt.credential.public.key",
+                                    );
+                                    return None;
+                                }
+                            }
                         }
                     },
                 }
@@ -2022,8 +2409,7 @@ fn plan_client(
                     Severity::Skipped,
                     subject,
                     format!(
-                        "client authenticator `{other}` is not imported (client_secret_jwt needs \
-                         a sealed secret: register it in Hekatekey)"
+                        "client authenticator `{other}` is not imported: register it in Hekatekey"
                     ),
                 );
                 return None;
@@ -2031,13 +2417,14 @@ fn plan_client(
         }
     }
 
-    // Grants.
+    // Grants. `use.refresh.tokens` does not remove the refresh grant:
+    // Keycloak still accepts an old refresh token and omits the new one.
+    metadata.use_refresh_tokens =
+        crate::keycloak_client::use_refresh_tokens_enabled(client.attribute("use.refresh.tokens"));
     let mut grants = Vec::new();
     if client.standard_flow_enabled.unwrap_or(true) {
         grants.push(GRANT_AUTHORIZATION_CODE.to_string());
-        if client.attribute("use.refresh.tokens") != Some("false") {
-            grants.push(GRANT_REFRESH_TOKEN.to_string());
-        }
+        grants.push(GRANT_REFRESH_TOKEN.to_string());
     }
     let asked = client.rest.get("authorizationServicesEnabled") == Some(&json!(true));
     if asked && client.public_client {
@@ -2078,14 +2465,66 @@ fn plan_client(
     if client.direct_access_grants_enabled {
         grants.push(GRANT_PASSWORD.to_string());
         let refresh = GRANT_REFRESH_TOKEN.to_string();
-        if client.attribute("use.refresh.tokens") != Some("false") && !grants.contains(&refresh) {
+        if !grants.contains(&refresh) {
             grants.push(refresh);
         }
     }
-    if client.attribute("oauth2.device.authorization.grant.enabled") == Some("true") {
+    // Device authorization. Keycloak `isOAuth2DeviceAuthorizationGrantEnabled`
+    // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off.
+    if client
+        .attribute("oauth2.device.authorization.grant.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
         grants.push(GRANT_DEVICE_CODE.to_string());
     }
-    if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
+    // JWT authorization grant. Keycloak `getJWTAuthorizationGrantEnabled`
+    // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off.
+    if client
+        .attribute("oauth2.jwt.authorization.grant.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        grants.push(GRANT_JWT_BEARER.to_string());
+    }
+    // The allow-list. Keycloak splits on `##` and does not trim the ends.
+    // `attribute` drops an empty string, so read the map: an empty value is
+    // present and refuses every issuer. Absent stays unset.
+    if let Some(value) = client
+        .attributes
+        .get("oauth2.jwt.authorization.grant.idp")
+        .and_then(Value::as_str)
+    {
+        metadata.jwt_authorization_grant_idp = Some(value.to_string());
+    }
+    // The audience map. Keycloak deserializes a JSON list of `{key,value}`
+    // and groups by identity-provider alias. `attribute` drops an empty
+    // string, so read the map: an empty value is present and refuses.
+    // The raw string is kept, including spaces. Absent stays unset.
+    if let Some(value) = client
+        .attributes
+        .get("oauth2.jwt.authorization.grant.audience")
+        .and_then(Value::as_str)
+    {
+        metadata.jwt_authorization_grant_audience = Some(value.to_string());
+    }
+    // Standard token exchange. Keycloak `isStandardTokenExchangeEnabled`
+    // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off. A client
+    // that is only listed in the subject token `aud` still cannot exchange it.
+    if client
+        .attribute("standard.token.exchange.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        grants.push(TOKEN_EXCHANGE_GRANT.to_string());
+    }
+    // CIBA. Keycloak `CibaConfig.isOIDCCIBAGrantEnabled` is
+    // `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off.
+    if client
+        .attribute("oidc.ciba.grant.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
         grants.push(GRANT_CIBA.to_string());
         if let Some(mode) = client
             .attribute("ciba.backchannel.token.delivery.mode")
@@ -2103,7 +2542,7 @@ fn plan_client(
             metadata.backchannel_authentication_request_signing_alg = Some(alg.to_string());
         }
         if let Some(flag) = client.attribute("ciba.backchannel.user.code.parameter") {
-            metadata.backchannel_user_code_parameter = Some(flag == "true");
+            metadata.backchannel_user_code_parameter = Some(flag.eq_ignore_ascii_case("true"));
         }
     }
     if grants.is_empty() {
@@ -2218,18 +2657,91 @@ fn plan_client(
         }
     }
 
+    // Sender-constrained tokens. Keycloak `isUseDPoP` and `isUseMtlsHokToken`
+    // are `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // unset. `attribute` does not trim, so a padded word stays off.
+    if let Some(value) = client.attribute("dpop.bound.access.tokens") {
+        metadata.dpop_bound_access_tokens = Some(value.eq_ignore_ascii_case("true"));
+    }
+    if let Some(value) = client.attribute("tls.client.certificate.bound.access.tokens") {
+        metadata.tls_client_certificate_bound_access_tokens =
+            Some(value.eq_ignore_ascii_case("true"));
+    }
+
     // Logout.
     if client.frontchannel_logout {
         if let Some(url) = client.attribute("frontchannel.logout.url") {
             metadata.frontchannel_logout_uri = Some(url.to_string());
-            metadata.frontchannel_logout_session_required = Some(true);
+            // Keycloak `isFrontChannelLogoutSessionRequired`: absent stays on.
+            // A present value is `Boolean.parseBoolean` (only the word true,
+            // any case). `attribute` does not trim, so a padded word stays off.
+            let session = match client.attribute("frontchannel.logout.session.required") {
+                None => true,
+                Some(value) => value.eq_ignore_ascii_case("true"),
+            };
+            metadata.frontchannel_logout_session_required = Some(session);
         }
     }
     if let Some(url) = client.attribute("backchannel.logout.url") {
         metadata.backchannel_logout_uri = Some(url.to_string());
-        metadata.backchannel_logout_session_required =
-            Some(client.attribute("backchannel.logout.session.required") != Some("false"));
+        // Keycloak `isBackchannelLogoutSessionRequired` is `Boolean.parseBoolean`.
+        // Absent is off. Only the word true, any case, keeps `sid`.
+        // `attribute` does not trim, so a padded word stays off.
+        metadata.backchannel_logout_session_required = Some(
+            client
+                .attribute("backchannel.logout.session.required")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+        );
     }
+    if let Some(value) = client.attribute("logout.confirmation.enabled") {
+        // Keycloak `isLogoutConfirmationEnabled` defaults to false and then
+        // uses `Boolean.parseBoolean` (only the word true, any case).
+        metadata.logout_confirmation_enabled = Some(value.eq_ignore_ascii_case("true"));
+    }
+    if let Some(value) = client.attribute("backchannel.logout.revoke.offline.tokens") {
+        // Keycloak `getBackchannelLogoutRevokeOfflineTokens` is the same rule.
+        metadata.backchannel_logout_revoke_offline_tokens =
+            Some(value.eq_ignore_ascii_case("true"));
+    }
+    if let Some(value) = client.attribute("client.introspection.response.allow.jwt.claim.enabled") {
+        metadata.introspection_response_jwt_claim = Some(value.eq_ignore_ascii_case("true"));
+    }
+    if let Some(raw) = client.attribute("client.secret.expiration.time") {
+        match raw.parse::<i64>() {
+            Ok(seconds) if seconds > 0 => metadata.secret_expiration_time = Some(seconds),
+            Ok(_) => {}
+            Err(_) => report.push(
+                Severity::Changed,
+                subject.clone(),
+                format!(
+                    "client.secret.expiration.time ({raw:?}) is not epoch seconds and was not \
+                     imported"
+                ),
+            ),
+        }
+    }
+    // Hashed by the store before the transaction. A mask keeps the stored
+    // hash on update; absent or empty clears it, because the metadata is
+    // replaced whole. The plaintext is removed below so it is not an extra.
+    let mut rotated_secret = None;
+    let mut rotated_secret_masked = false;
+    match client.attribute("client.secret.rotated") {
+        Some(value) if is_masked(value) => rotated_secret_masked = true,
+        Some(value) => rotated_secret = Some(value.to_string()),
+        None => {}
+    }
+    metadata.secret_rotated_creation_time = rotated_epoch(
+        client,
+        "client.secret.rotated.creation.time",
+        &subject,
+        report,
+    );
+    metadata.secret_rotated_expiration_time = rotated_epoch(
+        client,
+        "client.secret.rotated.expiration.time",
+        &subject,
+        report,
+    );
     if let Some(raw) = client.attribute("post.logout.redirect.uris") {
         let mut listed: Vec<String> = Vec::new();
         for uri in raw.split("##").filter(|u| !u.is_empty()) {
@@ -2275,16 +2787,15 @@ fn plan_client(
         });
     let protocol_mappers = plan_mappers(&client.protocol_mappers, &subject, report);
 
-    // CORS.
-    let redirect_origins: BTreeSet<String> = metadata
-        .redirect_uris
-        .iter()
-        .filter_map(|u| origin_of(u))
-        .collect();
+    // CORS. `+` is stored and expanded at issuance, so an explicit origin
+    // that matches a redirect stays in the list.
     let mut web_origins = Vec::new();
     for origin in &client.web_origins {
         if origin == "+" {
-            continue; // the redirect URIs' origins, which Hekatekey always allows
+            if !web_origins.iter().any(|kept| kept == "+") {
+                web_origins.push("+".to_string());
+            }
+            continue;
         }
         if origin.contains('*') {
             report.push(
@@ -2295,12 +2806,11 @@ fn plan_client(
             continue;
         }
         match origin_of(origin) {
-            Some(canonical) if !redirect_origins.contains(&canonical) => {
+            Some(canonical) => {
                 if !web_origins.contains(&canonical) {
-                    web_origins.push(canonical)
+                    web_origins.push(canonical);
                 }
             }
-            Some(_) => {}
             None => report.push(
                 Severity::Changed,
                 subject.clone(),
@@ -2331,6 +2841,24 @@ fn plan_client(
     body.insert("fullScopeAllowed".into(), full.into());
     let mut attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
     attributes.remove("token.endpoint.auth.signing.max.exp");
+    attributes.remove("client.secret.rotated");
+    // Strip owned grant toggle attributes so a padded/non-true value (e.g.
+    // " true ") does not remain in extras and silently enable the grant on a
+    // subsequent unrelated Admin API PUT.
+    for grant_attr in [
+        "oauth2.device.authorization.grant.enabled",
+        "oidc.ciba.grant.enabled",
+        "standard.token.exchange.enabled",
+        "oauth2.jwt.authorization.grant.enabled",
+    ] {
+        attributes.remove(grant_attr);
+    }
+    if secret_generated && !attributes.contains_key("client.secret.creation.time") {
+        attributes.insert(
+            "client.secret.creation.time".into(),
+            json!(chrono::Utc::now().timestamp().to_string()),
+        );
+    }
     let extras = kept_fields(&body, attributes, &metadata.to_json(), Map::new());
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),
@@ -2338,6 +2866,8 @@ fn plan_client(
         metadata,
         secret,
         secret_generated,
+        rotated_secret,
+        rotated_secret_masked,
         issued: None,
         policy: StoredClientPolicy {
             first_party: !client.consent_required,
@@ -2967,6 +3497,18 @@ fn plan_users(
             role = Role::Member;
         }
         report_admin_roles(&subject, &client_roles, report);
+        let not_before = match user.not_before {
+            None => None,
+            Some(seconds) if (0..=i64::from(i32::MAX)).contains(&seconds) => Some(seconds),
+            Some(_) => {
+                report.push(
+                    Severity::Error,
+                    subject.clone(),
+                    "notBefore: seconds since the epoch, or 0 for no limit".to_string(),
+                );
+                continue;
+            }
+        };
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
             (Some(n), None) | (None, Some(n)) => Some(n.clone()),
@@ -2995,6 +3537,7 @@ fn plan_users(
             required_actions,
             federated_identities,
             consents,
+            not_before,
         });
     }
     users
@@ -3439,10 +3982,14 @@ fn plan_realm_document(export: &RealmExport, realm: &str, report: &mut Report) -
     // Validate and normalize custom authentication flows, authenticator
     // configs, and flow bindings.
     let mut flow_body = Map::new();
-    if !export.authentication_flows.is_empty() {
+    if let Some(flows) = export
+        .authentication_flows
+        .as_ref()
+        .filter(|flows| !flows.is_empty())
+    {
         flow_body.insert(
             keycloak_auth_flows::FIELD.into(),
-            Value::Array(export.authentication_flows.clone()),
+            Value::Array(flows.clone()),
         );
     }
     if !export.authenticator_config.is_empty() {
@@ -3918,6 +4465,43 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_that_already_carries_an_oidc_response_parameter_is_dropped() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "clients": [{
+                "clientId": "web",
+                "redirectUris": [
+                    "https://w.test/cb",
+                    "https://w.test/cb?state=kept",
+                    "https://w.test/cb?from=desk"
+                ],
+                "attributes": {
+                    "allow.oidc.params.in.redirect.uris": "true",
+                    "post.logout.redirect.uris": "https://w.test/bye?iss=x##https://w.test/bye?from=desk"
+                }
+            }]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(!plan.is_blocked());
+        let metadata = &plan.clients[0].metadata;
+        assert_eq!(
+            metadata.redirect_uris,
+            vec![
+                "https://w.test/cb".to_string(),
+                "https://w.test/cb?from=desk".to_string()
+            ]
+        );
+        assert_eq!(
+            metadata.post_logout_redirect_uris.as_deref(),
+            Some(["https://w.test/bye?from=desk".to_string()].as_slice())
+        );
+        assert!(plan.findings.iter().any(|finding| {
+            finding.severity == Severity::Changed
+                && finding.message.contains("OIDC response parameter")
+        }));
+    }
+
+    #[test]
     fn grants_follow_keycloak_flags_and_the_implicit_flow_is_reported() {
         let e = export(serde_json::json!({
             "realm": "test",
@@ -3937,7 +4521,7 @@ mod tests {
             ]
         );
         assert_eq!(c.secret.as_deref(), Some("s"));
-        assert_eq!(c.policy.web_origins, vec!["https://other.test"]);
+        assert_eq!(c.policy.web_origins, vec!["+", "https://other.test"]);
         assert!(c.client_id.starts_with("wsc_"));
         assert!(crate::oauth_client::looks_like_client_id(&c.client_id));
         assert_eq!(c.client_id, hekatekey_client_id("test", "web"));
@@ -4444,6 +5028,248 @@ mod tests {
         assert_eq!(
             plan.organizations[3].redirect_url.as_deref(),
             Some("https://example.com/cb")
+        );
+    }
+
+    #[test]
+    fn an_amr_reference_is_kept_when_the_flows_are_present() {
+        let with_password = export(json!({
+            "realm": "test",
+            "authenticationFlows": [{
+                "alias": "forms",
+                "topLevel": false,
+                "builtIn": true,
+                "authenticationExecutions": [{
+                    "authenticator": "auth-username-password-form",
+                    "authenticatorConfig": "password-amr",
+                    "priority": 10
+                }]
+            }],
+            "authenticatorConfig": [{
+                "alias": "password-amr",
+                "config": {
+                    "default.reference.value": "password",
+                    "default.reference.maxAge": "120"
+                }
+            }]
+        }));
+        let plan = plan_import(&with_password, &ImportOptions::default(), &mut || {
+            "x".to_string()
+        });
+        assert_eq!(
+            plan.organization_settings.amr_references,
+            Some(vec![AmrReference {
+                authenticator: "auth-username-password-form".into(),
+                value: "password".into(),
+                max_age: Some("120".into()),
+            }])
+        );
+
+        let absent = export(json!({ "realm": "test" }));
+        let plan = plan_import(&absent, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(plan.organization_settings.amr_references, None);
+
+        let cleared = export(json!({
+            "realm": "test",
+            "authenticationFlows": [],
+            "authenticatorConfig": []
+        }));
+        let plan = plan_import(&cleared, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(plan.organization_settings.amr_references, Some(vec![]));
+    }
+
+    #[test]
+    fn amr_from_references_keeps_a_valid_password_reference() {
+        let now = 1_700_000_000_i64;
+        let password = AmrReference {
+            authenticator: "auth-username-password-form".into(),
+            value: "password".into(),
+            max_age: Some("120".into()),
+        };
+        let otp = AmrReference {
+            authenticator: "auth-otp-form".into(),
+            value: "totp".into(),
+            max_age: Some("120".into()),
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[], now),
+            None
+        );
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into()],
+                Some(now),
+                std::slice::from_ref(&password),
+                now
+            ),
+            Some(vec!["password".into()])
+        );
+        let expired = AmrReference {
+            max_age: Some("-1".into()),
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[expired], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), std::slice::from_ref(&otp), now),
+            Some(vec![])
+        );
+        let empty = AmrReference {
+            value: String::new(),
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[empty], now),
+            Some(vec![])
+        );
+        let bad = AmrReference {
+            max_age: Some("nope".into()),
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[bad], now),
+            Some(vec![])
+        );
+        let missing_age = AmrReference {
+            max_age: None,
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into()],
+                Some(now),
+                std::slice::from_ref(&missing_age),
+                now
+            ),
+            Some(vec!["password".into()])
+        );
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now - 1), &[missing_age], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into(), "otp".into()],
+                Some(now),
+                &[otp.clone(), password.clone()],
+                now
+            ),
+            Some(vec!["password".into(), "totp".into()])
+        );
+        let mut clocks = BTreeMap::new();
+        clocks.insert(AMR_PASSWORD_FORM.to_string(), now - 10);
+        clocks.insert(AMR_OTP_FORM.to_string(), now);
+        let short = AmrReference {
+            max_age: Some("1".into()),
+            ..password
+        };
+        assert_eq!(
+            amr_from_references_at(
+                &["pwd".into(), "otp".into()],
+                Some(now),
+                &clocks,
+                &[short, otp],
+                now
+            ),
+            Some(vec!["totp".into()])
+        );
+    }
+
+    #[test]
+    fn amr_from_references_keeps_a_valid_passwordless_reference() {
+        let now = 1_700_000_000_i64;
+        let passkey = AmrReference {
+            authenticator: "passkeys-authenticator".into(),
+            value: "passkey".into(),
+            max_age: Some("120".into()),
+        };
+        let webauthn = AmrReference {
+            authenticator: "webauthn-authenticator-passwordless".into(),
+            value: "webauthn".into(),
+            max_age: Some("120".into()),
+        };
+        let second = AmrReference {
+            authenticator: "webauthn-authenticator".into(),
+            value: "second".into(),
+            max_age: Some("120".into()),
+        };
+        let session = ["hwk".to_string(), "user".to_string(), "mfa".to_string()];
+        assert_eq!(
+            amr_from_references(&session, Some(now), std::slice::from_ref(&passkey), now),
+            Some(vec!["passkey".into()])
+        );
+        assert_eq!(
+            amr_from_references(&session, Some(now), std::slice::from_ref(&webauthn), now),
+            Some(vec!["webauthn".into()])
+        );
+        assert_eq!(
+            amr_from_references(
+                &session,
+                Some(now),
+                &[passkey.clone(), webauthn.clone()],
+                now
+            ),
+            Some(vec!["passkey".into(), "webauthn".into()])
+        );
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[webauthn, passkey.clone()], now),
+            Some(vec!["webauthn".into(), "passkey".into()])
+        );
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[second], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into()],
+                Some(now),
+                std::slice::from_ref(&passkey),
+                now
+            ),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into(), "hwk".into(), "mfa".into()],
+                Some(now),
+                std::slice::from_ref(&passkey),
+                now
+            ),
+            Some(vec![])
+        );
+        let expired = AmrReference {
+            max_age: Some("-1".into()),
+            ..passkey
+        };
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[expired], now),
+            Some(vec![])
+        );
+        assert_eq!(amr_from_references(&session, Some(now), &[], now), None);
+    }
+
+    #[test]
+    fn amr_from_references_preserves_fed_and_imp_markers() {
+        let now = 1_700_000_000;
+        let pwd = AmrReference {
+            authenticator: AMR_PASSWORD_FORM.into(),
+            value: "password".into(),
+            max_age: Some("3600".into()),
+        };
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into(), "imp".into()],
+                Some(now),
+                std::slice::from_ref(&pwd),
+                now,
+            ),
+            Some(vec!["password".into(), "imp".into()])
+        );
+        assert_eq!(
+            amr_from_references(&["fed".into()], Some(now), &[pwd], now),
+            Some(vec!["fed".into()])
         );
     }
 }

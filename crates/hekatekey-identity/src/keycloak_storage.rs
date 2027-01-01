@@ -95,6 +95,292 @@ pub struct ClientScopeRow {
     pub representation: Value,
 }
 
+impl ClientScopeRow {
+    /// `ClientScopeModel.getProtocol`.
+    pub fn protocol(&self) -> Option<&str> {
+        self.representation.get("protocol").and_then(Value::as_str)
+    }
+
+    /// One string attribute (`ClientScopeModel.getAttribute`).
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.representation
+            .get("attributes")
+            .and_then(Value::as_object)
+            .and_then(|attributes| attributes.get(name))
+            .and_then(Value::as_str)
+    }
+}
+
+/// `ClientScopeModel.isIncludeInOpenIDProviderMetadata`: on unless the
+/// attribute is present and is not `true` (Java `Boolean.parseBoolean`,
+/// which accepts only that word, in either case).
+pub fn include_in_provider_metadata(value: Option<&str>) -> bool {
+    value.is_none_or(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// `OrderedModel.OrderedModelComparator.parseOrder`: a missing or
+/// non-numeric `gui.order` sorts as 10000. A number that does not fit in
+/// `i32` is non-numeric, as Java `Integer.parseInt` rejects it.
+pub fn gui_order_of(value: Option<&str>) -> i32 {
+    value.and_then(|value| value.parse().ok()).unwrap_or(10_000)
+}
+
+/// `scopes_supported` for a realm (`OIDCWellKnownProvider`): the OpenID
+/// Connect client scopes whose metadata flag is on, in `scopes`' order,
+/// with `openid` first when it is not already one of them. `extras` are
+/// names this server advertises that are not client scopes (the deployment
+/// catalog, `organizations`). A client scope with the flag off stays out,
+/// even when `extras` names it.
+pub fn discovery_scopes(scopes: &[ClientScopeRow], extras: &[String]) -> Vec<String> {
+    use crate::protocol_mapper::OPENID_CONNECT;
+
+    let mut names: Vec<String> = scopes
+        .iter()
+        .filter(|scope| scope.protocol() == Some(OPENID_CONNECT))
+        .filter(|scope| {
+            include_in_provider_metadata(scope.attribute("include.in.openid.provider.metadata"))
+        })
+        .map(|scope| scope.name.clone())
+        .collect();
+    if !names.iter().any(|name| name == "openid") {
+        names.insert(0, "openid".to_string());
+    }
+    let known: HashSet<&str> = scopes.iter().map(|scope| scope.name.as_str()).collect();
+    for extra in extras {
+        if extra != "openid" && !known.contains(extra.as_str()) && !names.iter().any(|n| n == extra)
+        {
+            names.push(extra.clone());
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(name: &str, protocol: &str, metadata: Option<&str>) -> ClientScopeRow {
+        let mut attributes = Map::new();
+        if let Some(metadata) = metadata {
+            attributes.insert(
+                "include.in.openid.provider.metadata".into(),
+                Value::String(metadata.into()),
+            );
+        }
+        ClientScopeRow {
+            scope_id: Uuid::nil(),
+            name: name.into(),
+            representation: json!({ "protocol": protocol, "attributes": attributes }),
+        }
+    }
+
+    #[test]
+    fn metadata_keeps_openid_first_and_drops_a_scope_switched_off() {
+        let scopes = vec![
+            row("zeta", "openid-connect", Some("false")),
+            row("alpha", "openid-connect", None),
+            row("later", "openid-connect", Some("TRUE")),
+            row("saml-only", "saml", None),
+            row("blank", "openid-connect", Some("")),
+        ];
+        let extras = [
+            "openid".into(),
+            "organizations".into(),
+            "zeta".into(),
+            "reports:read".into(),
+        ];
+        assert_eq!(
+            discovery_scopes(&scopes, &extras),
+            ["openid", "alpha", "later", "organizations", "reports:read"]
+        );
+        assert_eq!(gui_order_of(None), 10_000);
+        assert_eq!(gui_order_of(Some("20")), 20);
+        assert_eq!(gui_order_of(Some("nope")), 10_000);
+        assert_eq!(gui_order_of(Some(" 1")), 10_000);
+        assert_eq!(gui_order_of(Some("2147483648")), 10_000);
+        assert!(!include_in_provider_metadata(Some("false")));
+        assert!(include_in_provider_metadata(None));
+        assert!(include_in_provider_metadata(Some("TRUE")));
+    }
+}
+
+#[cfg(test)]
+mod organization_scope_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::Map;
+    use uuid::Uuid;
+
+    use super::{TokenConfiguration, TokenScope};
+    use crate::protocol_mapper::{ProtocolMapper, ORGANIZATION_MEMBERSHIP};
+
+    fn membership() -> ProtocolMapper {
+        ProtocolMapper {
+            id: Uuid::nil(),
+            name: "organization".into(),
+            protocol: "openid-connect".into(),
+            protocol_mapper: ORGANIZATION_MEMBERSHIP.into(),
+            config: BTreeMap::new(),
+        }
+    }
+
+    fn scope(name: &str, optional: bool, mappers: Vec<ProtocolMapper>) -> TokenScope {
+        TokenScope {
+            scope_id: Uuid::nil(),
+            name: name.into(),
+            optional,
+            attributes: Map::new(),
+            mappers,
+            roles: Vec::new(),
+            api: false,
+        }
+    }
+
+    fn configuration(scopes: Vec<TokenScope>) -> TokenConfiguration {
+        TokenConfiguration {
+            scopes,
+            ..TokenConfiguration::default()
+        }
+    }
+
+    #[test]
+    fn a_parameter_selects_the_optional_organization_scope() {
+        let configuration = configuration(vec![scope("organization", true, vec![membership()])]);
+        let requested = vec!["openid".into(), "organization:acme".into()];
+        let asked: Vec<&str> = configuration
+            .asked(&requested)
+            .map(|scope| scope.name.as_str())
+            .collect();
+        assert_eq!(asked, ["organization"]);
+        let applied: Vec<&TokenScope> = configuration.asked(&requested).collect();
+        assert_eq!(
+            configuration.scope_claim(&requested, &applied),
+            "openid organization:acme"
+        );
+
+        let all = vec!["organization:*".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&all).collect();
+        assert_eq!(configuration.scope_claim(&all, &applied), "organization:*");
+
+        let bare = vec!["organization".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&bare).collect();
+        assert_eq!(configuration.scope_claim(&bare, &applied), "organization");
+
+        let reports = vec!["reports:read".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&reports).collect();
+        assert!(
+            applied.is_empty(),
+            "reports:read is not an organization scope"
+        );
+        assert_eq!(
+            configuration.scope_claim(&reports, &applied),
+            "reports:read"
+        );
+    }
+
+    #[test]
+    fn a_parameter_selects_an_optional_parameterized_scope() {
+        let mut contract = scope("contract", true, Vec::new());
+        contract
+            .attributes
+            .insert("is.parameterized.scope".into(), serde_json::json!("true"));
+        contract.attributes.insert(
+            "parameterized.scope.type".into(),
+            serde_json::json!("integer"),
+        );
+        let configuration = configuration(vec![contract]);
+        let requested = vec!["openid".into(), "contract:42".into(), "contract:7".into()];
+        let asked: Vec<&str> = configuration
+            .asked(&requested)
+            .map(|scope| scope.name.as_str())
+            .collect();
+        assert_eq!(asked, ["contract"]);
+        let applied: Vec<&TokenScope> = configuration.asked(&requested).collect();
+        assert_eq!(
+            configuration.scope_claim(&requested, &applied),
+            "contract:42 contract:7 openid"
+        );
+        let flipped = vec!["openid".into(), "contract:7".into(), "contract:42".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&flipped).collect();
+        assert_eq!(
+            configuration.scope_claim(&flipped, &applied),
+            "contract:7 contract:42 openid"
+        );
+        let bare = vec!["contract".into()];
+        assert!(configuration.asked(&bare).next().is_none());
+        assert_eq!(
+            configuration.with_defaults(&flipped),
+            [
+                "contract:7".to_string(),
+                "contract:42".to_string(),
+                "openid".into()
+            ]
+        );
+    }
+
+    fn string_scope(id: u128, name: &str) -> TokenScope {
+        let mut scope = scope(name, true, Vec::new());
+        scope.scope_id = Uuid::from_u128(id);
+        scope
+            .attributes
+            .insert("is.parameterized.scope".into(), serde_json::json!("true"));
+        scope.attributes.insert(
+            "parameterized.scope.type".into(),
+            serde_json::json!("string"),
+        );
+        scope
+    }
+
+    #[test]
+    fn a_shorter_prefix_does_not_own_the_longer_one() {
+        let short = string_scope(1, "read");
+        let mut long = string_scope(2, "read:account");
+        long.attributes
+            .insert("include.in.token.scope".into(), serde_json::json!("false"));
+        let configuration = configuration(vec![short, long]);
+        let requested = vec![
+            "openid".into(),
+            "read:other".into(),
+            "read:account:victim".into(),
+        ];
+        let applied: Vec<&TokenScope> = configuration.asked(&requested).collect();
+        let claim = configuration.scope_claim(&requested, &applied);
+        assert!(claim.split(' ').any(|name| name == "read:other"), "{claim}");
+        assert!(
+            !claim.split(' ').any(|name| name == "read:account:victim"),
+            "{claim}"
+        );
+        let scopes = configuration.scopes.clone();
+        let read = scopes.iter().find(|scope| scope.name == "read").unwrap();
+        let account = scopes
+            .iter()
+            .find(|scope| scope.name == "read:account")
+            .unwrap();
+        assert!(!configuration.binds(read, "read:account:victim"));
+        assert!(configuration.binds(account, "read:account:victim"));
+        assert!(configuration.binds(read, "read:other"));
+    }
+
+    #[test]
+    fn a_shorter_scope_does_not_bind_a_value_the_longer_one_rejects() {
+        let short = string_scope(3, "count");
+        let mut long = scope("count:max", true, Vec::new());
+        long.scope_id = Uuid::from_u128(4);
+        long.attributes
+            .insert("is.parameterized.scope".into(), serde_json::json!("true"));
+        long.attributes.insert(
+            "parameterized.scope.type".into(),
+            serde_json::json!("integer"),
+        );
+        let configuration = configuration(vec![short, long]);
+        let scopes = configuration.scopes.clone();
+        assert!(scopes
+            .iter()
+            .all(|scope| !configuration.binds(scope, "count:max:nope")));
+    }
+}
+
 /// A built-in client scope a realm starts with, and whether it is one of
 /// the realm's default (`Some(false)`) or optional (`Some(true)`) scopes.
 pub struct BuiltinScope {
@@ -235,25 +521,61 @@ impl TokenScope {
     /// Whether this client scope is parameterized / dynamic
     /// (`is.dynamic.scope` or `is.parameterized.scope` set to `"true"`).
     pub fn is_dynamic(&self) -> bool {
-        self.attribute("is.dynamic.scope")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-            || self
-                .attribute("is.parameterized.scope")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        self.is_parameterized()
     }
 
     /// Whether `requested` matches this scope: exact name for static scopes,
-    /// or `<name>:<param>` matching `dynamic.scope.regexp` for dynamic scopes.
+    /// or `<name>:<param>` matching the parameterized/dynamic scope rules.
     pub fn matches_requested(&self, requested: &str) -> bool {
-        if self.is_dynamic() {
-            crate::keycloak_representation::scope::dynamic_scope_matches(
-                &self.name,
-                self.attribute("dynamic.scope.regexp"),
-                requested,
-            )
-        } else {
-            requested == self.name
+        self.selects(requested)
+    }
+
+    /// Where it sits on the consent page (`gui.order`).
+    pub fn gui_order(&self) -> i32 {
+        gui_order_of(self.attribute("gui.order"))
+    }
+
+    /// Whether its mappers include Keycloak's organization membership mapper.
+    /// A request may then name it as `name`, `name:*` or `name:<alias>`.
+    pub fn supports_organizations(&self) -> bool {
+        crate::protocol_mapper::maps_organization_membership(&self.mappers)
+    }
+
+    /// The value of `name:<value>` when this scope supports organizations
+    /// and `value` is not empty. `*` is every organization the user belongs to.
+    pub fn organization_parameter<'a>(&self, token: &'a str) -> Option<&'a str> {
+        if !self.supports_organizations() || self.is_parameterized() {
+            return None;
         }
+        let value = token.strip_prefix(&self.name)?.strip_prefix(':')?;
+        (!value.is_empty()).then_some(value)
+    }
+
+    /// `ClientScopeModel.isParameterizedScope`.
+    pub fn is_parameterized(&self) -> bool {
+        crate::parameterized_scope::flag(&self.attributes)
+    }
+
+    /// `name:value` replaces this scope's bare name in the token.
+    /// An API scope that merely contains `:` is not one of these.
+    pub fn replaces_its_name(&self, token: &str) -> bool {
+        if self.api {
+            return false;
+        }
+        if self.is_parameterized() {
+            return crate::parameterized_scope::accepts(&self.attributes, &self.name, token)
+                == Some(true);
+        }
+        self.organization_parameter(token).is_some()
+    }
+
+    /// Whether a request token selects this scope. A parameterized scope is
+    /// selected only by `name:value`, never by the bare name.
+    pub fn selects(&self, token: &str) -> bool {
+        if self.is_parameterized() {
+            return self.replaces_its_name(token);
+        }
+        token == self.name || self.organization_parameter(token).is_some()
     }
 }
 
@@ -283,19 +605,59 @@ pub struct TokenConfiguration {
     pub asks_consent: bool,
     /// The `clientId`s the mappers name as audiences that exist.
     pub known_audiences: Vec<String>,
+    /// Keycloak `client.use.lightweight.access.token.enabled`.
+    pub use_lightweight_access_token: bool,
+    /// Keycloak `allow.userinfo.with.lightweight.access.token`.
+    pub allow_userinfo_with_lightweight_access_token: bool,
+}
+
+/// Whether `token` selects `scope` among `scopes`. A parameterized scope
+/// binds only when its name is the longest parameterized prefix of `token`
+/// and its type accepts the value.
+fn binds_among(scopes: &[TokenScope], scope: &TokenScope, token: &str) -> bool {
+    if scope.is_parameterized() {
+        return longest_parameterized(scopes, token)
+            .is_some_and(|best| best.scope_id == scope.scope_id)
+            && scope.selects(token);
+    }
+    scope.selects(token)
+}
+
+/// The parameterized scope with the longest name of `name:value` in `token`.
+fn longest_parameterized<'a>(scopes: &'a [TokenScope], token: &str) -> Option<&'a TokenScope> {
+    scopes
+        .iter()
+        .filter(|scope| {
+            !scope.api
+                && scope.is_parameterized()
+                && crate::parameterized_scope::parameter(&scope.name, token).is_some()
+        })
+        .max_by_key(|scope| scope.name.len())
 }
 
 impl TokenConfiguration {
+    /// Whether `token` selects `scope`. A parameterized scope binds only
+    /// when its name is the longest parameterized prefix of `token`.
+    pub fn binds(&self, scope: &TokenScope, token: &str) -> bool {
+        binds_among(&self.scopes, scope, token)
+    }
+
     /// The scopes a request has: the default ones, and the optional (or
     /// dynamic parameterized) ones `requested` names
-    /// (`TokenManager.getRequestedClientScopes`).
+    /// (`TokenManager.getRequestedClientScopes`). Overlapping parameterized
+    /// names bind only the longest prefix.
     pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
-        let scopes = self.scopes.iter();
-        scopes.filter(|scope| {
-            if scope.is_dynamic() {
-                requested.iter().any(|r| scope.matches_requested(r))
+        let scopes = &self.scopes;
+        scopes.iter().filter(move |scope| {
+            if scope.is_parameterized() {
+                requested
+                    .iter()
+                    .any(|token| binds_among(scopes, scope, token))
             } else {
-                !scope.optional || requested.contains(&scope.name)
+                !scope.optional
+                    || requested
+                        .iter()
+                        .any(|token| binds_among(scopes, scope, token))
             }
         })
     }
@@ -340,6 +702,17 @@ impl TokenConfiguration {
             .filter(|s| names.iter().any(|n| s.matches_requested(n)))
     }
 
+    /// `name:value` this scope owns. A parameterized scope owns a request
+    /// only when its name is the longest parameterized prefix. An
+    /// organization scope still owns `name:value`.
+    fn owns_value(&self, scope: &TokenScope, token: &str) -> bool {
+        if scope.is_parameterized() {
+            self.binds(scope, token)
+        } else {
+            scope.replaces_its_name(token)
+        }
+    }
+
     /// `requested` with the default scopes that belong in the token's
     /// `scope` or on the consent page, sorted.
     pub fn with_defaults(&self, requested: &[String]) -> Vec<String> {
@@ -357,12 +730,47 @@ impl TokenConfiguration {
         );
         all.sort();
         all.dedup();
+        self.restore_parameter_order(&mut all, requested);
         all
+    }
+
+    /// Put each scope's `name:value` tokens back into the order `requested`
+    /// asked for them. The list stays sorted; only those values move, and
+    /// only among the places the sort gave that scope.
+    fn restore_parameter_order(&self, names: &mut [String], requested: &[String]) {
+        for scope in self.scopes.iter().filter(|scope| {
+            !scope.api && (scope.is_parameterized() || scope.supports_organizations())
+        }) {
+            let mut wanted = Vec::new();
+            for token in requested {
+                if self.owns_value(scope, token) && !wanted.iter().any(|have| have == token) {
+                    wanted.push(token.clone());
+                }
+            }
+            let positions: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| self.owns_value(scope, token))
+                .map(|(index, _)| index)
+                .collect();
+            if positions.len() != wanted.len() {
+                continue;
+            }
+            for (index, token) in positions.into_iter().zip(wanted) {
+                names[index] = token;
+            }
+        }
     }
 
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
     pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
+        // `name:value` replaces the bare name. A parameterized scope owns
+        // only the longest prefix, so a shorter name does not copy that
+        // request into the claim. An organization scope still owns
+        // `name:value`. An API scope that happens to contain `:` is left
+        // as it was asked.
+        let parameter = |scope: &TokenScope, token: &str| self.owns_value(scope, token);
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
@@ -370,22 +778,55 @@ impl TokenConfiguration {
                 !self
                     .scopes
                     .iter()
-                    .any(|s| !s.api && s.matches_requested(name))
+                    .any(|scope| !scope.api && (scope.name == *name || parameter(scope, name)))
             })
             .collect();
-        for scope in applied.iter().filter(|s| s.in_token_scope() && !s.api) {
-            if scope.is_dynamic() {
-                for req in requested {
-                    if scope.matches_requested(req) {
-                        names.push(req.as_str());
-                    }
-                }
-            } else {
+        for scope in applied
+            .iter()
+            .copied()
+            .filter(|scope| scope.in_token_scope() && !scope.api)
+        {
+            let forms: Vec<&str> = requested
+                .iter()
+                .map(String::as_str)
+                .filter(|token| parameter(scope, token))
+                .collect();
+            if forms.is_empty() {
                 names.push(scope.name.as_str());
+            } else {
+                names.extend(forms);
             }
         }
+        let requested_order = names.clone();
         names.sort_unstable();
         names.dedup();
+        // Two values of one scope stay in the order they were asked, in the
+        // slots the sort gave that scope. Introspection reads this string
+        // back and has no other copy of the request.
+        for scope in applied
+            .iter()
+            .copied()
+            .filter(|scope| scope.is_parameterized() || scope.supports_organizations())
+        {
+            let mut wanted = Vec::new();
+            for token in &requested_order {
+                if self.owns_value(scope, token) && !wanted.contains(token) {
+                    wanted.push(*token);
+                }
+            }
+            let positions: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| self.owns_value(scope, token))
+                .map(|(index, _)| index)
+                .collect();
+            if positions.len() != wanted.len() {
+                continue;
+            }
+            for (index, token) in positions.into_iter().zip(wanted) {
+                names[index] = token;
+            }
+        }
         names.join(" ")
     }
 
@@ -823,6 +1264,24 @@ pub trait KeycloakStore: Send + Sync {
         org_id: Uuid,
         user_id: Uuid,
         attributes: &Value,
+    ) -> Result<(), Error>;
+
+    /// Each user's `notBefore`, in epoch seconds. Ids with no clock are
+    /// absent; callers treat that as 0. The clock is not an attribute:
+    /// replacing attributes leaves it.
+    async fn user_not_before(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, Error>;
+
+    /// Store one user's `notBefore`. `0` clears it. Anything outside
+    /// `0..=i32::MAX` is refused. The user must belong to the organization.
+    async fn set_user_not_before(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        not_before: i64,
     ) -> Result<(), Error>;
 
     /// What the user signs in with, and since when.

@@ -293,8 +293,14 @@ async fn realm_rp_initiated_logout_post_validates_redirects_and_ends_session() {
             ],
         )
         .await;
-    assert_eq!(unreg.status, 200, "unregistered redirect must not redirect");
-    assert!(unreg.has("button#logout-confirm"), "{}", unreg.body);
+    assert_eq!(unreg.status, 400, "unregistered redirect must not redirect");
+    assert_eq!(
+        unreg.text("#error").as_deref(),
+        Some("invalid_request"),
+        "{}",
+        unreg.body
+    );
+    assert!(!unreg.has("button#logout-confirm"), "{}", unreg.body);
 
     // Valid POST with id_token_hint, post_logout_redirect_uri, state signs out and redirects.
     let posted = browser
@@ -404,11 +410,17 @@ async fn realm_rp_initiated_logout_post_validates_redirects_and_ends_session() {
         )
         .await;
     assert_eq!(
-        pqc_refused.status, 200,
+        pqc_refused.status, 400,
         "classical id_token_hint must be rejected under tokens.pqcOnly"
     );
+    assert_eq!(
+        pqc_refused.text("#error").as_deref(),
+        Some("invalid_request"),
+        "{}",
+        pqc_refused.body
+    );
     assert!(
-        pqc_refused.has("button#logout-confirm"),
+        !pqc_refused.has("button#logout-confirm"),
         "{}",
         pqc_refused.body
     );

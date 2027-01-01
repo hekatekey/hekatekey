@@ -21,6 +21,9 @@ pub(super) struct Caller {
     /// The OAuth client's `introspection_signed_response_alg` (RFC 9701
     /// §6).
     signing_alg: Option<SigningAlgorithm>,
+    /// Keycloak `client.introspection.response.allow.jwt.claim.enabled`
+    /// is exactly true on the authenticated client.
+    jwt_claim: bool,
 }
 
 /// The client calling introspection: an OAuth client or an API key's client
@@ -84,6 +87,7 @@ pub(super) async fn caller(
             } else {
                 registered
             },
+            jwt_claim: client.client.metadata.introspection_response_jwt_claim == Some(true),
         }));
     }
     if let Some(presented) = presented_client(
@@ -98,6 +102,7 @@ pub(super) async fn caller(
             organization_wide: true,
             client_id: client.client_id.to_string(),
             signing_alg: None,
+            jwt_claim: false,
         }));
     }
     match principal {
@@ -148,6 +153,7 @@ pub(super) async fn caller(
                     } else {
                         registered
                     },
+                    jwt_claim: client.metadata.introspection_response_jwt_claim == Some(true),
                 }));
             }
             Ok(Some(Caller {
@@ -156,6 +162,7 @@ pub(super) async fn caller(
                 organization_wide: true,
                 client_id: client_id.to_string(),
                 signing_alg: None,
+                jwt_claim: false,
             }))
         }
         _ => Ok(None),
@@ -165,6 +172,114 @@ pub(super) async fn caller(
 /// The media type (and, without `application/`, the JWT `typ`) of a
 /// JWT introspection response (RFC 9701 §5).
 pub const INTROSPECTION_JWT_MEDIA_TYPE: &str = "application/token-introspection+jwt";
+
+/// Keycloak adds `jwt` only when the whole `Accept` header is exactly
+/// `application/jwt` (`AccessTokenIntrospectionProvider`, 26.8.4). A list,
+/// a parameter, or RFC 9701's `application/token-introspection+jwt` does not.
+fn accept_is_exactly_application_jwt(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::ACCEPT).iter();
+    let Some(only) = values.next() else {
+        return false;
+    };
+    values.next().is_none() && only.to_str().ok() == Some("application/jwt")
+}
+
+/// The `jwt` string on an introspection response.
+///
+/// An ordinary access token is the one the caller presented. A lightweight
+/// access token left mapper claims out. Keycloak signs those claims back
+/// onto `jwt` (`session.tokens().encode`) and keeps `sub`, `exp` and `jti`.
+/// `username` stays on the JSON body: Keycloak adds it after encoding.
+async fn introspection_jwt(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    presented: &str,
+    introspected: &Introspected,
+) -> Result<String, OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(presented.to_string());
+    };
+    let lightweight = auth
+        .storage()
+        .jwt_replay
+        .contains(
+            hekatekey_identity::storage::LIGHTWEIGHT_ACCESS,
+            &introspected.claims.jti,
+        )
+        .await
+        .map_err(|e| OAuthError::server("introspecting a token", e))?;
+    if !lightweight {
+        return Ok(presented.to_string());
+    }
+    let (mut mapped, mapped_audiences) = crate::keycloak::claims::introspection_claims(
+        &realm,
+        &introspected.claims,
+        introspected.user_id,
+    )
+    .await
+    .map_err(|e| OAuthError::server("introspecting a token", e))?;
+    let mut claims = introspected.claims.as_ref().clone();
+    let issuing_client_id = claims.client_id.clone();
+    claims.client_id = crate::keycloak::client_ids::claim(&issuing_client_id)
+        .await
+        .map_err(|e| OAuthError::server("introspecting a token", e))?;
+    if !mapped_audiences.is_empty() {
+        let mut aud_list: Vec<String> = match &claims.aud {
+            hekatekey_identity::token::Audience::One(one) => vec![one.clone()],
+            hekatekey_identity::token::Audience::Many(many) => many.clone(),
+        };
+        for aud in mapped_audiences {
+            if !aud_list.contains(&aud) {
+                aud_list.push(aud);
+            }
+        }
+        claims.aud = if aud_list.len() == 1 {
+            hekatekey_identity::token::Audience::One(aud_list.remove(0))
+        } else {
+            hekatekey_identity::token::Audience::Many(aud_list)
+        };
+    }
+    claims.auth_time = mapped.remove("auth_time").and_then(|v| v.as_i64());
+    claims.acr = mapped
+        .remove("acr")
+        .and_then(|v| v.as_str().map(str::to_string));
+    claims.amr = mapped.remove("amr").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+    });
+    mapped.remove("client_id");
+    for (name, value) in mapped {
+        if name == "username" {
+            continue;
+        }
+        claims.extra.entry(name).or_insert(value);
+    }
+    let realm_config = super::service::org_config(auth, realm.org_id).await.ok();
+    let default_alg = realm_config
+        .as_ref()
+        .map(|cfg| cfg.settings.signing_algorithm)
+        .unwrap_or(config.settings.signing_algorithm);
+    let client_alg = crate::clients::lookup_client_even_disabled(auth, &issuing_client_id)
+        .await
+        .ok()
+        .and_then(|client| client.metadata.access_token_signed_response_alg);
+    let signing_alg = crate::fapi::access_token_algorithm(
+        client_alg.as_deref(),
+        default_alg,
+        config.settings.pqc_only,
+    );
+    auth.tokens
+        .sign(
+            signing_alg,
+            Some(hekatekey_identity::token::ACCESS_TOKEN_TYP),
+            &claims,
+        )
+        .await
+        .map_err(|e| OAuthError::server("signing the introspection jwt", e))
+}
 
 /// Whether the request's `Accept` asks for a JWT response (RFC 9701 §4).
 pub(super) fn wants_introspection_jwt(headers: &HeaderMap) -> bool {
@@ -255,10 +370,18 @@ pub async fn introspect(
     let audience = published(&caller.client_id).await?;
     let signing_alg = caller.signing_alg;
     let caller_org_id = caller.org_id;
+    let jwt_claim = caller.jwt_claim;
     if jwt && crate::keycloak::current().is_some_and(|realm| realm.org_id != caller_org_id) {
         return Err(OAuthError::invalid_client(false).into());
     }
-    let (body, introspected) = introspect_token(auth, &config, caller, token).await?;
+    let (mut body, introspected) = introspect_token(auth, &config, caller, token).await?;
+    // An ordinary access token is echoed. A lightweight one is signed again
+    // with the introspection claims it left out.
+    if !jwt && accept_is_exactly_application_jwt(&headers) && jwt_claim {
+        if let Some(live) = introspected.as_ref() {
+            body.jwt = Some(introspection_jwt(auth, &config, token, live).await?);
+        }
+    }
     let mut response = if jwt {
         let org_settings = auth
             .org_settings(caller_org_id)
@@ -307,15 +430,21 @@ async fn published(client_id: &str) -> Result<String, OAuthError> {
 #[derive(Clone, Debug)]
 pub(crate) struct Introspected {
     pub(crate) claims: Arc<AccessTokenClaims>,
+    /// The account the token is for, when `sub` is a pairwise identifier.
+    pub(crate) user_id: Option<Uuid>,
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
-/// resource-bound API keys see only tokens addressed to their resource,
-/// admin-provisioned confidential OAuth clients and default organization API
-/// keys see default-audience access tokens of their organization, agents,
-/// dynamically registered and metadata-document OAuth clients see only access
-/// tokens issued to themselves or explicitly addressed to them in `aud`, and refresh tokens
-/// are visible only to the owning client (or a default organization API key for
+/// resource-bound API keys see only tokens addressed to their resource.
+/// On a realm, an OAuth client sees an access token only when its client id
+/// is in `aud`, or when the token was issued to that client
+/// (`AccessTokenIntrospectionProvider.verifyAudience`). The attribute
+/// `allow.token.introspection.without.audience.check` is not honored.
+/// Elsewhere, admin-provisioned confidential OAuth clients and default
+/// organization API keys see default-audience access tokens of their
+/// organization. Agents and dynamically registered clients see only tokens
+/// issued to themselves or addressed to them in `aud`. Refresh tokens are
+/// visible only to the owning client (or a default organization API key for
 /// first-party sessions).
 pub(super) async fn introspect_token(
     auth: &HekatekeyState,
@@ -370,7 +499,23 @@ pub(super) async fn introspect_token(
         let standing = member_standing(auth, family.org_id, family.user_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-        let Some(role) = standing.role_for_token(record.created_at) else {
+        let client_clock = client_not_before(auth, &family.client_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let user_clock = user_not_before(auth, family.org_id, family.user_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let issued = record.created_at.timestamp();
+        let client_stale = hekatekey_identity::keycloak_representation::client::issued_before(
+            client_clock,
+            issued,
+        );
+        let user_stale =
+            hekatekey_identity::keycloak_representation::client::issued_before(user_clock, issued);
+        let Some(role) = standing
+            .role_for_token(record.created_at)
+            .filter(|_| !client_stale && !user_stale)
+        else {
             return Ok(inactive());
         };
         let agent = match family.context.as_ref().and_then(|ctx| ctx.agent_id) {
@@ -455,14 +600,24 @@ pub(super) async fn introspect_token(
     let general = claims.aud.is_general(&config.audience(), azp);
     let caller_name = published(&caller.client_id).await?;
     let names_caller = claims.aud.contains(&caller.client_id) || claims.aud.contains(&caller_name);
+    // Keycloak requires the authenticating client id in `aud` and does not
+    // put the issuing client there unless a mapper names it. A realm client
+    // may still read a token it issued after a mapper narrows `aud`. Once
+    // the audience is specific, every other caller needs its own id in
+    // `aud`. A caller bound to a resource sees only a token for that
+    // resource. The skip-audience attribute is not a way through.
+    let issued_to_caller = claims.client_id == caller.client_id;
+    let realm_client = crate::keycloak::current().is_some() && caller.api_key.is_none();
     let authorized_caller = if let Some(resource) = &caller_resource {
         claims.aud.contains(resource)
+    } else if realm_client {
+        names_caller || issued_to_caller
     } else if !general {
         names_caller
-    } else if caller.organization_wide {
+    } else if issued_to_caller || caller.organization_wide {
         true
     } else {
-        claims.client_id == caller.client_id || names_caller
+        names_caller
     };
     if !authorized_caller {
         return Ok(inactive());
@@ -508,9 +663,15 @@ pub(super) async fn introspect_token(
         auth_time: claims.auth_time,
         acr: claims.acr.clone(),
         authorization_details: claims.authorization_details.clone(),
+        jwt: None,
+    };
+    let user_id = match &principal {
+        Principal::User { user_id, .. } => Some(*user_id),
+        _ => None,
     };
     let introspected = Introspected {
         claims: Arc::new(claims),
+        user_id,
     };
     Ok((answer, Some(introspected)))
 }

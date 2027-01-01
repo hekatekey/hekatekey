@@ -26,7 +26,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::oidc::{claims_for, wants_organizations, ClaimsRequest, ORGANIZATIONS};
-use hekatekey_identity::protocol_mapper::SignIn;
+use hekatekey_identity::protocol_mapper::{is_session_note, SignIn};
 use hekatekey_identity::token::{TokenSubjectKind, FIRST_PARTY_CLIENT_ID};
 use serde_json::{json, Map, Value};
 
@@ -338,7 +338,12 @@ async fn answer(
             Some("openid"),
         );
     }
-    let Some(user_id) = claims.subject_uuid() else {
+    let user_id = if claims.kind == TokenSubjectKind::User {
+        resolved.family.as_ref().map(|family| family.user_id)
+    } else {
+        claims.subject_uuid()
+    };
+    let Some(user_id) = user_id else {
         return invalid_token();
     };
     let client = match crate::clients::lookup_client(state, &claims.client_id, None).await {
@@ -348,13 +353,38 @@ async fn answer(
         }
         Err(_) => return invalid_token(),
     };
+    // The issuing client's option, read now. The stamp was written when the
+    // token was issued, so turning the flag off later still refuses it.
+    match state
+        .storage()
+        .jwt_replay
+        .contains(hekatekey_identity::storage::LIGHTWEIGHT_ACCESS, &claims.jti)
+        .await
+    {
+        Ok(true)
+            if !client
+                .metadata
+                .allow_userinfo_with_lightweight_access_token
+                .unwrap_or(false) =>
+        {
+            return bearer_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "Lightweight access token not allowed for userinfo endpoint",
+                None,
+            );
+        }
+        Ok(_) => {}
+        Err(e) => return crate::internal_error("lightweight access token", e).into_response(),
+    }
     let mut body: Map<String, Value> = Map::new();
     let realm = crate::keycloak::current();
     if service_account {
         body.insert("sub".into(), json!(claims.sub));
         if let Some(realm) = &realm {
             let sign_in = SignIn::default();
-            if let Err(e) = extend_userinfo(realm, claims, sign_in, &mut body).await {
+            if let Err(e) = extend_userinfo(realm, claims, Some(user_id), sign_in, &mut body).await
+            {
                 return crate::internal_error("UserInfo claims", e).into_response();
             }
         }
@@ -381,21 +411,37 @@ async fn answer(
     };
     body.insert("sub".into(), json!(subjects.subject_for(&client, user_id)));
     let userinfo = (!requested.userinfo.is_empty()).then_some(&requested.userinfo);
-    // In a realm the client scopes' mappers say what they release; what the
-    // `claims` parameter asked for by name comes all the same.
+    // A native client releases every named claim. A realm adds a standard
+    // claim from this parameter only through `oidc-claims-param-token-mapper`,
+    // and only when `essential` is boolean true. Scope mappers still run.
     match &realm {
         None => body.extend(claims_for(&profile, &scopes, userinfo)),
         Some(realm) => {
-            body.extend(claims_for(&profile, &[], userinfo));
             let sign_in = SignIn {
                 auth_time: claims.auth_time,
                 acr: claims.acr.clone(),
                 amr: claims.amr.clone(),
                 session_id: context.and_then(|context| context.sid.clone()),
+                nonce: context.and_then(|context| context.nonce.clone()),
                 claims_request: context.and_then(|context| context.claims.clone()),
-                ..SignIn::default()
+                notes: {
+                    let mut notes = context
+                        .map(|context| context.notes.clone())
+                        .unwrap_or_default();
+                    for (name, value) in &claims.extra {
+                        if is_session_note(name) {
+                            if let Some(text) = value.as_str() {
+                                notes
+                                    .entry(name.clone())
+                                    .or_insert_with(|| text.to_string());
+                            }
+                        }
+                    }
+                    notes
+                },
             };
-            if let Err(e) = extend_userinfo(realm, claims, sign_in, &mut body).await {
+            if let Err(e) = extend_userinfo(realm, claims, Some(user_id), sign_in, &mut body).await
+            {
                 return crate::internal_error("UserInfo claims", e).into_response();
             }
         }
@@ -420,23 +466,26 @@ async fn render(
     org_id: uuid::Uuid,
     mut body: Map<String, Value>,
 ) -> Response {
-    let mut signed = client
+    let registered = client
         .metadata
         .userinfo_signed_response_alg
         .as_deref()
         .and_then(hekatekey_identity::signing_key::SigningAlgorithm::parse);
-    // FAPI 2.0 §5.4.1: a FAPI client's signed UserInfo uses PS256 or ES256.
-    if signed.is_some() {
-        match crate::fapi::profile_for_org(state, client, Some(org_id)).await {
-            Ok(profile) if profile.is_fapi() => {
-                signed = Some(crate::fapi::fapi_signing_algorithm(signed))
-            }
-            Ok(_) => {}
+    let mut signed = if registered.is_some() {
+        let profile = match crate::fapi::profile_for_org(state, client, Some(org_id)).await {
+            Ok(profile) => profile,
             Err(e) => return e.into_response(),
+        };
+        if profile.is_fapi() {
+            Some(crate::fapi::fapi_signing_algorithm(registered))
+        } else {
+            registered
         }
-        if config.settings.pqc_only && signed.is_some_and(|alg| !alg.is_post_quantum()) {
-            signed = Some(config.settings.response_signing_algorithm);
-        }
+    } else {
+        None
+    };
+    if config.settings.pqc_only && signed.is_some_and(|alg| !alg.is_post_quantum()) {
+        signed = Some(config.settings.response_signing_algorithm);
     }
     let mut response = match signed {
         Some(alg) => {

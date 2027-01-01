@@ -133,6 +133,10 @@ pub(crate) async fn parse_request(
     headers: &HeaderMap,
     origin: Origin,
 ) -> Result<(AuthorizationRequest, OAuthClient, ClientPolicy), Rejection> {
+    // PAR answers the caller, so an excess or oversized parameter is
+    // `invalid_request`. The browser path still drops it. Captured before
+    // `origin` moves into the client lookup.
+    let fail_fast = matches!(origin, Origin::Pushed { .. });
     // 1. The client and where to answer it.
     let resolved_client = resolve_client_and_profile(state, &params, origin).await?;
     let client = resolved_client.client;
@@ -160,10 +164,19 @@ pub(crate) async fn parse_request(
         client_id: client.client_id.clone(),
     };
     let response_mode = parse_response_mode(&client, profile, &resolved.params, &mut target)?;
-    validate_transport_and_response_type(state, &client, profile, &resolved, &target).await?;
+    let response_type_none =
+        validate_transport_and_response_type(state, &client, profile, &resolved, &target).await?;
 
     let (scopes, openid) = parse_scopes(state, &client, &resolved.params, &target).await?;
-    let pkce = parse_pkce(&client, &policy, profile, openid, &resolved.params, &target)?;
+    let pkce = parse_pkce(
+        &client,
+        &policy,
+        profile,
+        openid,
+        response_type_none,
+        &resolved.params,
+        &target,
+    )?;
     let oidc = parse_oidc_parameters(state, config, &client, &resolved.params, &target).await?;
     let resources =
         parse_resources(state, config, &client, &policy, &resolved.params, &target).await?;
@@ -205,6 +218,13 @@ pub(crate) async fn parse_request(
             fapi_profile: profile,
             kc_action: oidc.kc_action,
             idp_hint: oidc.idp_hint,
+            response_type_none,
+            additional_params: if fail_fast {
+                super::additional::require_additional_params(&resolved.params)
+                    .map_err(|description| target.error("invalid_request", description))?
+            } else {
+                super::additional::kept_additional_params(&resolved.params)
+            },
         },
         client,
         policy,
@@ -297,6 +317,7 @@ async fn resolve_par_or_jar(
         params.get("request").ok().flatten(),
         params.get("request_uri").ok().flatten(),
         profile,
+        true,
     )
     .await
     {
@@ -397,7 +418,7 @@ async fn validate_transport_and_response_type(
     profile: crate::fapi::FapiProfile,
     resolved: &ResolvedParams,
     target: &RequestTarget,
-) -> Result<(), Rejection> {
+) -> Result<bool, Rejection> {
     if let Some((error, description)) = &resolved.object_error {
         return Err(target.error(error, description.clone()));
     }
@@ -443,23 +464,50 @@ async fn validate_transport_and_response_type(
             format!("{name} must appear at most once"),
         ));
     }
-    match get_param(&resolved.params, "response_type").as_deref() {
+    // `none` establishes the session and redirects with no code and no
+    // token (OAuth 2.0 Multiple Response Types). Implicit and hybrid types
+    // put a token in the front channel and stay refused.
+    let response_type_none = match get_param(&resolved.params, "response_type").as_deref() {
         None => return Err(target.error("invalid_request", "response_type is required")),
-        Some("code") => {}
+        Some("code") => false,
+        Some("none") => {
+            if profile.is_fapi() {
+                return Err(target.error(
+                    "unsupported_response_type",
+                    "response_type=none is not part of the FAPI 2.0 profile",
+                ));
+            }
+            true
+        }
+        Some(
+            "token"
+            | "id_token"
+            | "id_token token"
+            | "code id_token"
+            | "code token"
+            | "code id_token token",
+        ) => {
+            return Err(target.error(
+                "unsupported_response_type",
+                "implicit and hybrid response types are not supported",
+            ))
+        }
         Some(_) => {
             return Err(target.error(
                 "unsupported_response_type",
-                "only response_type=code is supported",
+                "only response_type=code and response_type=none are supported",
             ))
         }
-    }
-    if !client.allows_response_type("code") || !client.allows_grant(GRANT_AUTHORIZATION_CODE) {
+    };
+    if !response_type_none
+        && (!client.allows_response_type("code") || !client.allows_grant(GRANT_AUTHORIZATION_CODE))
+    {
         return Err(target.error(
             "unauthorized_client",
             "this client may not use the authorization code grant",
         ));
     }
-    Ok(())
+    Ok(response_type_none)
 }
 
 async fn parse_scopes(
@@ -503,18 +551,26 @@ async fn parse_scopes(
         scopes.push(token.to_string());
     }
     // In a realm the OpenID Connect scopes are the client's client scopes.
+    // `with_defaults` already sorted them and kept each parameterized
+    // scope's values in the order the request named them.
+    let mut from_realm = false;
     if let Some(found) = crate::keycloak::claims::requested_scopes(&client.client_id, &scopes, api)
         .await
         .map_err(|e| crate::internal_error("the client's scopes", e))?
     {
         scopes = found.map_err(|name| unavailable(&name))?;
+        from_realm = true;
     }
-    scopes.sort();
-    scopes.dedup();
+    if !from_realm {
+        scopes.sort();
+        scopes.dedup();
+    }
     let openid = scopes.iter().any(|scope| scope == "openid");
-    // offline_access is ignored unless a refresh token can come of it
-    // (OpenID Connect Core §11): the client must hold the refresh grant.
-    if !openid || !client.allows_grant(GRANT_REFRESH_TOKEN) {
+    // On a realm client Keycloak keeps `offline_access` when the request
+    // does not ask for `openid`. Outside a realm it is an OpenID scope and
+    // is dropped unless `openid` was asked. It is also dropped when the
+    // client cannot be given a refresh token.
+    if (!from_realm && !openid) || !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|scope| scope != "offline_access");
     }
     Ok((scopes, openid))
@@ -525,6 +581,7 @@ fn parse_pkce(
     policy: &ClientPolicy,
     profile: crate::fapi::FapiProfile,
     openid: bool,
+    response_type_none: bool,
     params: &Params,
     target: &RequestTarget,
 ) -> Result<PkceParams, Rejection> {
@@ -565,7 +622,8 @@ fn parse_pkce(
             "code_challenge is required (PKCE with S256, FAPI 2.0)",
         ));
     }
-    if code_challenge.is_none() {
+    // No code is issued, so there is nothing for PKCE to bind.
+    if code_challenge.is_none() && !response_type_none {
         let confidential = client.client_type() == ClientType::Confidential;
         if !(confidential && openid && !policy.require_pkce) {
             return Err(target.error(
@@ -865,7 +923,7 @@ pub(crate) fn resolve_redirect_uri(
             .redirect_uri_matches(requested)
             .then(|| requested.to_string()),
         None => match client.metadata.redirect_uris.as_slice() {
-            [only] => Some(only.clone()),
+            [only] if client.redirect_uri_matches(only) => Some(only.clone()),
             _ => None,
         },
     }

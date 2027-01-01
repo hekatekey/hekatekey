@@ -40,7 +40,6 @@ fn what_every_realm_has_is_left_out() {
     assert!(contents.scopes.iter().any(|scope| scope.name == "profile"));
     for left_out in [
         "authenticationFlows",
-        "clientScopes.kc-admin-api.protocolMappers.admin-api-audience",
         "clients.account",
         "defaultRole",
         "id",
@@ -97,6 +96,72 @@ fn a_changed_built_in_is_refused() {
         assert_eq!(refused.invalid.len(), 1, "{item}: {refused:?}");
         assert!(refused.invalid[0].starts_with(item), "{refused:?}");
     }
+}
+
+/// A new AMR config on the stock forms flow is still Keycloak's own flow.
+#[test]
+fn an_amr_reference_on_a_stock_flow_is_accepted() {
+    let mut realm = stock_realm();
+    realm["authenticatorConfig"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "alias": "password-amr",
+            "config": {
+                "default.reference.value": "password",
+                "default.reference.maxAge": "120"
+            }
+        }));
+    let forms = realm["authenticationFlows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|flow| flow["alias"] == "forms")
+        .unwrap();
+    forms["authenticationExecutions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|execution| execution["authenticator"] == "auth-username-password-form")
+        .unwrap()["authenticatorConfig"] = json!("password-amr");
+    let contents = read_body(Value::Object(realm)).expect("an AMR link stays stock");
+    assert!(contents.left_out.contains("authenticationFlows"));
+    assert!(contents.left_out.contains("authenticatorConfig"));
+}
+
+/// Another key on that config is not an AMR-only reference and cannot modify a stock flow.
+#[test]
+fn an_amr_config_with_another_key_is_refused() {
+    let mut realm = stock_realm();
+    realm["authenticatorConfig"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "alias": "password-amr",
+            "config": {
+                "default.reference.value": "password",
+                "default.reference.maxAge": "120",
+                "other": "no"
+            }
+        }));
+    let forms = realm["authenticationFlows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|flow| flow["alias"] == "forms")
+        .unwrap();
+    forms["authenticationExecutions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|execution| execution["authenticator"] == "auth-username-password-form")
+        .unwrap()["authenticatorConfig"] = json!("password-amr");
+    let refused = refused(Value::Object(realm));
+    assert_eq!(refused.invalid.len(), 1, "{refused:?}");
+    assert!(
+        refused.invalid[0].starts_with("authenticationFlows"),
+        "{refused:?}"
+    );
 }
 
 /// No collection of a realm goes by unseen.
@@ -230,11 +295,6 @@ fn each_unsupported_part_is_named_without_its_value() {
             client(json!({ "authenticationFlowBindingOverrides": { "browser": "hidden" } })),
             "authenticationFlowBindingOverrides",
         ),
-        (
-            client(json!({ "attributes": { "minimum.acr.value": "hidden" } })),
-            "minimum.acr.value",
-        ),
-        (client(json!({ "notBefore": 1_700_000_000 })), "notBefore"),
     ];
     for (body, named) in cases {
         let refused = refused(body);
@@ -436,7 +496,12 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         "resetPasswordAllowed": false, "editUsernameAllowed": true,
         "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
-        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}", "acr.uri.map": "{\"gold\":\"https://example.test/gold\"}" }
+        "sslRequired": "none",
+        "attributes": {
+            "acr.loa.map": "{\"gold\":2}",
+            "acr.uri.map": "{\"gold\":\"https://example.test/gold\"}",
+            "frontendUrl": "https://id.example"
+        }
     }));
     let told = told.ok().unwrap().left_out;
     assert!(!told.contains("resetPasswordAllowed"), "{told:?}");
@@ -450,6 +515,8 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     ] {
         assert!(told.contains(field), "{field}: {told:?}");
     }
+    assert!(!told.contains("attributes.frontendUrl"), "{told:?}");
+    assert!(!told.contains("attributes.acr.loa.map"), "{told:?}");
 }
 
 #[test]

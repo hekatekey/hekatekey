@@ -612,7 +612,7 @@ async fn a_cross_site_post_is_picked_up_by_the_browser_that_follows_it() {
 // req: oidc-rp-initiated-logout-4-b, oidc-rp-initiated-logout-4-c, oidc-rp-initiated-logout-2-b
 // req: oidc-rp-initiated-logout-2-i
 #[tokio::test(flavor = "multi_thread")]
-async fn requests_that_cannot_be_verified_sign_out_but_never_redirect() {
+async fn an_invalid_logout_is_refused_and_an_unknown_client_still_asks() {
     let Some(db) = database("logout_unverified").await else {
         return;
     };
@@ -755,14 +755,28 @@ async fn requests_that_cannot_be_verified_sign_out_but_never_redirect() {
         sign_in(&app, &browser, &user, &client_id, &secret, "openid").await;
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let page = browser.get(&logout_url(&app, &pairs)).await;
+        // Keycloak answers 400 and does not sign out. An unknown client
+        // still asks, and confirming signs this browser out.
+        let asks = problem == Some("not registered here");
+        if problem.is_some() && !asks {
+            assert_eq!(page.status, 400, "{name}");
+            assert_eq!(
+                page.text("#error").as_deref(),
+                Some("invalid_request"),
+                "{name}"
+            );
+            assert!(
+                still_signed_in(&app, &browser, &client_id).await,
+                "{name}: still signed in"
+            );
+            continue;
+        }
         assert_eq!(page.status, 200, "{name}");
-        // The user is always asked, and told what is wrong.
         match problem {
             Some(text) => assert!(
                 page.text("#logout-problem")
                     .is_some_and(|p| p.contains(text)),
-                "{name}: {}",
-                page.body
+                "{name}"
             ),
             None => assert!(!page.has("#logout-problem"), "{name}"),
         }
@@ -775,13 +789,13 @@ async fn requests_that_cannot_be_verified_sign_out_but_never_redirect() {
             }
             None => {
                 let (url, params) = landing.client();
-                assert!(url.starts_with(BYE), "{name}: {url}");
+                assert!(url.starts_with(BYE), "{name}");
                 assert_eq!(params, vec![("state".to_string(), "s".to_string())]);
             }
         }
         assert!(
             !still_signed_in(&app, &browser, &client_id).await,
-            "{name}: signed out either way"
+            "{name}: signed out"
         );
     }
     db.cleanup().await;
@@ -1044,16 +1058,18 @@ async fn a_realm_signs_out_at_once_for_a_hint_of_this_very_session() {
 
     let tampered = format!("{}.AAAA", hint.rsplit_once('.').unwrap().0);
     let someone_else = [("logout_hint", "bob@example.com")];
+    let refused = browser.get(&logout(&tampered, &[])).await;
+    assert_eq!(refused.status, 400, "an unverifiable hint is refused");
+    assert_eq!(refused.text("#error").as_deref(), Some("invalid_request"));
     for url in [
         logout(&stale, &[]),
-        logout(&tampered, &[]),
         logout(&hint, &someone_else),
         app.url("/realms/acme/protocol/openid-connect/logout"),
         // Outside the realm the deployment's setting decides.
         logout_url(&app, &[("client_id", &client_id)]),
     ] {
         let page = browser.get(&url).await;
-        assert!(page.has("button#logout-confirm"), "asked: {url}");
+        assert!(page.has("button#logout-confirm"), "asked");
     }
     assert!(still_signed_in(&app, &browser, &client_id).await);
 
@@ -1214,7 +1230,7 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
         logout_client(json!({
             "backchannel_logout_uri": rp.url("/a/logout?tenant=1"),
             "backchannel_logout_session_required": true,
-            "id_token_signed_response_alg": "ES256",
+            "id_token_signed_response_alg": "ML-DSA-87",
         })),
     )
     .await;
@@ -1272,7 +1288,7 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
     assert_eq!(received[0].path, "/a/logout?tenant=1", "query kept");
     assert_eq!(received[1].path, "/b/logout");
     for (delivery, tokens, client, alg) in [
-        (&received[0], &ta, &a, "ES256"),
+        (&received[0], &ta, &a, "ML-DSA-87"),
         (&received[1], &tb, &b, "ML-DSA-65"),
     ] {
         assert_eq!(delivery.headers[":method"], "POST");

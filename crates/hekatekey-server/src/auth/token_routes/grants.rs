@@ -965,9 +965,13 @@ pub(crate) async fn refresh_grant_with(
             "the user is no longer a member of this organization",
         ));
     };
+    let context = family.context.as_ref();
+    let role = context
+        .and_then(|ctx| ctx.role_ceiling)
+        .map_or(role, |cap| role.lesser(cap));
     let scopes = family.scopes.intersect(&settings.scopes_for_role(role));
     let (access_token, claims) = service
-        .mint_with(
+        .mint_with_downscoped(
             config.access_token_alg(),
             config.user_grant(
                 family.user_id,
@@ -982,6 +986,7 @@ pub(crate) async fn refresh_grant_with(
                 cnf_x5t,
                 ..ClaimExtras::default()
             },
+            context.is_some_and(|ctx| ctx.downscoped),
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;

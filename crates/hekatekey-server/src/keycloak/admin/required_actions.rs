@@ -45,6 +45,33 @@ fn named(alias: &str) -> KcResult<RequiredAction> {
     RequiredAction::parse(alias).ok_or_else(|| KcError::not_found("Failed to find required action"))
 }
 
+/// Keycloak's `RealmAdminResource.getCredentialRegistrators`: the provider
+/// id of each enabled required action that registers a credential. The order
+/// is the realm's required-action order, priority and then the display name,
+/// ignoring case. A disabled action is left out, and so is an enabled action
+/// that does not register a credential.
+pub(super) async fn credential_registrators(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+) -> KcResult<Json<Vec<&'static str>>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let actions = realm_actions(&state, realm.org_id).await?;
+    let mut registrators: Vec<&RealmAction> = actions
+        .iter()
+        .filter(|own| own.enabled && own.action.registers_credential())
+        .collect();
+    registrators.sort_by(|left, right| {
+        left.priority.cmp(&right.priority).then_with(|| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+        })
+    });
+    let ids = registrators.iter().map(|own| own.action.alias()).collect();
+    Ok(Json(ids))
+}
+
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,

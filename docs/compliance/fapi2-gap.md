@@ -57,14 +57,14 @@ deployed (the TLS proxy).
 | `typ: oauth-authz-req+jwt` accepted | met | |
 | JARM responses, required | met | `jwt`, `query.jwt`, `form_post.jwt`; `iss` only inside the JWT. |
 | Signed introspection responses (RFC 9701) | met | `Accept: application/token-introspection+jwt`. |
-| Signed ID tokens | met | PS256 or ES256 for FAPI clients. |
+| Signed ID tokens | different | ML-DSA-65 or ML-DSA-87. FAPI 2.0 §5.4.1 names PS256, ES256 or EdDSA; this server does not sign with those. |
 | `response_modes` client metadata | met | Restricts the modes a client may use. |
 
 ## Cryptography
 
 | Requirement | Status | Notes |
 |---|---|---|
-| PS256, ES256 or EdDSA; never `none` | met | Client assertions, request objects and DPoP proofs of FAPI clients; what the server signs for them is PS256 or ES256. |
+| PS256, ES256 or EdDSA; never `none` | different | Client assertions, request objects and DPoP proofs of FAPI clients stay on PS256, ES256 or EdDSA. What this server signs is ML-DSA-65 or ML-DSA-87. |
 | RSA keys ≥ 2048 bits, EC keys ≥ 224 bits | met | |
 | Credentials with ≥ 128 bits of entropy | met | Codes, refresh tokens, `request_uri`s: 256 bits. |
 | JWKS over TLS; no duplicate `kid`s served | met | Kids are RFC 7638 thumbprints. |

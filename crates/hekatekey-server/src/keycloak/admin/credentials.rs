@@ -181,6 +181,48 @@ pub(super) async fn list(
     ))))
 }
 
+/// `GET /users/{id}/configured-user-storage-credential-types`
+/// (`UserResource.java:991`). A local user has none. An enabled LDAP
+/// directory configures `password`; the directory is not contacted.
+/// Kerberos is not a credential this server stores. A disabled or missing
+/// directory configures none. `enabled` is the word `true`, in any case.
+pub(super) async fn storage_credential_types(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let Account::Member(user) = account(&state, realm.org_id, &id).await? else {
+        return Ok(Json(json!([])));
+    };
+    let Some(store) = state.storage.directories.as_ref() else {
+        return Ok(Json(json!([])));
+    };
+    let link = store
+        .link_of(realm.org_id, user.user_id)
+        .await
+        .map_err(db("reading a directory link"))?;
+    let Some(link) = link else {
+        return Ok(Json(json!([])));
+    };
+    let components = store
+        .components(realm.org_id)
+        .await
+        .map_err(db("reading directories"))?;
+    let configured = components.iter().any(|stored| {
+        let component = &stored.component;
+        component.id == link.component_id
+            && component.is_directory()
+            && component.provider_id == hekatekey_identity::ldap::component::LDAP
+            && !crate::ldap::is_disabled(component)
+    });
+    if configured {
+        Ok(Json(json!(["password"])))
+    } else {
+        Ok(Json(json!([])))
+    }
+}
+
 /// `DELETE /users/{id}/credentials/{credentialId}`: refused where a password
 /// could not be set either. Whoever signed in with it signs in again.
 pub(super) async fn delete(

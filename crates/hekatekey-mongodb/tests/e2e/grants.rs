@@ -102,6 +102,7 @@ impl World {
             offline_access: false,
             dpop_jkt: None,
             authorization_details: None,
+            additional_params: Default::default(),
             created_at: at,
             expires_at: at + Duration::minutes(1),
             consumed_at: None,
@@ -119,6 +120,7 @@ impl World {
                 scopes: Vec::new(),
                 resources: Vec::new(),
                 authorization_details: None,
+                ..DeviceRequest::default()
             },
             interval_seconds: 5,
             expires_at: now() + Duration::minutes(10),

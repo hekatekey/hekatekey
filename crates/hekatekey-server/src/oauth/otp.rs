@@ -750,6 +750,7 @@ pub(crate) async fn verify_login_otp(
             evidence: Some(evidence),
             primary_amr: Some("otp".to_string()),
             primary_otp_channel: Some(challenge.channel),
+            completed_at: Some(Utc::now()),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -759,6 +760,7 @@ pub(crate) async fn verify_login_otp(
             federated_org: None,
             evidence: Some(evidence),
             primary_otp_channel: Some(challenge.channel),
+            execution_times: std::collections::BTreeMap::new(),
         });
     }
     interaction::save(state, interaction).await?;
@@ -1065,13 +1067,28 @@ pub(crate) async fn verify_second_factor(
 
     interaction.state.pending_second_factor = None;
     interaction.state.otp_challenge = None;
+    let auth_time = Utc::now();
+    let mut execution_times = std::collections::BTreeMap::new();
+    if method == "totp" {
+        if let Some(completed_at) = pending.completed_at {
+            execution_times.insert(
+                hekatekey_identity::keycloak_import::AMR_PASSWORD_FORM.to_string(),
+                completed_at.timestamp(),
+            );
+        }
+        execution_times.insert(
+            hekatekey_identity::keycloak_import::AMR_OTP_FORM.to_string(),
+            auth_time.timestamp(),
+        );
+    }
     interaction.state.authenticated = Some(Authenticated {
         user_id: pending.user_id,
-        auth_time: Utc::now(),
+        auth_time,
         amr,
         federated_org: pending.federated_org,
         evidence: pending.evidence,
         primary_otp_channel: None,
+        execution_times,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)

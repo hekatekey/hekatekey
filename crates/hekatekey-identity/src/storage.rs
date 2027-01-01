@@ -724,6 +724,10 @@ pub trait InitialAccessTokenStore: Send + Sync {
     async fn revoke(&self, org_id: Uuid, token_id: Uuid) -> Result<bool, Error>;
 }
 
+/// Namespace of access-token `jti`s issued while the client asked for a
+/// lightweight access token. The `jti` itself stays a UUID.
+pub const LIGHTWEIGHT_ACCESS: &str = "lightweight-access";
+
 /// `jti`s already accepted, per namespace.
 #[async_trait]
 pub trait JwtReplayStore: Send + Sync {
@@ -736,6 +740,10 @@ pub trait JwtReplayStore: Send + Sync {
         jti: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, Error>;
+
+    /// Whether `jti` is recorded in `namespace` and has not expired.
+    /// A row `record` would still treat as a replay.
+    async fn contains(&self, namespace: &str, jti: &str) -> Result<bool, Error>;
 
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, Error>;
 }

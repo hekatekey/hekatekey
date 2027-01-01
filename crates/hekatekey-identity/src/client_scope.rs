@@ -1,6 +1,7 @@
 //! Keycloak's client scopes: the ones every realm starts with.
 
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 use crate::keycloak_storage::BuiltinScope;
 use crate::protocol_mapper::{builtin_mappers, OPENID_CONNECT};
@@ -127,4 +128,25 @@ pub fn builtins() -> Vec<BuiltinScope> {
             Some(true),
         ),
     ]
+}
+
+/// While a client's service account is on, the realm scope `service_account`
+/// is one of its default scopes. While the account is off, that link is
+/// gone. Keycloak does this in `ClientManager.updateClientServiceAccount`:
+/// an optional link is promoted, a missing one is added, and turning the
+/// account off removes whichever link was there.
+pub fn reconcile_service_account_scope(
+    links: &mut Vec<(Uuid, bool)>,
+    scope_id: Uuid,
+    enabled: bool,
+) {
+    if enabled {
+        if let Some((_, optional)) = links.iter_mut().find(|(id, _)| *id == scope_id) {
+            *optional = false;
+        } else {
+            links.push((scope_id, false));
+        }
+    } else {
+        links.retain(|(id, _)| *id != scope_id);
+    }
 }

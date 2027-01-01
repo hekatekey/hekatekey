@@ -749,6 +749,11 @@ ALTER TABLE hekatekey_sessions
 ALTER TABLE hekatekey_sessions
     ADD COLUMN IF NOT EXISTS amr TEXT[];
 
+-- Notes a session-note mapper reads (identity provider, and anything a
+-- sign-in records here). Empty for a session from before this column.
+ALTER TABLE hekatekey_sessions
+    ADD COLUMN IF NOT EXISTS notes JSONB NOT NULL DEFAULT '{}'::jsonb;
+
 -- The OpenID Connect standard claims of a user (hekatekey_identity::oidc::
 -- UserProfile minus name/email, which are display_name/email above).
 ALTER TABLE hekatekey_users

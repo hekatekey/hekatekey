@@ -205,6 +205,14 @@ fn names(list: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+fn listed(client: &Value, key: &str, name: &str) -> bool {
+    client[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("{key}: {client}"))
+        .iter()
+        .any(|item| item.as_str() == Some(name))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_account_is_a_stored_user_that_lives_with_its_client() {
     let (app, db, pool) = setup!("kc_sa_lifecycle");
@@ -1375,5 +1383,196 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     let server = store.realm_mail_server(org).await.unwrap().unwrap();
     assert_eq!(server.fields["password"], "**********");
     assert!(server.password.is_some());
+    db.cleanup().await;
+}
+
+/// While the service account is on, `service_account` is a default client
+/// scope even when the representation left it optional or left it out.
+/// Turning the account off removes that link. An import that names the
+/// lists follows the same rule (`ClientManager.updateClientServiceAccount`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_account_scope_stays_a_default_while_the_account_is_on() {
+    let (app, db, _pool) = setup!("kc_sa_scope");
+    let http = operator(&app, &["acme"]).await;
+    let acme = Api {
+        app: &app,
+        http,
+        realm: "acme",
+    };
+
+    let opted = acme
+        .create(
+            "/clients",
+            json!({
+                "clientId": "opted",
+                "secret": SECRET,
+                "standardFlowEnabled": false,
+                "serviceAccountsEnabled": true,
+                "optionalClientScopes": ["service_account"]
+            }),
+        )
+        .await;
+    let issued = token(&app, "acme", "opted", &[]).await;
+    assert_eq!(issued.status, 200, "{}", issued.text);
+    let at = verify_with_jwks(&app, issued.body["access_token"].as_str().unwrap()).await;
+    assert_eq!(at["clientHost"], "127.0.0.1");
+    assert_eq!(at["clientAddress"], "127.0.0.1");
+    assert_eq!(at["client_id"], "opted");
+    assert!(at.get("clientId").is_none());
+    let shown = acme.get(&format!("/clients/{opted}")).await;
+    assert_eq!(shown.status, 200, "{}", shown.text);
+    assert!(listed(
+        &shown.body,
+        "defaultClientScopes",
+        "service_account"
+    ));
+    assert!(!listed(
+        &shown.body,
+        "optionalClientScopes",
+        "service_account"
+    ));
+
+    let (kept, _) = acme.robot("kept").await;
+    let demoted = acme
+        .put(
+            &format!("/clients/{kept}"),
+            json!({
+                "serviceAccountsEnabled": true,
+                "defaultClientScopes": ["profile"],
+                "optionalClientScopes": ["service_account"]
+            }),
+        )
+        .await;
+    assert_eq!(demoted.status, 204, "{}", demoted.text);
+    let issued = token(&app, "acme", "kept", &[]).await;
+    assert_eq!(issued.status, 200, "{}", issued.text);
+    let at = verify_with_jwks(&app, issued.body["access_token"].as_str().unwrap()).await;
+    assert_eq!(at["clientHost"], "127.0.0.1");
+    assert_eq!(at["clientAddress"], "127.0.0.1");
+    let shown = acme.get(&format!("/clients/{kept}")).await;
+    assert!(listed(
+        &shown.body,
+        "defaultClientScopes",
+        "service_account"
+    ));
+    assert!(listed(&shown.body, "defaultClientScopes", "profile"));
+    assert!(!listed(
+        &shown.body,
+        "optionalClientScopes",
+        "service_account"
+    ));
+
+    let omitted = acme
+        .put(
+            &format!("/clients/{kept}"),
+            json!({
+                "serviceAccountsEnabled": true,
+                "defaultClientScopes": ["profile"],
+                "optionalClientScopes": []
+            }),
+        )
+        .await;
+    assert_eq!(omitted.status, 204, "{}", omitted.text);
+    let issued = token(&app, "acme", "kept", &[]).await;
+    assert_eq!(issued.status, 200, "{}", issued.text);
+    let at = verify_with_jwks(&app, issued.body["access_token"].as_str().unwrap()).await;
+    assert_eq!(at["clientHost"], "127.0.0.1");
+    let shown = acme.get(&format!("/clients/{kept}")).await;
+    assert!(listed(
+        &shown.body,
+        "defaultClientScopes",
+        "service_account"
+    ));
+    assert!(listed(&shown.body, "defaultClientScopes", "profile"));
+
+    let disabled = acme
+        .put(
+            &format!("/clients/{kept}"),
+            json!({
+                "standardFlowEnabled": true,
+                "serviceAccountsEnabled": false,
+                "redirectUris": ["https://kept.example.test/cb"]
+            }),
+        )
+        .await;
+    assert_eq!(disabled.status, 204, "{}", disabled.text);
+    let shown = acme.get(&format!("/clients/{kept}")).await;
+    assert!(!listed(
+        &shown.body,
+        "defaultClientScopes",
+        "service_account"
+    ));
+    assert!(!listed(
+        &shown.body,
+        "optionalClientScopes",
+        "service_account"
+    ));
+    assert!(listed(&shown.body, "defaultClientScopes", "profile"));
+
+    let imported = acme
+        .post(
+            "/partialImport",
+            json!({
+                "ifResourceExists": "SKIP",
+                "clients": [{
+                    "clientId": "imported",
+                    "secret": SECRET,
+                    "standardFlowEnabled": false,
+                    "serviceAccountsEnabled": true,
+                    "optionalClientScopes": ["service_account"]
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(imported.status, 200, "{}", imported.text);
+    let issued = token(&app, "acme", "imported", &[]).await;
+    assert_eq!(issued.status, 200, "{}", issued.text);
+    let at = verify_with_jwks(&app, issued.body["access_token"].as_str().unwrap()).await;
+    assert_eq!(at["clientHost"], "127.0.0.1");
+    assert_eq!(at["clientAddress"], "127.0.0.1");
+    let imported_id = acme.client_id("imported").await;
+    let shown = acme.get(&format!("/clients/{imported_id}")).await;
+    assert!(listed(
+        &shown.body,
+        "defaultClientScopes",
+        "service_account"
+    ));
+    assert!(!listed(
+        &shown.body,
+        "optionalClientScopes",
+        "service_account"
+    ));
+
+    let plain = acme
+        .post(
+            "/partialImport",
+            json!({
+                "ifResourceExists": "SKIP",
+                "clients": [{
+                    "clientId": "plain",
+                    "secret": SECRET,
+                    "standardFlowEnabled": true,
+                    "serviceAccountsEnabled": false,
+                    "redirectUris": ["https://plain.example.test/cb"],
+                    "defaultClientScopes": ["service_account", "profile"]
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(plain.status, 200, "{}", plain.text);
+    let plain_id = acme.client_id("plain").await;
+    let shown = acme.get(&format!("/clients/{plain_id}")).await;
+    assert!(!listed(
+        &shown.body,
+        "defaultClientScopes",
+        "service_account"
+    ));
+    assert!(!listed(
+        &shown.body,
+        "optionalClientScopes",
+        "service_account"
+    ));
+    assert!(listed(&shown.body, "defaultClientScopes", "profile"));
+
     db.cleanup().await;
 }

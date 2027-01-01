@@ -18,7 +18,7 @@ use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::refresh::RefreshPolicy;
 use hekatekey_identity::role::Role;
-use hekatekey_identity::session_lifetimes::SessionLifetimes;
+use hekatekey_identity::session_lifetimes::{LifetimeOverrides, SessionLifetimes};
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::storage::SettingsScope;
 use hekatekey_identity::storage::{SettingsStore, Storage};
@@ -71,6 +71,7 @@ impl GlobalSettings {
             oauth: crate::oauth::OAuthConfig {
                 code_ttl: Duration::seconds(self.oauth.authorization_code_ttl_seconds),
                 interaction_ttl: Duration::seconds(self.oauth.interaction_ttl_seconds),
+                user_action_ttl: Duration::seconds(crate::oauth::DEFAULT_USER_ACTION_TTL_SECONDS),
                 id_token_ttl: Duration::seconds(self.oauth.id_token_ttl_seconds),
                 pushed_request_ttl: Duration::seconds(self.oauth.pushed_request_ttl_seconds),
                 require_pushed_authorization_requests: self
@@ -102,6 +103,7 @@ impl GlobalSettings {
             verify_email: false,
             reset_password_allowed: true,
             edit_username_allowed: false,
+            amr_references: Vec::new(),
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
                 min_length: self.password_policy.min_length,
@@ -243,9 +245,10 @@ impl OrganizationSettings {
     /// `global` with these overrides applied.
     pub fn apply(&self, global: &EffectiveSettings) -> EffectiveSettings {
         let mut effective = global.clone();
-        if let Some(own) = &self.sessions {
-            effective.tokens.sessions = own.apply(&global.tokens.sessions);
-        }
+        // Absent session overrides still apply: an idle nobody set is
+        // Keycloak's 30 minutes, not the deployment refresh idle.
+        let sessions = self.sessions.clone().unwrap_or_default();
+        effective.tokens.sessions = sessions.apply(&global.tokens.sessions);
         if let Some(own) = &self.security_headers {
             effective.security_headers = own.clone();
         }
@@ -266,6 +269,10 @@ impl OrganizationSettings {
             (
                 &mut effective.oauth.interaction_ttl,
                 self.interaction_ttl_seconds,
+            ),
+            (
+                &mut effective.oauth.user_action_ttl,
+                self.user_action_ttl_seconds,
             ),
             (
                 &mut effective.grants.device_code_ttl,
@@ -362,6 +369,9 @@ impl OrganizationSettings {
         if let Some(edit) = self.edit_username_allowed {
             effective.edit_username_allowed = edit;
         }
+        if let Some(references) = &self.amr_references {
+            effective.amr_references = references.clone();
+        }
         effective
     }
 }
@@ -424,6 +434,8 @@ pub struct EffectiveSettings {
     pub verify_email: bool,
     pub reset_password_allowed: bool,
     pub edit_username_allowed: bool,
+    /// Authenticator AMR references. Empty keeps the session's own `amr`.
+    pub amr_references: Vec<hekatekey_identity::keycloak_import::AmrReference>,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.
@@ -577,10 +589,15 @@ impl SettingsSnapshot {
     /// The settings in force for `org_id`: its overrides over the global
     /// settings, or the global settings.
     pub fn for_org(&self, org_id: Uuid) -> Arc<EffectiveSettings> {
-        self.organizations
-            .get(&org_id)
-            .cloned()
-            .unwrap_or_else(|| self.global.clone())
+        if let Some(own) = self.organizations.get(&org_id) {
+            return own.clone();
+        }
+        // A realm with no settings document still has Keycloak's idle
+        // default. The global settings themselves stay the deployment's.
+        let mut effective = (*self.global).clone();
+        effective.tokens.sessions =
+            LifetimeOverrides::default().apply(&self.global.tokens.sessions);
+        Arc::new(effective)
     }
 }
 

@@ -14,7 +14,7 @@ mod sessions;
 mod subjects;
 
 pub(crate) use accounts::{delete_client_service_account, snapshot_client_service_account};
-pub(crate) use subjects::user_attributes_key;
+pub(crate) use subjects::{user_attributes_key, user_not_before_key};
 
 use std::collections::HashSet;
 

@@ -37,6 +37,7 @@ const REALM_KNOWN: &[&str] = &[
     "clientOfflineSessionMaxLifespan",
     "accessCodeLifespan",
     "accessCodeLifespanLogin",
+    "accessCodeLifespanUserAction",
     "actionTokenGeneratedByAdminLifespan",
     "actionTokenGeneratedByUserLifespan",
     "oauth2DeviceCodeLifespan",
@@ -129,7 +130,6 @@ const REALM_INERT: Inert = &[
     ("refreshTokenMaxReuse", ZERO),
     // There is no implicit flow.
     ("accessTokenLifespanForImplicitFlow", &[]),
-    ("accessCodeLifespanUserAction", &[]),
     ("sslRequired", &["\"external\""]),
     ("passwordCredentialGrantAllowed", FALSE),
     ("userCacheEnabled", &["true", "false"]),
@@ -221,13 +221,13 @@ const REALM_INERT: Inert = &[
 
 /// Realm attributes Keycloak acts on. Any other is the caller's own note.
 const REALM_ATTRIBUTES: Inert = &[
-    ("cibaBackchannelTokenDeliveryMode", &["\"poll\""]),
-    ("cibaExpiresIn", &[]),
-    ("cibaInterval", &[]),
-    ("cibaAuthRequestedUserHint", &["\"login_hint\""]),
-    ("parRequestUriLifespan", &[]),
+    // poll and ping are the mode when the client names none. push and any
+    // other value are not a Keycloak CIBA policy mode.
+    (
+        "cibaBackchannelTokenDeliveryMode",
+        &["\"poll\"", "\"ping\""],
+    ),
     ("realmReusableOtpCode", &["\"false\""]),
-    ("frontendUrl", EMPTY),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
     (
         "client-policies.profiles",
@@ -249,6 +249,7 @@ const CLIENT_KNOWN: &[&str] = &[
     "name",
     "description",
     "enabled",
+    "notBefore",
     "clientAuthenticatorType",
     "secret",
     "redirectUris",
@@ -284,7 +285,6 @@ const CLIENT_INERT: Inert = &[
     ("surrogateAuthRequired", FALSE),
     ("alwaysDisplayInConsole", FALSE),
     ("defaultRoles", EMPTY),
-    ("notBefore", ZERO),
     ("authorizationSettings", EMPTY),
     ("directGrantsOnly", FALSE),
     ("authenticationFlowBindingOverrides", EMPTY),
@@ -302,41 +302,19 @@ const ON: &[&str] = &["\"\"", "\"true\""];
 /// Client attributes Keycloak acts on and this server does not. Any other
 /// that is not acted on is the caller's own note.
 const CLIENT_ATTRIBUTES: Inert = &[
-    ("access.token.signed.response.alg", EMPTY),
     ("access.token.header.type.rfc9068", ON),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
-    ("minimum.acr.value", EMPTY),
     ("allow.oidc.params.in.redirect.uris", OFF),
     ("allow.token.introspection.without.audience.check", OFF),
-    ("allow.userinfo.with.lightweight.access.token", OFF),
     ("authentication-flow-level-of-authentication", EMPTY),
-    ("backchannel.logout.revoke.offline.tokens", OFF),
-    ("client.introspection.response.allow.jwt.claim.enabled", OFF),
-    ("client.use.lightweight.access.token.enabled", OFF),
-    ("client.secret.creation.time", &[]),
-    ("client.secret.expiration.time", EMPTY),
     ("client_credentials.use_refresh_token", OFF),
-    ("consent.screen.text", EMPTY),
-    ("display.on.consent.screen", OFF),
-    ("exclude.issuer.from.auth.response", OFF),
-    ("exclude.session.state.from.auth.response", OFF),
     ("external.token.enabled", OFF),
     ("external.token.idp", EMPTY),
     ("id.token.as.detached.signature", OFF),
     ("login_theme", EMPTY),
-    ("logout.confirmation.enabled", OFF),
-    ("oauth2.device.code.lifespan", EMPTY),
-    ("oauth2.device.polling.interval", EMPTY),
-    ("oauth2.jwt.authorization.grant.audience", EMPTY),
-    ("oauth2.jwt.authorization.grant.enabled", OFF),
-    ("oauth2.jwt.authorization.grant.idp", EMPTY),
     (
         "standard.token.exchange.allowTokenExpirationAfterSubjectTokenExpiration",
         OFF,
-    ),
-    (
-        "standard.token.exchange.enableRefreshRequestedTokenType",
-        &["\"\"", "\"NO\""],
     ),
     ("token.response.type.bearer.lower-case", OFF),
 ];
@@ -415,10 +393,13 @@ pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
     out.extend(members("smtpServer", smtp_server::without_effect));
     let given = body.get("attributes").and_then(Value::as_object);
     for name in given.into_iter().flat_map(Map::keys) {
-        // A field written as an attribute, or a security header.
+        // A field written as an attribute, a security header, or a
+        // per-action lifespan other than the reset link the user asks for.
         let field = REALM_KNOWN.contains(&name.as_str())
             || REALM_INERT.iter().any(|(field, _)| field == name)
-            || name.starts_with("_browser_header.");
+            || name.starts_with("_browser_header.")
+            || (name.starts_with(USER_ACTION_LIFESPAN_PREFIX)
+                && name != RESET_CREDENTIALS_LIFESPAN);
         if field {
             out.push(format!("attributes.{name}"));
         }
@@ -430,6 +411,140 @@ pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
 /// does not do.
 pub fn client_without_effect(body: &Map<String, Value>) -> Vec<String> {
     without_effect(body, CLIENT_INERT, CLIENT_ATTRIBUTES)
+}
+
+const VERIFICATION_URI: &str =
+    "attributes.shortVerificationUri: an https URL, or http on a loopback host, with no userinfo or fragment";
+
+/// The realm attribute `shortVerificationUri` when it may be shown to a
+/// device. Absent, null, or blank is none. Any other value that is not
+/// https, or http on a loopback host, is refused.
+pub fn short_verification_uri(
+    attributes: Option<&Map<String, Value>>,
+) -> Result<Option<String>, &'static str> {
+    let Some(value) = attributes.and_then(|given| given.get("shortVerificationUri")) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(VERIFICATION_URI);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !accepted_verification_uri(text) {
+        return Err(VERIFICATION_URI);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// `raw` may replace the device verification URI: https, or http on a
+/// loopback host, with a host and neither userinfo nor a fragment.
+fn accepted_verification_uri(raw: &str) -> bool {
+    if raw.contains('#') {
+        return false;
+    }
+    let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
+}
+
+const FRONTEND_URL: &str = "attributes.frontendUrl: an https URL, or http on a loopback host, with a host and no userinfo, query, or fragment";
+
+/// The realm attribute `frontendUrl` when it may be the issuer base.
+/// Absent, null, or blank is none. Any other value that is not https, or
+/// http on a loopback host, with a host and no userinfo, query, or
+/// fragment, is refused. A query is refused: the issuer is an origin plus
+/// a path, not a page with parameters.
+pub fn frontend_url(
+    attributes: Option<&Map<String, Value>>,
+) -> Result<Option<String>, &'static str> {
+    let Some(value) = attributes.and_then(|given| given.get("frontendUrl")) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(FRONTEND_URL);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !accepted_frontend_url(text) {
+        return Err(FRONTEND_URL);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// `raw` may replace the issuer base: https, or http on a loopback host,
+/// with a host and no userinfo, query, or fragment.
+fn accepted_frontend_url(raw: &str) -> bool {
+    if raw.contains('?') || !accepted_verification_uri(raw) {
+        return false;
+    }
+    matches!(url::Url::parse(raw), Ok(url) if url.query().is_none())
+}
+
+const USER_ACTION_LIFESPAN_PREFIX: &str = "actionTokenGeneratedByUserLifespan.";
+
+/// Realm attribute for the password-reset link the user asks for.
+const RESET_CREDENTIALS_LIFESPAN: &str = "actionTokenGeneratedByUserLifespan.reset-credentials";
+
+const RESET_CREDENTIALS_LIFESPAN_RULE: &str =
+    "attributes.actionTokenGeneratedByUserLifespan.reset-credentials: an integer from 60 to 86400";
+
+/// How many seconds `actionTokenGeneratedByUserLifespan.reset-credentials`
+/// says the reset link the user asks for lasts. Absent, null, or blank is
+/// none, so the user lifespan applies. A non-string, or a value outside
+/// 60 to 86400, is refused.
+pub fn reset_credentials_lifespan(
+    attributes: Option<&Map<String, Value>>,
+) -> Result<Option<i64>, &'static str> {
+    let Some(value) = attributes.and_then(|given| given.get(RESET_CREDENTIALS_LIFESPAN)) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(RESET_CREDENTIALS_LIFESPAN_RULE);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let Ok(seconds) = text.parse::<i64>() else {
+        return Err(RESET_CREDENTIALS_LIFESPAN_RULE);
+    };
+    if !(60..=86_400).contains(&seconds) {
+        return Err(RESET_CREDENTIALS_LIFESPAN_RULE);
+    }
+    Ok(Some(seconds))
 }
 
 // ── lifetimes ────────────────────────────────────────────────────────────
@@ -763,6 +878,66 @@ mod tests {
     }
 
     #[test]
+    fn a_short_verification_uri_is_https_or_loopback_http() {
+        let given = |uri: &str| object(json!({ "shortVerificationUri": uri }));
+        assert_eq!(
+            short_verification_uri(Some(&given("https://verify.example.test/device"))).unwrap(),
+            Some("https://verify.example.test/device".to_string())
+        );
+        assert_eq!(
+            short_verification_uri(Some(&given(
+                "https://verify.example.test/device?from=realm"
+            )))
+            .unwrap(),
+            Some("https://verify.example.test/device?from=realm".to_string())
+        );
+        assert_eq!(
+            short_verification_uri(Some(&given("http://127.0.0.1:9/device"))).unwrap(),
+            Some("http://127.0.0.1:9/device".to_string())
+        );
+        assert_eq!(short_verification_uri(Some(&given("  "))).unwrap(), None);
+        for raw in [
+            "javascript:alert(1)",
+            "http://verify.example.test/device",
+            "https://user:pass@verify.example.test/device",
+            "https://verify.example.test/device#code",
+        ] {
+            assert!(short_verification_uri(Some(&given(raw))).is_err());
+        }
+    }
+
+    #[test]
+    fn a_frontend_url_is_https_or_loopback_http_without_a_query() {
+        let given = |url: &str| object(json!({ "frontendUrl": url }));
+        assert_eq!(
+            frontend_url(Some(&given("https://login.example.test"))).unwrap(),
+            Some("https://login.example.test".to_string())
+        );
+        assert_eq!(
+            frontend_url(Some(&given("https://login.example.test/auth"))).unwrap(),
+            Some("https://login.example.test/auth".to_string())
+        );
+        assert_eq!(
+            frontend_url(Some(&given("http://127.0.0.1:9"))).unwrap(),
+            Some("http://127.0.0.1:9".to_string())
+        );
+        assert_eq!(
+            frontend_url(Some(&given("http://localhost"))).unwrap(),
+            Some("http://localhost".to_string())
+        );
+        assert_eq!(frontend_url(Some(&given("  "))).unwrap(), None);
+        for raw in [
+            "javascript:alert(1)",
+            "http://login.example.test",
+            "https://user:pass@login.example.test",
+            "https://login.example.test#fragment",
+            "https://login.example.test?from=realm",
+        ] {
+            assert!(frontend_url(Some(&given(raw))).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
     fn a_field_is_applied_reported_or_refused() {
         let body = object(json!({
             "realm": "acme", "verifyEmail": true, "loginTheme": null, "browserFlow": "browser",
@@ -784,12 +959,33 @@ mod tests {
             reported,
             [
                 "attributes._browser_header.xFrameOptions",
-                "attributes.frontendUrl",
                 "attributes.ssoSessionMaxLifespan",
                 "browserFlow",
                 "loginTheme",
             ]
         );
+        let override_lifespan = object(json!({
+            "attributes": {
+                "note": "ours",
+                "actionTokenGeneratedByUserLifespan.reset-credentials": "120",
+                "actionTokenGeneratedByUserLifespan.verify-email": "90",
+            }
+        }));
+        assert_eq!(
+            realm_without_effect(&override_lifespan),
+            ["attributes.actionTokenGeneratedByUserLifespan.verify-email"]
+        );
+        let mut given = Map::new();
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!("120"));
+        assert_eq!(reset_credentials_lifespan(Some(&given)).unwrap(), Some(120));
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!("  "));
+        assert_eq!(reset_credentials_lifespan(Some(&given)).unwrap(), None);
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!(""));
+        assert_eq!(reset_credentials_lifespan(Some(&given)).unwrap(), None);
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!("30"));
+        assert!(reset_credentials_lifespan(Some(&given)).is_err());
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!(120));
+        assert!(reset_credentials_lifespan(Some(&given)).is_err());
         assert!(realm_refused(&object(json!({ "privateKey": "x" }))).is_some());
         assert!(realm_refused(&object(json!({ "privateKey": null }))).is_none());
     }
@@ -804,6 +1000,31 @@ mod tests {
         }));
         assert_eq!(client_unknown(&body), ["wrong"]);
         assert_eq!(client_without_effect(&body), ["attributes.login_theme"]);
+        let timed = object(json!({ "clientId": "app", "notBefore": 1_700_000_000 }));
+        assert!(client_unknown(&timed).is_empty());
+        assert!(client_without_effect(&timed).is_empty());
+        let honored = object(json!({
+            "clientId": "app",
+            "attributes": {
+                "logout.confirmation.enabled": "true",
+                "backchannel.logout.revoke.offline.tokens": "true",
+                "client.introspection.response.allow.jwt.claim.enabled": "true",
+                "client.secret.expiration.time": "1",
+            }
+        }));
+        assert!(client_without_effect(&honored).is_empty());
+        let acting = object(json!({
+            "clientId": "app",
+            "attributes": {
+                "exclude.session.state.from.auth.response": "true",
+                "exclude.issuer.from.auth.response": "TRUE",
+                "id.token.as.detached.signature": "true"
+            }
+        }));
+        assert_eq!(
+            client_without_effect(&acting),
+            ["attributes.id.token.as.detached.signature"]
+        );
     }
 
     #[test]
@@ -899,15 +1120,26 @@ mod tests {
         }
         let shown = lifetimes_of(&own, &deployment);
         assert_eq!(shown["clientSessionMaxLifespan"], 0);
-        // The idle limit is still the deployment's, until told otherwise.
-        assert_eq!(shown["clientSessionIdleTimeout"], 7200);
+        // Neither the realm nor the deployment set an idle, so the session
+        // idle is Keycloak's 30 minutes and the client session follows it.
+        assert_eq!(shown["ssoSessionIdleTimeout"], 1800);
+        assert_eq!(shown["clientSessionIdleTimeout"], 0);
+        let body = object(json!({ "ssoSessionIdleTimeoutRememberMe": 10_000 }));
+        let own = set_lifetimes(&body, &own, &deployment).unwrap();
+        let body = object(json!({ "clientSessionIdleTimeout": 60 }));
+        let own = set_lifetimes(&body, &own, &deployment).unwrap();
+        let policy = own
+            .apply(&deployment)
+            .refresh(false, true, &ClientLifetimes::default());
+        assert_eq!(policy.idle_timeout, Duration::seconds(60));
+        // Zero follows the remembered session, which is the longer idle.
         let body = object(json!({ "clientSessionIdleTimeout": 0 }));
         let own = set_lifetimes(&body, &own, &deployment).unwrap();
         assert_eq!(own.client_idle_seconds, Some(0));
         let policy = own
             .apply(&deployment)
             .refresh(false, true, &ClientLifetimes::default());
-        assert_eq!(policy.idle_timeout, Duration::days(1));
+        assert_eq!(policy.idle_timeout, Duration::seconds(10_000));
     }
 
     #[test]

@@ -329,6 +329,94 @@ async fn protection_token(world: &World, stage: &Stage) {
     assert_eq!(restored.status, 204, "{}", restored.text);
     let again = protect(world, &stage.pat, Method::GET, "/resource_set", None).await;
     assert_eq!(again.status, 200, "{}", again.text);
+
+    // A client_credentials token minted for another API (`resource`) includes
+    // `azp` in `aud`; that self-reference must not act as a Protection API token.
+    let reg_api = send(
+        world
+            .owner
+            .api
+            .post(world.app.url("/organizations/current/resources"))
+            .json(&json!({ "resource": "https://api.acme.test", "name": "Acme API" })),
+    )
+    .await;
+    assert_eq!(reg_api.status, 201, "{}", reg_api.text);
+    let other_api = token_of(
+        &world
+            .token_as(
+                Some(PHOTOS),
+                &[
+                    ("grant_type", "client_credentials"),
+                    ("resource", "https://api.acme.test"),
+                ],
+            )
+            .await,
+    );
+    let get_other = protect(world, &other_api, Method::GET, "/resource_set", None).await;
+    assert_eq!(get_other.status, 401, "{}", get_other.text);
+    let post_other = protect(
+        world,
+        &other_api,
+        Method::POST,
+        "/resource_set",
+        Some(json!({ "name": "ForAnotherApi", "type": "photo" })),
+    )
+    .await;
+    assert_eq!(post_other.status, 401, "{}", post_other.text);
+
+    // Same rule for a user token issued to the resource server itself with `resource`:
+    // rejected on both bearer and subject_token UMA ticket grant paths.
+    let direct_on = world
+        .admin(
+            Method::PUT,
+            &format!("/clients/{}", stage.photos),
+            json!({ "directAccessGrantsEnabled": true }),
+        )
+        .await;
+    assert_eq!(direct_on.status, 204, "{}", direct_on.text);
+    let user_other_api = token_of(
+        &world
+            .token_as(
+                Some(PHOTOS),
+                &[
+                    ("grant_type", "password"),
+                    ("username", "ada"),
+                    ("password", PASSWORD),
+                    ("resource", "https://api.acme.test"),
+                ],
+            )
+            .await,
+    );
+    let bearer_denied = send(
+        bearer(&user_other_api)
+            .post(world.app.url("/realms/acme/protocol/openid-connect/token"))
+            .form(&[
+                ("grant_type", GRANT),
+                ("audience", "photos"),
+                ("response_mode", "decision"),
+            ]),
+    )
+    .await;
+    denied_grant(&bearer_denied, 401, "invalid_token");
+    let subject_denied = grant_fields(
+        world,
+        &[
+            ("grant_type", GRANT),
+            ("audience", "photos"),
+            ("subject_token", &user_other_api),
+            ("response_mode", "decision"),
+        ],
+    )
+    .await;
+    denied_grant(&subject_denied, 400, "invalid_grant");
+    let direct_off = world
+        .admin(
+            Method::PUT,
+            &format!("/clients/{}", stage.photos),
+            json!({ "directAccessGrantsEnabled": false }),
+        )
+        .await;
+    assert_eq!(direct_off.status, 204, "{}", direct_off.text);
 }
 
 async fn resources(world: &World, stage: &Stage) {

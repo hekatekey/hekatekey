@@ -84,7 +84,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         // Deleting the realm is not the realm's to grant.
         "" if method == Method::DELETE => Need::Full,
         "" => Need::Each(&[&[ManageRealm]]),
-        "/keys" => Need::Each(&[READ_REALM]),
+        "/keys" | "/credential-registrators" => Need::Each(&[READ_REALM]),
         "/push-revocation" | "/clear-realm-cache" | "/clear-user-cache" | "/clear-keys-cache"
         | "/clear-crl-cache" => Need::Each(&[&[ManageRealm]]),
         "/localization" | "/localization/{locale}" | "/localization/{locale}/{key}" => {
@@ -123,6 +123,8 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/optional-client-scopes/{scope}" => {
             either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
+        // `ClientResource.getAvailableClientScopes` calls `requireManage`.
+        "/clients/{id}/available-client-scopes" => Need::Each(&[&[ManageClients]]),
         _ if route.starts_with("/clients/{id}/scope-mappings")
             || route.starts_with("/client-scopes/{id}/scope-mappings") =>
         {
@@ -169,6 +171,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ManageRealm]],
         ),
         "/roles/{name}/users" => Need::Each(&[READ_REALM, SEARCH_USERS]),
+        "/roles/{name}/groups" => Need::Each(&[READ_REALM, SEARCH_GROUPS]),
         "/roles/{name}" | "/roles/{name}/composites" => either(&[READ_REALM], &[&[ManageRealm]]),
         // The role's container decides (`Admin::check_role`).
         "/roles-by-id/{id}" | "/roles-by-id/{id}/composites" => either(
@@ -184,7 +187,10 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/user-sessions"
         | "/clients/{id}/offline-session-count"
         | "/clients/{id}/offline-sessions" => Need::Each(&[READ_CLIENTS]),
-        "/clients/{id}/client-secret" => Need::Each(&[&[ManageClients]]),
+        // `ClientResource.regenerateRegistrationAccessToken` calls `requireManage`.
+        "/clients/{id}/client-secret"
+        | "/clients/{id}/client-secret/rotated"
+        | "/clients/{id}/registration-access-token" => Need::Each(&[&[ManageClients]]),
         "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
         // These answer with a private key.
         "/clients/{id}/certificates/{attr}/generate"
@@ -241,7 +247,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         // LDAP directories; the handlers ask for a full administrator
         // where one is added or changed.
         "/components" | "/components/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),
-        "/testLDAPConnection" => Need::Each(&[&[ManageRealm]]),
+        "/testLDAPConnection" | "/testSMTPConnection" => Need::Each(&[&[ManageRealm]]),
         "/user-storage/{id}/name" | "/user-storage/{id}/status" => {
             either(&[READ_USERS], &[&[ManageUsers]])
         }
@@ -648,6 +654,21 @@ mod tests {
 
     #[test]
     fn reading_does_not_write_and_one_area_is_not_another() {
+        assert!(allows(
+            Method::GET,
+            "/credential-registrators",
+            &[ViewRealm]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/credential-registrators",
+            &[ManageRealm]
+        ));
+        assert!(!allows(
+            Method::GET,
+            "/credential-registrators",
+            &[ViewUsers]
+        ));
         assert!(allows(Method::GET, "/users/{id}", &[ViewUsers]));
         assert!(!allows(Method::PUT, "/users/{id}", &[ViewUsers]));
         assert!(allows(
@@ -667,11 +688,48 @@ mod tests {
             "/clients/{id}/client-secret",
             &[ViewClients]
         ));
+        assert!(!allows(
+            Method::GET,
+            "/clients/{id}/client-secret/rotated",
+            &[ViewClients]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/clients/{id}/client-secret/rotated",
+            &[ManageClients]
+        ));
+        assert!(allows(
+            Method::DELETE,
+            "/clients/{id}/client-secret/rotated",
+            &[ManageClients]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/clients/{id}/registration-access-token",
+            &[ViewClients]
+        ));
+        assert!(allows(
+            Method::POST,
+            "/clients/{id}/registration-access-token",
+            &[ManageClients]
+        ));
         assert!(!allows(Method::GET, "/roles/{name}/users", &[ViewRealm]));
         assert!(allows(
             Method::GET,
             "/roles/{name}/users",
             &[ViewRealm, ViewUsers]
+        ));
+        assert!(!allows(Method::GET, "/roles/{name}/groups", &[ViewRealm]));
+        assert!(!allows(Method::GET, "/roles/{name}/groups", &[QueryGroups]));
+        assert!(allows(
+            Method::GET,
+            "/roles/{name}/groups",
+            &[ViewRealm, QueryGroups]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/roles/{name}/groups",
+            &[ManageRealm, ViewUsers]
         ));
         assert!(!allows(Method::PUT, "/users/profile", &[ManageUsers]));
         assert!(allows(Method::GET, "/authentication/flows", &[ViewRealm]));

@@ -3,6 +3,8 @@
 //! A feature that lands takes its entry out of here. Everything else a
 //! realm holds is created, or [reported](super::Contents::left_out).
 
+use std::collections::BTreeSet;
+
 use serde_json::{json, Map, Value};
 
 use super::stock::Stock;
@@ -145,33 +147,9 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     // Authentication flows and policies.
     (
         Of::Client,
-        "notBefore",
-        holds,
-        "a time before which its tokens do not hold",
-    ),
-    (
-        Of::Client,
         "authenticationFlowBindingOverrides",
         holds,
         "authentication flows of a client",
-    ),
-    (
-        Of::ClientAttributes,
-        "minimum.acr.value",
-        holds,
-        "a minimum authentication level",
-    ),
-    (
-        Of::ClientAttributes,
-        "client.secret.expiration.time",
-        holds,
-        "a secret's own expiry",
-    ),
-    (
-        Of::ClientAttributes,
-        "backchannel.logout.revoke.offline.tokens",
-        holds,
-        "a logout that ends offline access",
     ),
     (Of::Realm, "clientPolicies", holds, "client policies"),
     (Of::Realm, "clientProfiles", holds, "client policies"),
@@ -271,19 +249,63 @@ const STOCK_ONLY_COMPONENTS: &[&str] = &[
     "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy",
 ];
 
+/// New authenticator-config aliases whose keys are only the AMR reference
+/// pair. A stock alias stays out, so rewriting one is still refused.
+pub(super) fn amr_config_aliases(body: &Map<String, Value>, stock: &Stock) -> BTreeSet<String> {
+    let Some(items) = body.get("authenticatorConfig").and_then(Value::as_array) else {
+        return BTreeSet::new();
+    };
+    let mut allowed = BTreeSet::new();
+    for item in items {
+        let Some(alias) = item.get("alias").and_then(Value::as_str) else {
+            continue;
+        };
+        if stock.has_authenticator_config(alias) {
+            continue;
+        }
+        let Some(config) = item.get("config").and_then(Value::as_object) else {
+            continue;
+        };
+        let only_reference = config.keys().all(|key| {
+            key == crate::keycloak_import::AMR_REFERENCE_VALUE
+                || key == crate::keycloak_import::AMR_REFERENCE_MAX_AGE
+        });
+        if only_reference {
+            allowed.insert(alias.to_string());
+        }
+    }
+    allowed
+}
+
 /// Refuse what `body` has of those collections besides `stock`; returns the
 /// ones it has as they are.
+///
+/// A new authenticator config whose keys are only
+/// `default.reference.value` and `default.reference.maxAge`, and a stock
+/// flow that differs only by a link to such a config, are the stock flow.
 pub(super) fn check_stock(
     body: &Map<String, Value>,
     stock: &Stock,
     refused: &mut Refused,
 ) -> Vec<String> {
     let mut same = Vec::new();
+    let allowed = amr_config_aliases(body, stock);
     for (field, name) in STOCK_ONLY {
         let Some(given) = body.get(*field).filter(|given| holds(given)) else {
             continue;
         };
-        let changed = stock.changed(field, name, given);
+        let mut changed = stock.changed(field, name, given);
+        if *field == "authenticatorConfig" {
+            changed.retain(|alias| !allowed.contains(alias));
+        } else if *field == "authenticationFlows" {
+            let items = given.as_array().map(Vec::as_slice).unwrap_or_default();
+            changed.retain(|alias| {
+                let flow = items
+                    .iter()
+                    .find(|item| item.get("alias").and_then(Value::as_str) == Some(alias.as_str()));
+                !flow.is_some_and(|flow| stock.flow_is_stock_plus_amr(flow, &allowed))
+            });
+        }
         for item in &changed {
             refused.unsupported(field, &format!("{item} is not Keycloak's own"));
         }

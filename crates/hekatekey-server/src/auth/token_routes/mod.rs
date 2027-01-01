@@ -169,17 +169,16 @@ pub struct TokenSettings {
     /// a session lasts a week, and a refresh token 14 days without use and
     /// 30 in all, never past its session.
     pub sessions: SessionLifetimes,
-    /// The JWS algorithm of access tokens. Default ML-DSA-65 (FIPS 204);
-    /// ES256, RS256, PS256 and ML-DSA-87 also implemented.
+    /// The JWS algorithm of access tokens when the client set none.
+    /// ML-DSA-65 or ML-DSA-87. A client's `access.token.signed.response.alg`
+    /// selects the other of those two; RS256, ES256 and PS256 are refused.
     pub signing_algorithm: SigningAlgorithm,
     /// The JWS algorithm of ID tokens and of every other signed response
     /// (JARM, back-channel logout tokens, JWT introspection responses) for
     /// a client that registered none (`id_token_signed_response_alg`,
     /// `authorization_signed_response_alg`,
-    /// `introspection_signed_response_alg`). Default ML-DSA-65. A client
-    /// whose library cannot verify ML-DSA registers `ES256` (or `RS256`,
-    /// `PS256`); FAPI 2.0 clients always get PS256 or ES256 (see
-    /// `crate::fapi::fapi_signing_algorithm`).
+    /// `introspection_signed_response_alg`). ML-DSA-65 or ML-DSA-87.
+    /// A client that names RS256, ES256 or PS256 is refused.
     pub response_signing_algorithm: SigningAlgorithm,
     /// Post-quantum-only signature enforcement. Default `false`. When
     /// enabled, only post-quantum JWS algorithms (`ML-DSA-65`, `ML-DSA-87`)

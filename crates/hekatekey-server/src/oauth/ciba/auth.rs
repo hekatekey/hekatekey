@@ -337,6 +337,148 @@ pub async fn backchannel_authentication(
     }
 }
 
+/// The realm's CIBA policy, when this request came in under that realm.
+/// A native `/oauth/bc-authorize` has none: the deployment's lifetime and
+/// interval stay, and any one hint is accepted.
+#[derive(Clone, Copy)]
+struct RealmCibaPolicy {
+    expires_in: Option<i64>,
+    interval: Option<i64>,
+    hint: Option<RealmHint>,
+    /// The realm's delivery mode. `Absent` is not a realm request.
+    delivery: RealmDelivery,
+}
+
+/// `cibaBackchannelTokenDeliveryMode`. Keycloak's supported policy modes
+/// are poll and ping; an unset attribute is poll.
+#[derive(Clone, Copy)]
+enum RealmDelivery {
+    Absent,
+    Poll,
+    Ping,
+    Unsupported,
+}
+
+#[derive(Clone, Copy)]
+enum RealmHint {
+    Login,
+    IdToken,
+    LoginToken,
+    Unknown,
+}
+
+impl RealmCibaPolicy {
+    fn absent() -> Self {
+        Self {
+            expires_in: None,
+            interval: None,
+            hint: None,
+            delivery: RealmDelivery::Absent,
+        }
+    }
+}
+
+async fn realm_ciba_policy(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<RealmCibaPolicy, OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(RealmCibaPolicy::absent());
+    };
+    if realm.org_id != org_id {
+        return Ok(RealmCibaPolicy::absent());
+    }
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| OAuthError::server("the realm's CIBA policy", e))?;
+    let attributes = document.get("attributes");
+    let attr = |name: &str| attributes.and_then(|value| value.get(name));
+    Ok(RealmCibaPolicy {
+        expires_in: bounded_attribute(attr("cibaExpiresIn"), 1, 3600),
+        interval: bounded_attribute(attr("cibaInterval"), 1, 60),
+        hint: realm_hint(attr("cibaAuthRequestedUserHint")),
+        delivery: realm_delivery(attr("cibaBackchannelTokenDeliveryMode")),
+    })
+}
+
+/// poll and ping, or poll when the attribute is absent. Anything else,
+/// including push, is not a realm CIBA mode.
+fn realm_delivery(value: Option<&Value>) -> RealmDelivery {
+    match attribute_text(value).as_deref() {
+        None | Some("poll") => RealmDelivery::Poll,
+        Some("ping") => RealmDelivery::Ping,
+        Some(_) => RealmDelivery::Unsupported,
+    }
+}
+
+/// The mode a client with the CIBA grant and no mode of its own inherits.
+fn realm_backed_mode(realm: RealmDelivery) -> Result<DeliveryMode, OAuthError> {
+    match realm {
+        RealmDelivery::Poll => Ok(DeliveryMode::Poll),
+        RealmDelivery::Ping => Ok(DeliveryMode::Ping),
+        RealmDelivery::Unsupported => Err(OAuthError::invalid_request(
+            "unsupported CIBA backchannel token delivery mode",
+        )),
+        RealmDelivery::Absent => Err(OAuthError::unauthorized_client(
+            "this client is not registered for backchannel authentication",
+        )),
+    }
+}
+
+/// A realm attribute as text: a trimmed string, or a JSON number.
+/// Blank is none.
+fn attribute_text(value: Option<&Value>) -> Option<String> {
+    let text = match value? {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// `value` as a whole integer from `min` to `max`. Anything else is none,
+/// and the deployment's number stays. A lifetime above 3600 seconds, or a
+/// poll every 0 seconds, is not honored.
+fn bounded_attribute(value: Option<&Value>, min: i64, max: i64) -> Option<i64> {
+    attribute_text(value)?
+        .parse::<i64>()
+        .ok()
+        .filter(|seconds| (min..=max).contains(seconds))
+}
+
+fn realm_hint(value: Option<&Value>) -> Option<RealmHint> {
+    let text = attribute_text(value)?;
+    Some(match text.as_str() {
+        "login_hint" => RealmHint::Login,
+        "id_token_hint" => RealmHint::IdToken,
+        "login_hint_token" => RealmHint::LoginToken,
+        _ => RealmHint::Unknown,
+    })
+}
+
+/// The hint the realm named, when it named one. An unknown name is
+/// refused. The named parameter must be present; `single_hint` still
+/// refuses a second one. An unset attribute accepts any one of the three.
+fn selected_hint(policy: RealmCibaPolicy, source: &Source) -> Result<(), OAuthError> {
+    let Some(hint) = policy.hint else {
+        return Ok(());
+    };
+    let name = match hint {
+        RealmHint::Login => "login_hint",
+        RealmHint::IdToken => "id_token_hint",
+        RealmHint::LoginToken => "login_hint_token",
+        RealmHint::Unknown => return Err(OAuthError::invalid_request("invalid user hint")),
+    };
+    match source.get(name)? {
+        Some(value) if !value.trim().is_empty() => Ok(()),
+        _ => Err(OAuthError::invalid_request(format!(
+            "missing parameter: {name}"
+        ))),
+    }
+}
+
 pub(super) async fn authenticate_request(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
@@ -402,6 +544,13 @@ pub(super) async fn authenticate_request(
     let mode = match (&agent, client.backchannel_delivery_mode()) {
         (Some(_), None) => DeliveryMode::Poll,
         (_, Some(mode)) if mode == DeliveryMode::Push || client.allows_grant(GRANT_CIBA) => mode,
+        (None, None) if client.allows_grant(GRANT_CIBA) => {
+            let org_id = client.org_id.ok_or_else(|| {
+                OAuthError::unauthorized_client("a client of no organization cannot use CIBA")
+            })?;
+            let policy = realm_ciba_policy(state, org_id).await?;
+            realm_backed_mode(policy.delivery)?
+        }
         _ => {
             return Err(OAuthError::unauthorized_client(
                 "this client is not registered for backchannel authentication",
@@ -448,6 +597,21 @@ pub(super) async fn authenticate_request(
         }
         None => Source::Form(params.clone()),
     };
+    // Keycloak BackchannelAuthenticationEndpoint refuses a present
+    // user_code. This server does not issue or check one. A repeated
+    // form key counts as present. A JSON null does not.
+    let user_code_sent = match &source {
+        Source::Form(params) => params
+            .get("user_code")
+            .map(|value| value.is_some())
+            .unwrap_or(true),
+        Source::Object(claims) => claims
+            .get("user_code")
+            .is_some_and(|value| !value.is_null()),
+    };
+    if user_code_sent {
+        return Err(OAuthError::invalid_request("User code not supported"));
+    }
     let scope = source.get("scope")?;
     let scopes = requested_scopes(state, &client, scope.as_deref()).await?;
     if !scopes.iter().any(|s| s == "openid") {
@@ -486,6 +650,8 @@ pub(super) async fn authenticate_request(
             _ => {}
         }
     }
+    let policy = realm_ciba_policy(state, org_id).await?;
+    selected_hint(policy, &source)?;
     let hint = single_hint(
         source.get("login_hint")?.as_deref(),
         source.get("id_token_hint")?.as_deref(),
@@ -530,9 +696,16 @@ pub(super) async fn authenticate_request(
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
     let grants = &org_settings.grants;
+    // A realm lifetime replaces the default and caps a longer request.
+    // A shorter requested_expiry is kept. No realm attribute: the
+    // deployment's default and its max, as before.
+    let policy_expires = policy
+        .expires_in
+        .map(|seconds| seconds.min(grants.ciba_max_expiry));
     let expires_in = requested_expiry
-        .unwrap_or(grants.ciba_default_expiry)
-        .min(grants.ciba_max_expiry);
+        .unwrap_or(policy_expires.unwrap_or(grants.ciba_default_expiry))
+        .min(policy_expires.unwrap_or(grants.ciba_max_expiry));
+    let interval = policy.interval.unwrap_or(grants.ciba_interval);
     let acr_values: Vec<String> = source
         .get("acr_values")?
         .unwrap_or_default()
@@ -624,7 +797,7 @@ pub(super) async fn authenticate_request(
             notification_token_sealed: sealed,
             parameters: parameters.clone(),
             csrf: interaction::random_token(),
-            interval_seconds: grants.ciba_interval,
+            interval_seconds: interval,
             expires_at,
         })
         .await
@@ -664,7 +837,7 @@ pub(super) async fn authenticate_request(
         Json(BackchannelAuthenticationResponse {
             auth_req_id,
             expires_in,
-            interval: (mode != DeliveryMode::Push).then_some(grants.ciba_interval),
+            interval: (mode != DeliveryMode::Push).then_some(interval),
         }),
     )
         .into_response();

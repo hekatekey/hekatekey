@@ -184,6 +184,8 @@ fn authorization_request(sign_in: SamlSignIn) -> AuthorizationRequest {
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
+        response_type_none: false,
+        additional_params: Default::default(),
     }
 }
 

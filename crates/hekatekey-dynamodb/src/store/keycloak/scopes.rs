@@ -1133,6 +1133,19 @@ impl DynamoKeycloakStore {
         Ok(ids)
     }
 
+    /// OAuth clients that exist and are enabled. An absent `disabled` flag is
+    /// enabled. A role of anyone else is left out of the token
+    /// (`RoleResolveUtil.addToToken`).
+    pub async fn enabled_client_ids(&self, org_id: Uuid) -> Result<HashSet<String>, Error> {
+        let mut ids = HashSet::new();
+        for item in self.realm_client_items(org_id).await? {
+            if !item.flag("disabled")? {
+                ids.insert(item.str("client_id")?.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
     pub async fn keycloak_client_id(
         &self,
         org_id: Uuid,
@@ -1308,13 +1321,15 @@ impl DynamoKeycloakStore {
         let realm_clients = self.realm_client_items(org_id).await?;
         let mut known_audiences = Vec::new();
         for name in named {
+            // `disabled` is absent until the client is turned off.
             if realm_clients.iter().any(|item| {
                 let id = item.str("client_id").unwrap_or_default();
-                item.opt_str("keycloak_client_id")
+                let called = item
+                    .opt_str("keycloak_client_id")
                     .ok()
                     .flatten()
-                    .unwrap_or(id)
-                    == name
+                    .unwrap_or(id);
+                called == name && !item.flag("disabled").unwrap_or(true)
             }) {
                 known_audiences.push(name);
             }
@@ -1346,15 +1361,24 @@ impl DynamoKeycloakStore {
             serde_json::Value::String(allowed) => allowed.eq_ignore_ascii_case("false"),
             _ => false,
         });
-        let (stored_name, redirect_uris) = match &client {
+        let (
+            stored_name,
+            redirect_uris,
+            use_lightweight_access_token,
+            allow_userinfo_with_lightweight_access_token,
+        ) = match &client {
             Some(item) => {
                 let metadata: ClientMetadata = from_json(item, "metadata")?;
                 (
                     item.opt_str("keycloak_client_id")?.filter(|_| of_realm),
                     metadata.redirect_uris,
+                    metadata.use_lightweight_access_token.unwrap_or(false),
+                    metadata
+                        .allow_userinfo_with_lightweight_access_token
+                        .unwrap_or(false),
                 )
             }
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), false, false),
         };
         let name = stored_name
             .filter(|name| !looks_like_client_id(name))
@@ -1389,6 +1413,8 @@ impl DynamoKeycloakStore {
             web_origins,
             asks_consent: !first_party,
             known_audiences,
+            use_lightweight_access_token,
+            allow_userinfo_with_lightweight_access_token,
         })
     }
 }

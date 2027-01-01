@@ -12,6 +12,8 @@
 //! and the upstream `authorization_endpoint` redirect pass through the
 //! SSRF-guarded [`crate::clients::fetch::Fetcher`].
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -25,6 +27,7 @@ use hekatekey_identity::broker::{
     NewBrokerAuthState, VerifiedUpstreamIdentity, DEFAULT_BROKER_STATE_TTL_SECONDS,
 };
 use hekatekey_identity::keycloak_storage::RoleHolder;
+use hekatekey_identity::protocol_mapper;
 use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -687,6 +690,27 @@ async fn complete(
             .set_session_authentication(session_id, signed_in.auth_time, &signed_in.amr)
             .await
             .map_err(|e| internal_error("recording the session's authentication", e))?;
+        let mut notes = BTreeMap::new();
+        notes.insert(
+            protocol_mapper::IDENTITY_PROVIDER.to_string(),
+            provider.alias.clone(),
+        );
+        if let Some(username) = verified
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            notes.insert(
+                protocol_mapper::IDENTITY_PROVIDER_IDENTITY.to_string(),
+                username.to_string(),
+            );
+        }
+        state
+            .sessions
+            .set_session_notes(session_id, &notes)
+            .await
+            .map_err(|e| internal_error("recording the session's notes", e))?;
     }
 
     login_hardening::record(

@@ -1,6 +1,7 @@
 //! `/admin/realms/{realm}/client-scopes`, the realm's
 //! `default-default-client-scopes` and `default-optional-client-scopes`,
-//! and each client's `default-client-scopes` and `optional-client-scopes`
+//! and each client's `default-client-scopes`, `optional-client-scopes`
+//! and `available-client-scopes`
 //! (Keycloak `RealmAdminResource.java:230-369`, `ClientScopesResource.java`,
 //! `ClientScopeResource.java`, `ClientResource.java:418-530`).
 //!
@@ -22,6 +23,7 @@ use hekatekey_identity::keycloak_representation::scope::{
     parse, protocol_of, representation, summary,
 };
 use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
+use hekatekey_identity::parameterized_scope;
 use hekatekey_identity::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
 use hekatekey_identity::saml::keycloak as saml_rules;
 use hekatekey_identity::saml::models::{AssertionAttributes, UpdateSamlServiceProvider};
@@ -324,6 +326,11 @@ async fn set_realm_default(
     let realm = admin.realm(state, realm).await?;
     admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
+    if !optional && parameterized_scope::stored(&scope) {
+        return Err(KcError::bad_request(
+            "Can't assign a Parameterized Scope to a Client as a Default Scope",
+        ));
+    }
     settle_clients(state, &realm).await?;
     state
         .keycloak()
@@ -571,6 +578,11 @@ async fn link(
             "only openid-connect client scopes can be assigned to an OpenID Connect client",
         ));
     }
+    if add && !optional && parameterized_scope::stored(&scope) {
+        return Err(KcError::bad_request(
+            "Can't assign a Parameterized Scope to a Client as a Default Scope",
+        ));
+    }
     // The client's current scopes (the realm's, the first time).
     state
         .keycloak()
@@ -625,6 +637,21 @@ pub(super) async fn client_optionals(
     Ok(Json(
         client_scopes(&state, &admin, &realm, &client, true).await?,
     ))
+}
+
+/// Every client scope of the realm, assigned or not
+/// (`ClientResource.getAvailableClientScopes`).
+pub(super) async fn client_available(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, client)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    client_by_uuid(&state, &realm, &client).await?;
+    let scopes = all(&state, &realm).await?;
+    Ok(Json(Value::Array(
+        scopes.iter().map(|scope| summary(scope, true)).collect(),
+    )))
 }
 
 pub(super) async fn add_client_default(

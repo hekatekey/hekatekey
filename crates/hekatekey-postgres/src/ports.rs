@@ -651,6 +651,10 @@ impl JwtReplayStore for PgJwtReplayStore {
         PgJwtReplayStore::record(self, namespace, jti, expires_at).await
     }
 
+    async fn contains(&self, namespace: &str, jti: &str) -> Result<bool, Error> {
+        PgJwtReplayStore::contains(self, namespace, jti).await
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> Result<u64, Error> {
         PgJwtReplayStore::purge_expired(self, now).await
     }

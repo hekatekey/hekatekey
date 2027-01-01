@@ -69,6 +69,14 @@ impl InputTokenType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestedTokenType {
     AccessToken,
+    /// A refresh token. Issued only for a realm client's own live online
+    /// session, and only when that client asks with
+    /// `standard.token.exchange.enableRefreshRequestedTokenType=SAME_SESSION`.
+    RefreshToken,
+    /// An ID token. On a realm, standard token exchange puts it in
+    /// `access_token` with `token_type` `N_A`. It does not outlive the
+    /// subject token.
+    IdToken,
     IdJag,
 }
 
@@ -77,6 +85,8 @@ impl RequestedTokenType {
     pub fn parse(raw: Option<&str>) -> Option<Self> {
         match raw {
             None | Some(token_type::ACCESS_TOKEN) => Some(RequestedTokenType::AccessToken),
+            Some(token_type::REFRESH_TOKEN) => Some(RequestedTokenType::RefreshToken),
+            Some(token_type::ID_TOKEN) => Some(RequestedTokenType::IdToken),
             Some(token_type::ID_JAG) => Some(RequestedTokenType::IdJag),
             Some(_) => None,
         }
@@ -85,6 +95,8 @@ impl RequestedTokenType {
     pub fn uri(self) -> &'static str {
         match self {
             RequestedTokenType::AccessToken => token_type::ACCESS_TOKEN,
+            RequestedTokenType::RefreshToken => token_type::REFRESH_TOKEN,
+            RequestedTokenType::IdToken => token_type::ID_TOKEN,
             RequestedTokenType::IdJag => token_type::ID_JAG,
         }
     }
@@ -384,6 +396,19 @@ mod tests {
         assert_eq!(
             RequestedTokenType::parse(Some(token_type::ID_JAG)),
             Some(RequestedTokenType::IdJag)
+        );
+        assert_eq!(
+            RequestedTokenType::parse(Some(token_type::REFRESH_TOKEN)),
+            Some(RequestedTokenType::RefreshToken)
+        );
+        assert_eq!(
+            RequestedTokenType::parse(Some(token_type::ID_TOKEN)),
+            Some(RequestedTokenType::IdToken)
+        );
+        assert_eq!(RequestedTokenType::IdToken.uri(), token_type::ID_TOKEN);
+        assert_eq!(
+            RequestedTokenType::RefreshToken.uri(),
+            token_type::REFRESH_TOKEN
         );
         assert_eq!(RequestedTokenType::parse(Some(token_type::JWT)), None);
     }

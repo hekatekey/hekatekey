@@ -27,6 +27,9 @@ totp-rs = { workspace = true }
 chrono-tz = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
+# Keycloak's pairwise `sub` is a UUID whose name bytes are MD5 of a SHA-256
+# digest (`UUID.nameUUIDFromBytes`). MD5 is only that identifier's format.
+md-5 = "0.10"
 subtle = { workspace = true }
 # `mailer::LogMailer` — the development mailer writes to the log.
 tracing = { workspace = true }

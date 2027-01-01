@@ -12,9 +12,11 @@
 //! password), disabled accounts, the single-use MFA challenge, and the
 //! audit trail.
 
+use std::collections::BTreeMap;
+
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -56,6 +58,83 @@ use crate::ui::templates::Page;
 use crate::ApiError;
 
 // ── shared operations ────────────────────────────────────────────────────
+
+/// Keycloak's `UpdateUserLocaleAction.evaluateTriggers`: once the user is
+/// known, the language they chose on the page is stored as their `locale`
+/// attribute. The page keeps that choice on the interaction. The same value
+/// is left as it is. A tag this realm did not accept is not stored.
+pub(crate) async fn remember_chosen_locale_tag(
+    state: &HekatekeyState,
+    tag: Option<&str>,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let Some(tag) = tag else {
+        return Ok(());
+    };
+    let Some(picked) = render::selected_kc_locale(Some(tag)) else {
+        return Ok(());
+    };
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(());
+    };
+    let tag = picked.tag();
+    let stored = state
+        .keycloak()
+        .user_attributes(realm.org_id, &[user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let existing = stored.get(&user_id).and_then(Value::as_object);
+    let already = existing
+        .and_then(|map| map.get("locale"))
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(Value::as_str);
+    if already == Some(tag) {
+        return Ok(());
+    }
+    let mut attributes = existing.cloned().unwrap_or_default();
+    attributes.insert("locale".to_string(), json!([tag]));
+    state
+        .keycloak()
+        .set_user_attributes(realm.org_id, user_id, &Value::Object(attributes))
+        .await
+        .map_err(|e| crate::internal_error("storing the user locale", e))?;
+    Ok(())
+}
+
+/// Keycloak's `UpdateUserLocaleAction` once the user is known. An accepted
+/// `locale` attribute is copied onto [`render::LOCALE_COOKIE`]. With none, a
+/// cookie this request already carried is cleared. The anonymous page does
+/// not read the attribute; the next sign-in reads the cookie.
+pub(crate) async fn locale_cookie_for_user(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    user_id: Uuid,
+) -> Result<Option<HeaderValue>, ApiError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(None);
+    };
+    let secure = state.global_settings().await?.auth.secure_cookies;
+    let stored = state
+        .keycloak()
+        .user_attributes(realm.org_id, &[user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let tag = stored
+        .get(&user_id)
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("locale"))
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(Value::as_str);
+    if let Some(picked) = render::selected_kc_locale(tag) {
+        return Ok(render::locale_cookie(secure, picked.tag()));
+    }
+    if crate::auth::cookie_value(headers, render::LOCALE_COOKIE).is_some() {
+        return Ok(render::clear_locale_cookie(secure));
+    }
+    Ok(None)
+}
 
 /// What a step did.
 pub(crate) enum Outcome {
@@ -182,6 +261,7 @@ pub(crate) async fn login(
             evidence: Some(evidence),
             primary_amr: None,
             primary_otp_channel: None,
+            completed_at: Some(Utc::now()),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -191,6 +271,7 @@ pub(crate) async fn login(
             federated_org,
             evidence: Some(evidence),
             primary_otp_channel: None,
+            execution_times: BTreeMap::new(),
         });
     }
     interaction::save(state, interaction).await?;
@@ -271,6 +352,12 @@ pub(crate) async fn decide_consent(
         if let Some(offered) = &interaction.state.offered_scopes {
             scopes.retain(|scope| offered.contains(scope));
         }
+        // The token of this sign-in still carries the always-consent value.
+        // The stored grant does not, so the next sign-in asks again.
+        let stored =
+            crate::keycloak::claims::scopes_to_store(&interaction.state.request.client_id, &scopes)
+                .await
+                .map_err(|e| crate::internal_error("always-consent scopes", e))?;
         state
             .provider
             .authorization
@@ -278,7 +365,7 @@ pub(crate) async fn decide_consent(
                 *user_id,
                 &interaction.state.request.client_id,
                 *org_id,
-                &scopes,
+                &stored,
             )
             .await
             .map_err(|e| crate::internal_error("storing consent", e))?;
@@ -365,11 +452,30 @@ pub(crate) fn client_context(client: &OAuthClient, locale: Locale) -> Value {
         "id": client.client_id,
         "name": client.display_name(Some(locale.tag())),
         "domain": client_domain(client),
-        "logo_url": null,
+        "logo_url": page_logo(field("logo_uri")),
         "uri": field("client_uri"),
         "policy_uri": field("policy_uri"),
         "tos_uri": field("tos_uri"),
     })
+}
+
+/// A logo the hosted page may put in `img src`. The page policy is
+/// `img-src 'self' data:`. An external URL is left unset: the browser would
+/// block it, the avatar would disappear, and the request would tell the
+/// client the person's address before they consent.
+fn page_logo(uri: Option<String>) -> Option<String> {
+    let uri = uri?;
+    let uri = uri.trim();
+    let path = uri.starts_with('/') && !uri.starts_with("//");
+    let image = [
+        "data:image/png;",
+        "data:image/jpeg;",
+        "data:image/gif;",
+        "data:image/webp;",
+    ]
+    .iter()
+    .any(|prefix| uri.starts_with(prefix));
+    (path || image).then(|| uri.to_string())
 }
 
 async fn page_context(
@@ -637,6 +743,7 @@ async fn complete_x509_sign_in(
             evidence: Some(verified.evidence),
             primary_amr: Some("x509".to_string()),
             primary_otp_channel: None,
+            completed_at: Some(Utc::now()),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -646,6 +753,7 @@ async fn complete_x509_sign_in(
             federated_org: None,
             evidence: Some(verified.evidence),
             primary_otp_channel: None,
+            execution_times: BTreeMap::new(),
         });
     }
     let _ = client;
@@ -1800,6 +1908,7 @@ async fn login_passkey(
             evidence: Some(evidence),
             primary_amr: None,
             primary_otp_channel: None,
+            completed_at: Some(now),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -1809,6 +1918,7 @@ async fn login_passkey(
             federated_org: None,
             evidence: Some(evidence),
             primary_otp_channel: None,
+            execution_times: BTreeMap::new(),
         });
     }
     interaction::save(state, interaction).await?;
@@ -2392,6 +2502,7 @@ pub async fn register_submit(
         federated_org: None,
         evidence: Some(evidence),
         primary_otp_channel: None,
+        execution_times: BTreeMap::new(),
     });
     if let Err(e) = interaction::save(&state, &interaction).await {
         return e.into_response();
@@ -2784,6 +2895,7 @@ async fn webauthn_second_factor(
         federated_org: pending.federated_org,
         evidence: pending.evidence,
         primary_otp_channel: None,
+        execution_times: BTreeMap::new(),
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
@@ -3033,11 +3145,10 @@ pub async fn consent_page(
     let global = render::theme_for(&state, None).await;
     let own = render::theme_for(&state, Some(org_id)).await;
     let strings = i18n::strings(locale, &[&global.text, &own.text]);
-    let descriptions =
-        match authorize::scope_descriptions(&flow.client.client_id, &scopes, &strings).await {
-            Ok(descriptions) => descriptions,
-            Err(e) => return e.into_response(),
-        };
+    let descriptions = match authorize::scope_descriptions(&flow.client, &scopes, &strings).await {
+        Ok(descriptions) => descriptions,
+        Err(e) => return e.into_response(),
+    };
     // RFC 9396 §3.1: the details are asked together with the scopes; RFC
     // 8628 §5.4: a device's code is shown for the user to compare.
     let details = match &interaction.state.request.authorization_details {

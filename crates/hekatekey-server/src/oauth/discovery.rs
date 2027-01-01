@@ -125,6 +125,11 @@ pub struct DiscoveryDocument {
     /// Authorization grant profiles on top of the JWT-bearer grant (the
     /// Identity Assertion JWT Authorization Grant).
     pub authorization_grant_profiles_supported: Vec<String>,
+    /// OpenID Connect Discovery. Keycloak's default is `none`, `login`,
+    /// `consent` (`OIDCWellKnownProvider.getPromptValuesSupported`). It
+    /// adds `create` only when the realm allows registration. Registration
+    /// is not offered, so `create` stays off this list.
+    pub prompt_values_supported: Vec<String>,
     pub display_values_supported: Vec<String>,
     pub claim_types_supported: Vec<String>,
     pub claims_supported: Vec<String>,
@@ -236,7 +241,7 @@ pub fn discovery_document(
         pushed_authorization_request_endpoint: config.endpoint_url(super::par::PAR_PATH),
         require_pushed_authorization_requests: oauth.require_pushed_authorization_requests,
         scopes_supported: scopes,
-        response_types_supported: strings(&["code"]),
+        response_types_supported: strings(&["code", "none"]),
         // Keycloak's list (`OIDCWellKnownProvider.java:83`).
         response_modes_supported: strings(&[
             "query",
@@ -273,6 +278,7 @@ pub fn discovery_document(
         require_request_uri_registration: true,
         require_signed_request_object: clients.require_signed_request_object,
         authorization_grant_profiles_supported: vec![ID_JAG_PROFILE.to_string()],
+        prompt_values_supported: strings(&["none", "login", "consent"]),
         display_values_supported: strings(&["page"]),
         claim_types_supported: strings(&["normal"]),
         claims_supported: strings(CLAIMS_SUPPORTED),
@@ -391,6 +397,9 @@ pub fn restrict_to_fapi(document: &mut DiscoveryDocument, profile: crate::fapi::
     signed(&mut document.introspection_signing_alg_values_supported);
     document.require_pushed_authorization_requests = true;
     document
+        .response_types_supported
+        .retain(|response_type| response_type == "code");
+    document
         .grant_types_supported
         .retain(|grant| grant != GRANT_PASSWORD);
     // FAPI-CIBA §5.2.2: poll and ping, signed with PS256, ES256 or EdDSA
@@ -478,6 +487,18 @@ pub async fn metadata_response(state: &HekatekeyState) -> Result<Response, ApiEr
                 }
             }
         }
+        crate::keycloak::admin::scopes::seed(state.keycloak(), realm.org_id)
+            .await
+            .map_err(|e| crate::internal_error("the realm's client scopes", e))?;
+        let rows = state
+            .keycloak()
+            .client_scopes(realm.org_id)
+            .await
+            .map_err(|e| crate::internal_error("the realm's client scopes", e))?;
+        document.scopes_supported = hekatekey_identity::keycloak_storage::discovery_scopes(
+            &rows,
+            &document.scopes_supported,
+        );
     }
     // RFC 9728 §4: the deployment-wide registrations (an organization's
     // own resources are its business).
@@ -600,8 +621,29 @@ mod tests {
         );
         assert_eq!(
             json["response_types_supported"],
-            serde_json::json!(["code"])
+            serde_json::json!(["code", "none"])
         );
+        assert_eq!(
+            json["prompt_values_supported"],
+            serde_json::json!(["none", "login", "consent"])
+        );
+        assert!(!json["response_types_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| {
+                matches!(
+                    value.as_str(),
+                    Some(
+                        "token"
+                            | "id_token"
+                            | "id_token token"
+                            | "code id_token"
+                            | "code token"
+                            | "code id_token token"
+                    )
+                )
+            }));
         assert_eq!(
             json["subject_types_supported"],
             serde_json::json!(["public", "pairwise"])

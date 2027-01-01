@@ -49,9 +49,21 @@ impl Default for Pool {
 
 type Pools = Arc<Mutex<HashMap<(Uuid, String), Pool>>>;
 
+#[derive(Clone)]
 pub(crate) struct LdapClient {
     outbound: Arc<Outbound>,
     pools: Pools,
+}
+
+/// Runs an LDAP network operation on a fresh Tokio task so deep HTTP/OAuth
+/// handler call stacks do not overflow a worker stack during PQ TLS 1.3 or
+/// ASN.1 I/O in debug builds.
+async fn spawn_ldap<T: Send + 'static>(
+    fut: impl std::future::Future<Output = Result<T, DirectoryError>> + Send + 'static,
+) -> Result<T, DirectoryError> {
+    tokio::spawn(fut)
+        .await
+        .map_err(|_| DirectoryError::Connect)?
 }
 
 /// A bound connection, and the right to have it open.
@@ -313,15 +325,23 @@ impl DirectoryClient for LdapClient {
         directory: &Directory,
         search: &Search,
     ) -> Result<Box<dyn Pages>, DirectoryError> {
-        let (lease, paging, first) = self.start(directory, search, directory.page_size).await?;
-        Ok(Box::new(RunningSearch {
-            pools: self.pools.clone(),
-            place: directory.into(),
-            search: search.clone(),
-            paging,
-            first: Some(first),
-            lease: Some(lease),
-        }))
+        let client = self.clone();
+        let directory = directory.clone();
+        let search = search.clone();
+        spawn_ldap(async move {
+            let (lease, paging, first) = client
+                .start(&directory, &search, directory.page_size)
+                .await?;
+            Ok(Box::new(RunningSearch {
+                pools: client.pools.clone(),
+                place: (&directory).into(),
+                search,
+                paging,
+                first: Some(first),
+                lease: Some(lease),
+            }) as Box<dyn Pages>)
+        })
+        .await
     }
 
     async fn search(
@@ -329,17 +349,24 @@ impl DirectoryClient for LdapClient {
         directory: &Directory,
         search: &Search,
     ) -> Result<Vec<Entry>, DirectoryError> {
-        // Few entries need no pages.
-        let size = directory.page_size.filter(|size| search.limit > *size);
-        let (mut lease, mut paging, mut entries) = self.start(directory, search, size).await?;
-        while !paging.done && !paging.is_over {
-            entries.extend(lease.connection.page(search, &mut paging).await?);
-        }
-        if paging.is_over {
-            return Err(DirectoryError::TooMany);
-        }
-        give_back(&self.pools, &directory.into(), lease).await;
-        Ok(entries)
+        let client = self.clone();
+        let directory = directory.clone();
+        let search = search.clone();
+        spawn_ldap(async move {
+            // Few entries need no pages.
+            let size = directory.page_size.filter(|size| search.limit > *size);
+            let (mut lease, mut paging, mut entries) =
+                client.start(&directory, &search, size).await?;
+            while !paging.done && !paging.is_over {
+                entries.extend(lease.connection.page(&search, &mut paging).await?);
+            }
+            if paging.is_over {
+                return Err(DirectoryError::TooMany);
+            }
+            give_back(&client.pools, &(&directory).into(), lease).await;
+            Ok(entries)
+        })
+        .await
     }
 
     async fn bind(
@@ -353,26 +380,37 @@ impl DirectoryClient for LdapClient {
         if password.is_empty() || Dn::parse(dn).map_or(true, |dn| dn.is_empty()) {
             return Ok(Bind::Refused);
         }
-        let _permit = self.permit(directory).await?;
-        let mut connection = self.open(directory).await?;
-        let answer = connection.bind(dn, password).await;
-        let (code, message) = self.noted(directory, answer)?;
-        connection.close().await;
-        match code {
-            ResultCode::Success => Ok(Bind::Accepted),
-            ResultCode::InvalidCredentials => Ok(bind_refusal(&message)),
-            ResultCode::NoSuchObject | ResultCode::InappropriateAuthentication => Ok(Bind::Refused),
-            // Locked or disabled, in most servers' words.
-            ResultCode::ConstraintViolation | ResultCode::UnwillingToPerform => Ok(Bind::Closed),
-            code => Err(DirectoryError::Result {
-                code: code as u32,
-                message: message
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(200)
-                    .collect(),
-            }),
-        }
+        let client = self.clone();
+        let directory = directory.clone();
+        let dn = dn.to_string();
+        let password = password.to_string();
+        spawn_ldap(async move {
+            let _permit = client.permit(&directory).await?;
+            let mut connection = client.open(&directory).await?;
+            let answer = connection.bind(&dn, &password).await;
+            let (code, message) = client.noted(&directory, answer)?;
+            connection.close().await;
+            match code {
+                ResultCode::Success => Ok(Bind::Accepted),
+                ResultCode::InvalidCredentials => Ok(bind_refusal(&message)),
+                ResultCode::NoSuchObject | ResultCode::InappropriateAuthentication => {
+                    Ok(Bind::Refused)
+                }
+                // Locked or disabled, in most servers' words.
+                ResultCode::ConstraintViolation | ResultCode::UnwillingToPerform => {
+                    Ok(Bind::Closed)
+                }
+                code => Err(DirectoryError::Result {
+                    code: code as u32,
+                    message: message
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect(),
+                }),
+            }
+        })
+        .await
     }
 
     async fn modify(
@@ -381,11 +419,18 @@ impl DirectoryClient for LdapClient {
         dn: &str,
         changes: &[Change],
     ) -> Result<(), DirectoryError> {
-        // On a new connection: a change is not sent twice.
-        let mut lease = self.fresh(directory).await?;
-        let result = lease.connection.modify(dn, changes).await;
-        lease.connection.close().await;
-        result.map_err(unconfirmed)
+        let client = self.clone();
+        let directory = directory.clone();
+        let dn = dn.to_string();
+        let changes = changes.to_vec();
+        spawn_ldap(async move {
+            // On a new connection: a change is not sent twice.
+            let mut lease = client.fresh(&directory).await?;
+            let result = lease.connection.modify(&dn, &changes).await;
+            lease.connection.close().await;
+            result.map_err(unconfirmed)
+        })
+        .await
     }
 
     async fn set_password(
@@ -394,21 +439,33 @@ impl DirectoryClient for LdapClient {
         dn: &str,
         password: &str,
     ) -> Result<(), DirectoryError> {
-        let mut lease = self.fresh(directory).await?;
-        let result = lease.connection.set_password(dn, password).await;
-        lease.connection.close().await;
-        result.map_err(unconfirmed)
+        let client = self.clone();
+        let directory = directory.clone();
+        let dn = dn.to_string();
+        let password = password.to_string();
+        spawn_ldap(async move {
+            let mut lease = client.fresh(&directory).await?;
+            let result = lease.connection.set_password(&dn, &password).await;
+            lease.connection.close().await;
+            result.map_err(unconfirmed)
+        })
+        .await
     }
 
     async fn test(&self, directory: &Directory, authenticate: bool) -> Result<(), DirectoryError> {
-        let mut connection = Connection::open(&self.outbound, &directory.connection).await?;
-        let result = if authenticate {
-            Self::authenticate(directory, &mut connection).await
-        } else {
-            Ok(())
-        };
-        connection.close().await;
-        result
+        let client = self.clone();
+        let directory = directory.clone();
+        spawn_ldap(async move {
+            let mut connection = Connection::open(&client.outbound, &directory.connection).await?;
+            let result = if authenticate {
+                Self::authenticate(&directory, &mut connection).await
+            } else {
+                Ok(())
+            };
+            connection.close().await;
+            result
+        })
+        .await
     }
 }
 

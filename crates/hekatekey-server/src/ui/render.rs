@@ -46,18 +46,96 @@ const PASSKEY_SCRIPT: &str = include_str!("../../static/passkey-register.js");
 const MFA_WEBAUTHN_SCRIPT: &str = include_str!("../../static/mfa-webauthn.js");
 const LOGIN_PASSKEY_SCRIPT: &str = include_str!("../../static/login-passkey.js");
 
-/// The page locale: an explicit choice (`lang` on a page), then
-/// `ui_locales`, then `Accept-Language`; under a realm, only its languages,
-/// and its default for none of them.
+/// Keycloak's locale cookie (`CookieType.LOCALE`). A session cookie: no
+/// `Max-Age`. The path is `/realms/{realm}/`.
+pub const LOCALE_COOKIE: &str = "KEYCLOAK_LOCALE";
+
+/// The page locale: an explicit choice (`lang` on a page, or an accepted
+/// `kc_locale`), then `ui_locales`, then [`LOCALE_COOKIE`] when it is exactly
+/// a supported locale and internationalization is on, then `Accept-Language`.
+/// Under a realm, only its languages, and its default for none of them.
 pub fn locale_for(headers: &HeaderMap, ui_locales: &[String], explicit: Option<&str>) -> Locale {
     let offered = offered_locales();
     if let Some(locale) = explicit.and_then(|tag| Locale::match_offered(&offered, tag)) {
         return locale;
     }
+    if let Some(locale) = i18n::negotiate(&offered, ui_locales, None) {
+        return locale;
+    }
+    if let Some(locale) = selected_kc_locale(crate::auth::cookie_value(headers, LOCALE_COOKIE)) {
+        return locale;
+    }
     let accept = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|value| value.to_str().ok());
-    i18n::negotiate(&offered, ui_locales, accept).unwrap_or_else(otherwise)
+    i18n::negotiate(&offered, &[], accept).unwrap_or_else(otherwise)
+}
+
+fn locale_cookie_suffix(secure: bool) -> &'static str {
+    if secure {
+        "; Secure; SameSite=None"
+    } else {
+        "; SameSite=Lax"
+    }
+}
+
+/// `Set-Cookie` for [`LOCALE_COOKIE`] when `tag` was already accepted.
+pub(crate) fn locale_cookie(secure: bool, tag: &str) -> Option<HeaderValue> {
+    let realm = crate::keycloak::current()?;
+    HeaderValue::from_str(&format!(
+        "{LOCALE_COOKIE}={tag}; Path=/realms/{}/; HttpOnly{}",
+        realm.name,
+        locale_cookie_suffix(secure)
+    ))
+    .ok()
+}
+
+/// `Set-Cookie` that removes [`LOCALE_COOKIE`]. The caller sends it only when
+/// the request already carried the cookie.
+pub(crate) fn clear_locale_cookie(secure: bool) -> Option<HeaderValue> {
+    let realm = crate::keycloak::current()?;
+    HeaderValue::from_str(&format!(
+        "{LOCALE_COOKIE}=; Path=/realms/{}/; HttpOnly; Max-Age=0{}",
+        realm.name,
+        locale_cookie_suffix(secure)
+    ))
+    .ok()
+}
+
+/// Attach [`LOCALE_COOKIE`] when `tag` is exactly a supported locale and
+/// internationalization is on. Any other tag leaves the response alone.
+pub(crate) async fn with_chosen_locale_cookie(
+    state: &HekatekeyState,
+    response: Response,
+    tag: Option<&str>,
+) -> Response {
+    let Some(picked) = selected_kc_locale(tag) else {
+        return response;
+    };
+    let Ok(settings) = state.global_settings().await else {
+        return response;
+    };
+    let Some(cookie) = locale_cookie(settings.auth.secure_cookies, picked.tag()) else {
+        return response;
+    };
+    crate::oauth::interaction::with_cookies(response, vec![cookie])
+}
+
+/// Keycloak's `kc_locale` on a link. The page locale when this realm has
+/// internationalization on and `value` is exactly one supported locale the
+/// pages are written in. A native route, a switched-off realm, `pt` when
+/// the supported tag is `pt-BR`, and any other value are ignored.
+pub fn selected_kc_locale(value: Option<&str>) -> Option<Locale> {
+    let value = value.filter(|value| !value.is_empty())?;
+    let realm = crate::keycloak::current()?;
+    if !realm.languages.enabled {
+        return None;
+    }
+    if !realm.languages.supported.iter().any(|tag| tag == value) {
+        return None;
+    }
+    let locale = Locale::parse_exact(value)?;
+    offered_locales().contains(&locale).then_some(locale)
 }
 
 /// The language of a page for a browser that asks for none it comes in.
