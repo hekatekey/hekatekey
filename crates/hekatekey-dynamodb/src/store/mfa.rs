@@ -34,7 +34,7 @@ pub(super) fn mfa_key(user_id: Uuid) -> Key {
 /// The unused backup codes, in one item apart from the secret: disabling
 /// TOTP deletes both in one transaction. At most 255 hashes of about 100
 /// bytes.
-fn codes_key(user_id: Uuid) -> Key {
+pub(super) fn codes_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "MFACODES")
 }
 

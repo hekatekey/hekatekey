@@ -1,6 +1,8 @@
 //! OAuth clients. The client is one item; its secret is another, so that no
 //! read of the client can return it. The client says whether it has one.
 
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
@@ -16,16 +18,18 @@ use uuid::Uuid;
 use super::agent::agent_key;
 use super::authorization_services;
 use super::keycloak::delete_client_service_account;
+use super::oidc::origin_key;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
-    from_json, get_array, in_live_org, lost_race, now, org_key, org_pk, query_org, time_key,
-    to_json, MAX_RACES,
+    from_json, get_array, in_live_org, lost_race, now, opt_from_json, org_key, org_pk, query_org,
+    time_key, to_json, MAX_RACES,
 };
 use crate::item::Item;
 use crate::key::{hashed, Key};
 use crate::schema::Index;
 use crate::table::{Range, Table};
-use crate::tx::{backoff, Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, MAX_ACTIONS};
+use crate::unique::Unique;
 use crate::TxError;
 
 store! {
@@ -104,28 +108,37 @@ fn no_client(client_id: &str) -> Error {
 }
 
 /// `attribute` still has the value that was read.
-fn unchanged(attribute: &str, value: Option<impl crate::item::IntoAttribute>) -> Expr {
+fn unchanged(
+    attribute: &str,
+    placeholder: &str,
+    value: Option<impl crate::item::IntoAttribute>,
+) -> Expr {
     match value {
-        Some(value) => {
-            Expr::new(format!("attribute_exists(pk) AND {attribute} = :read")).value(":read", value)
-        }
+        Some(value) => Expr::new(format!(
+            "attribute_exists(pk) AND {attribute} = {placeholder}"
+        ))
+        .value(placeholder, value),
         None => Expr::new(format!(
             "attribute_exists(pk) AND attribute_not_exists({attribute})"
         )),
     }
 }
 
-/// Delete a client, its credentials and its agent, in one transaction; with
-/// `unused_since`, only if it was last used before. `false` when there is
-/// none to delete.
+/// Delete a client, its credentials, its policy & CORS origin pointers, its
+/// Keycloak clientId alias, and its agent; with `unused_since`, only if it
+/// was last used before. `false` when there is none to delete.
 pub(crate) async fn delete_client(
     table: &Table,
     client_id: &str,
     unused_since: Option<DateTime<Utc>>,
 ) -> Result<bool, Error> {
     for attempt in 0..MAX_RACES {
-        let keys = [client_key(client_id), agent_pointer_key(client_id)];
-        let [client, agent] = get_array(table, keys).await?;
+        let keys = [
+            client_key(client_id),
+            agent_pointer_key(client_id),
+            policy_key(client_id),
+        ];
+        let [client, agent, policy] = get_array(table, keys).await?;
         let Some(client) = client else {
             return Ok(false);
         };
@@ -134,12 +147,25 @@ pub(crate) async fn delete_client(
                 return Ok(false);
             }
         }
+        let origin_keys: Vec<Key> = match &policy {
+            Some(item) => opt_from_json::<Vec<String>>(item, "web_origins")?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| o.to_lowercase())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|o| origin_key(&o, client_id))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut tx = Tx::new();
         authorization_services::delete_with_client(table, client_id, &mut tx).await?;
         // Whatever else is deleted here was read before; if it changed since,
         // one of these conditions fails.
         let token = client.opt_str("registration_token_hash")?;
-        let mut same = unchanged("registration_token_hash", token);
+        let kc_name = client.opt_str("keycloak_client_id")?;
+        let mut same = unchanged("registration_token_hash", ":read_token", token)
+            .and_expr(unchanged("keycloak_client_id", ":read_kc_name", kc_name));
         if unused_since.is_some() {
             same = match client.opt_time("last_used_at")? {
                 Some(at) => same.and("last_used_at = :used").value(":used", at),
@@ -151,8 +177,18 @@ pub(crate) async fn delete_client(
         delete_client_service_account(table, &mut tx, org_id, client_id).await?;
         tx.delete(table, org_client_key(org_id, client_id), None);
         tx.delete(table, secret_key(client_id), None);
+        tx.delete(table, policy_key(client_id), None);
         if let Some(token) = token {
             tx.delete(table, registration_key(token), None);
+        }
+        if let Some(kc_id) = kc_name.filter(|name| *name != client_id) {
+            let org_str = org_id.to_string();
+            let kc_val = [org_str.as_str(), kc_id];
+            Unique {
+                kind: "KC_CLIENT_NAME",
+                value: &kc_val,
+            }
+            .release(table, &mut tx, client_id);
         }
         match &agent {
             Some(pointer) => {
@@ -164,8 +200,17 @@ pub(crate) async fn delete_client(
                 tx.check(table, agent_pointer_key(client_id), Expr::absent());
             }
         }
+        let in_tx = origin_keys.len().min(MAX_ACTIONS.saturating_sub(tx.len()));
+        for key in &origin_keys[..in_tx] {
+            tx.delete(table, key.clone(), None);
+        }
         match table.commit(tx).await {
-            Ok(()) => return Ok(true),
+            Ok(()) => {
+                if in_tx < origin_keys.len() {
+                    table.delete_many(&origin_keys[in_tx..]).await?;
+                }
+                return Ok(true);
+            }
             Err(TxError::Condition(_)) => backoff(attempt).await,
             Err(e) => return Err(e.unexpected("delete OAuth client")),
         }
@@ -441,7 +486,7 @@ impl OAuthClientStore for DynamoOAuthClientStore {
             }
             let mut tx = Tx::new();
             let update = Expr::new("SET registration_token_hash = :new").value(":new", token_hash);
-            let same = unchanged("registration_token_hash", old);
+            let same = unchanged("registration_token_hash", ":read", old);
             let current = tx.update(&self.table, client_key(client_id), update, Some(same));
             let new = registration_item(client_id, token_hash);
             tx.put(&self.table, new, Some(Expr::absent()));
