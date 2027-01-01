@@ -83,16 +83,18 @@ impl X509UserFailure {
 }
 
 /// RFC 8176 AMR values for an X.509 client certificate authentication (with
-/// optional second factor).
+/// optional second factor). Never emits `"pwd"`.
 pub(crate) fn amr_for_x509(second_factor: Option<&str>) -> Vec<String> {
     let mut amr = vec!["x509".to_string(), "hwk".to_string()];
-    if let Some(second) = second_factor {
-        if !amr.iter().any(|m| m == second) {
-            amr.push(second.to_string());
-        }
-        if !amr.iter().any(|m| m == "mfa") {
+    match second_factor {
+        Some("totp" | "otp" | "email_otp" | "sms_otp" | "whatsapp_otp" | "telegram_otp") => {
+            amr.push("otp".to_string());
             amr.push("mfa".to_string());
         }
+        Some(_) => {
+            amr.push("mfa".to_string());
+        }
+        None => {}
     }
     amr
 }
@@ -289,12 +291,40 @@ pub(crate) async fn record_success(
     verified: &VerifiedX509User,
     client_id: Option<&str>,
 ) {
+    let meta = crate::oauth::interaction::X509AuditMeta {
+        cert_thumbprint: verified.cert_thumbprint.clone(),
+        subject_dn: verified.subject_dn.clone(),
+        issuer_dn: verified.issuer_dn.clone(),
+        serial_hex: verified.serial_hex.clone(),
+    };
+    record_success_meta(
+        state,
+        client_ctx,
+        org_id,
+        verified.user.user_id,
+        &meta,
+        client_id,
+    )
+    .await;
+}
+
+/// Record a successful X.509 user certificate authentication from stored
+/// certificate metadata once the full login (including any second factor) has
+/// completed.
+pub(crate) async fn record_success_meta(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    org_id: Uuid,
+    user_id: Uuid,
+    x509: &crate::oauth::interaction::X509AuditMeta,
+    client_id: Option<&str>,
+) {
     let mut meta = json!({
         "method": "x509",
-        "x5t#S256": verified.cert_thumbprint,
-        "subject": verified.subject_dn,
-        "issuer": verified.issuer_dn,
-        "serial": verified.serial_hex,
+        "x5t#S256": x509.cert_thumbprint,
+        "subject": x509.subject_dn,
+        "issuer": x509.issuer_dn,
+        "serial": x509.serial_hex,
     });
     if let Some(cid) = client_id {
         meta["clientId"] = json!(cid);
@@ -304,7 +334,7 @@ pub(crate) async fn record_success(
         client_ctx
             .event(AuditEventType::LoginSucceeded)
             .org(org_id)
-            .actor_user(verified.user.user_id)
+            .actor_user(user_id)
             .metadata(meta),
     )
     .await;
@@ -435,5 +465,25 @@ fn attribute_matches(doc: &Value, attr_name: &str, expected: &str) -> bool {
             .iter()
             .any(|item| item.as_str().is_some_and(|s| s == expected)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amr_for_x509_never_forges_pwd() {
+        let single = amr_for_x509(None);
+        assert_eq!(single, vec!["x509", "hwk"]);
+        assert!(!single.iter().any(|m| m == "pwd"));
+
+        let with_webauthn = amr_for_x509(Some("webauthn"));
+        assert_eq!(with_webauthn, vec!["x509", "hwk", "mfa"]);
+        assert!(!with_webauthn.iter().any(|m| m == "pwd"));
+
+        let with_totp = amr_for_x509(Some("totp"));
+        assert_eq!(with_totp, vec!["x509", "hwk", "otp", "mfa"]);
+        assert!(!with_totp.iter().any(|m| m == "pwd"));
     }
 }

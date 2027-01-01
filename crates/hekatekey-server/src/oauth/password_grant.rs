@@ -73,7 +73,10 @@ pub(crate) async fn password_grant(
             .map_err(failed)?;
     if let Some(x509) = x509_flow {
         let password_empty = request.password.as_deref().is_none_or(str::is_empty);
-        if x509.required || (authenticated.certificate.is_some() && password_empty) {
+        if x509.required
+            || !x509.password_allowed
+            || (authenticated.certificate.is_some() && password_empty)
+        {
             return x509_direct_grant(
                 state,
                 client_ctx,

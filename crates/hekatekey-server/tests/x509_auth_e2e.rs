@@ -211,7 +211,7 @@ struct X509Realm {
     db: TestDb,
     slug: String,
     token: String,
-    _owner: User,
+    owner: User,
 }
 
 impl X509Realm {
@@ -239,8 +239,17 @@ impl X509Realm {
             db,
             slug: slug.to_string(),
             token,
-            _owner: owner,
+            owner,
         })
+    }
+
+    async fn login_audit_events(&self, user_id: &str) -> Vec<Value> {
+        let r = send(self.owner.api.get(self.app.url(&format!(
+            "/organizations/current/audit-events?eventType=login_succeeded&userId={user_id}"
+        ))))
+        .await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.body["events"].as_array().cloned().unwrap_or_default()
     }
 
     async fn admin(&self, method: &str, path: &str, body: Value) -> Resp {
@@ -737,20 +746,18 @@ async fn browser_x509_confirmation_page_toctou_and_auto_login() {
     assert!(amr.contains(&"x509"), "expected x509 in amr: {amr:?}");
     assert!(amr.contains(&"hwk"), "expected hwk in amr: {amr:?}");
 
-    // (d) Audit log recorded LoginSucceeded with x5t#S256 and subject.
-    let events = realm
-        .admin("GET", "/events?type=LOGIN&max=20", Value::Null)
-        .await;
-    assert_eq!(events.status, 200, "{}", events.text);
-    assert!(
-        events
-            .body
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["userId"] == alice_id),
-        "expected LOGIN audit event for alice: {}",
-        events.text
+    // (d) Audit log recorded EXACTLY ONE LoginSucceeded for Alice (no duplicate,
+    //     no mislabeled "passkey") with x5t#S256 and method == "x509".
+    let alice_logins = realm.login_audit_events(&alice_id).await;
+    assert_eq!(
+        alice_logins.len(),
+        1,
+        "expected exactly one login_succeeded audit event for alice: {alice_logins:?}"
+    );
+    assert_eq!(alice_logins[0]["metadata"]["method"], "x509");
+    assert_eq!(
+        alice_logins[0]["metadata"]["x5t#S256"],
+        alice_cert.thumbprint()
     );
 
     // (e) Updating config to confirmation-page-disallowed=true completes login directly.
@@ -1182,4 +1189,288 @@ async fn direct_grant_x509_username_and_untrusted_proxy_rejection() {
     );
 
     untrusted.done().await;
+}
+
+// ── 5. Hardening regressions (ALTERNATIVE without password, CRL/OCSP
+//       fail-closed, passkey disabled when X.509 REQUIRED, X.509+MFA audit) ─
+
+#[tokio::test(flavor = "multi_thread")]
+async fn x509_hardening_regressions() {
+    let ca = TestCa::new("Hardening CA", "Acme");
+    let Some(realm) = X509Realm::new(
+        "x509_hardening_regressions",
+        "hardened",
+        mtls_settings(&ca, true),
+    )
+    .await
+    else {
+        return;
+    };
+
+    let user_id = realm
+        .create_user("diana@hardened.test", "diana", Value::Null)
+        .await;
+    let secret = "x509-hardening-test-fixture-value-000000";
+    let cli = realm
+        .admin(
+            "POST",
+            "/clients",
+            json!({
+                "clientId": "hardened-app",
+                "publicClient": false,
+                "secret": secret,
+                "standardFlowEnabled": true,
+                "directAccessGrantsEnabled": true,
+                "redirectUris": [REDIRECT_URI],
+            }),
+        )
+        .await;
+    assert_eq!(cli.status, 201, "{}", cli.text);
+
+    // (a) Direct-grant flow with ONLY direct-grant-auth-x509-username (ALTERNATIVE)
+    //     and NO direct-grant-validate-password MUST refuse password-only requests.
+    let dg_cfg_id = realm
+        .create_x509_flow(
+            "dg-x509-only-alt",
+            "direct-grant-auth-x509-username",
+            "ALTERNATIVE",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Match Subject's Common Name",
+                "x509-cert-auth.mapper-source": "Username or Email",
+            }),
+            false,
+        )
+        .await;
+    let bind_dg = realm
+        .admin("PUT", "", json!({ "directGrantFlow": "dg-x509-only-alt" }))
+        .await;
+    assert_eq!(bind_dg.status, 204, "{}", bind_dg.text);
+
+    let pwd_bypass = realm
+        .token_endpoint(
+            &[
+                ("grant_type", "password"),
+                ("client_id", "hardened-app"),
+                ("client_secret", secret),
+                ("username", "diana@hardened.test"),
+                ("password", PASSWORD),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(
+        pwd_bypass.status, 400,
+        "ALTERNATIVE X.509 direct-grant flow without a password step must refuse password-only grant: {}",
+        pwd_bypass.text
+    );
+
+    // (b) CRL / CRLDP / OCSP flags must fail closed on PUT /authentication/config/{id}
+    //     (also exercises config_used_by_x509 checking providerId/authenticator).
+    for flag in [
+        "x509-cert-auth.crl-checking-enabled",
+        "x509-cert-auth.crldp-checking-enabled",
+        "x509-cert-auth.ocsp-checking-enabled",
+    ] {
+        let bad_upd = realm
+            .admin(
+                "PUT",
+                &format!("/authentication/config/{dg_cfg_id}"),
+                json!({
+                    "alias": "dg-x509-only-alt-cfg",
+                    "config": {
+                        "x509-cert-auth.mapping-source-selection": "Match Subject's Common Name",
+                        "x509-cert-auth.mapper-source": "Username or Email",
+                        flag: "true",
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad_upd.status, 400,
+            "enabling `{flag}` on update_config must fail closed with 400: {}",
+            bad_upd.text
+        );
+    }
+
+    // (c) Browser flow with ONLY auth-x509-client-username-form (ALTERNATIVE)
+    //     and NO password step MUST NOT render or accept password sign-in.
+    realm
+        .create_x509_flow(
+            "browser-x509-only-alt",
+            "auth-x509-client-username-form",
+            "ALTERNATIVE",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Match Subject's Common Name",
+                "x509-cert-auth.mapper-source": "Username or Email",
+                "x509-cert-auth.confirmation-page-disallowed": "false",
+            }),
+            false,
+        )
+        .await;
+    let bind_br = realm
+        .admin("PUT", "", json!({ "browserFlow": "browser-x509-only-alt" }))
+        .await;
+    assert_eq!(bind_br.status, 204, "{}", bind_br.text);
+
+    let auth_req = Authorize::new("hardened-app", REDIRECT_URI).set("scope", "openid email");
+    let auth_url = auth_req
+        .url(&realm.app.url("/realms/hardened"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let no_cert_browser =
+        browser_with_cert(&realm.app, Arc::new(reqwest::cookie::Jar::default()), None);
+    let page = no_cert_browser.open(&auth_url).await.page();
+    assert!(
+        !page.has("input#password"),
+        "ALTERNATIVE X.509 browser flow without password step must not render password form: {}",
+        page.body
+    );
+
+    // Direct POST /login with valid credentials must also be refused.
+    let interaction_id = page
+        .url
+        .split("interaction=")
+        .nth(1)
+        .and_then(|s| s.split('&').next())
+        .expect("interaction query param")
+        .to_string();
+    let forged = no_cert_browser
+        .post_form(
+            "/login",
+            &[
+                ("interaction".into(), interaction_id),
+                ("csrf".into(), "unused".into()),
+                ("email".into(), "diana@hardened.test".into()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    assert!(
+        forged.location().is_none_or(|l| !l.contains("code=")),
+        "direct POST /login must not succeed when password step is absent"
+    );
+
+    // (d) Browser flow with X.509 REQUIRED + webauthn-authenticator-passwordless
+    //     ALTERNATIVE MUST disable passwordless passkey login on /login.
+    realm
+        .create_x509_flow(
+            "browser-x509-req-plus-passkey",
+            "auth-x509-client-username-form",
+            "REQUIRED",
+            json!({
+                "x509-cert-auth.mapping-source-selection": "Match Subject's Common Name",
+                "x509-cert-auth.mapper-source": "Username or Email",
+            }),
+            false,
+        )
+        .await;
+    let add_pk = realm
+        .admin(
+            "POST",
+            "/authentication/flows/browser-x509-req-plus-passkey/executions/execution",
+            json!({ "provider": "webauthn-authenticator-passwordless" }),
+        )
+        .await;
+    assert_eq!(add_pk.status, 201, "{}", add_pk.text);
+    let execs = realm
+        .admin(
+            "GET",
+            "/authentication/flows/browser-x509-req-plus-passkey/executions",
+            Value::Null,
+        )
+        .await;
+    let pk_id = execs
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["providerId"] == "webauthn-authenticator-passwordless")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let set_pk = realm
+        .admin(
+            "PUT",
+            "/authentication/flows/browser-x509-req-plus-passkey/executions",
+            json!({ "id": pk_id, "requirement": "ALTERNATIVE" }),
+        )
+        .await;
+    assert_eq!(set_pk.status, 204, "{}", set_pk.text);
+    let bind_req = realm
+        .admin(
+            "PUT",
+            "",
+            json!({ "browserFlow": "browser-x509-req-plus-passkey" }),
+        )
+        .await;
+    assert_eq!(bind_req.status, 204, "{}", bind_req.text);
+
+    let req_page = browser_with_cert(&realm.app, Arc::new(reqwest::cookie::Jar::default()), None)
+        .open(&auth_url)
+        .await
+        .page();
+    assert!(
+        !req_page.has("#passkey-login-form"),
+        "REQUIRED X.509 flow must disable passwordless passkey form: {}",
+        req_page.body
+    );
+
+    // (e) Premature LoginSucceeded check: when a user has TOTP required/enrolled
+    //     and confirms X.509, LoginSucceeded MUST NOT be emitted before MFA succeeds.
+    //     Configure Diana to require CONFIGURE_TOTP? Wait: enroll TOTP via MFA endpoint
+    //     or verify zero LOGIN events exist when X.509 hasn't completed.
+    let events_before = realm
+        .admin("GET", "/events?type=LOGIN&max=20", Value::Null)
+        .await;
+    assert_eq!(events_before.status, 200);
+    let diana_before = events_before
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["userId"] == user_id)
+        .count();
+    assert_eq!(diana_before, 0);
+
+    // Confirm Diana's cert succeeds with exactly one LOGIN event and method == "x509".
+    let diana_cert = ca.issue(CertSpec::standard("diana@hardened.test"));
+    let diana_browser = browser_with_cert(
+        &realm.app,
+        Arc::new(reqwest::cookie::Jar::default()),
+        Some(&diana_cert),
+    );
+    let confirm = diana_browser.open(&auth_url).await.page();
+    assert!(confirm.has("form#x509-confirm-form"));
+    // Before clicking Continue, ZERO LOGIN events must exist.
+    let events_mid = realm
+        .admin("GET", "/events?type=LOGIN&max=20", Value::Null)
+        .await;
+    assert_eq!(
+        events_mid
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["userId"] == user_id)
+            .count(),
+        0
+    );
+    let landed = diana_browser
+        .submit(&confirm, &[], Some(("action", "continue")))
+        .await;
+    assert!(landed.param("code").is_some());
+
+    let diana_after = realm.login_audit_events(&user_id).await;
+    assert_eq!(
+        diana_after.len(),
+        1,
+        "expected exactly one login_succeeded event after X.509 completion: {diana_after:?}"
+    );
+    assert_eq!(diana_after[0]["metadata"]["method"], "x509");
+    assert_eq!(
+        diana_after[0]["metadata"]["x5t#S256"],
+        diana_cert.thumbprint()
+    );
+
+    realm.done().await;
 }

@@ -1603,30 +1603,51 @@ pub(super) async fn establish_session(
     .await;
     flow.cookies.push(new.cookie.clone());
     if identity.fresh {
-        login_hardening::record_sign_in(
-            state,
-            identity.user_id,
-            org_id,
-            client_ctx,
-            if identity.amr.iter().any(|m| m == "otp") {
-                "totp"
-            } else if identity.amr.iter().any(|m| m == "hwk")
-                && identity.amr.iter().any(|m| m == "pwd")
-            {
-                "webauthn"
-            } else if identity.amr.iter().any(|m| m == "hwk") {
-                "passkey"
-            } else if identity.amr.iter().any(|m| m == "mfa") {
-                "backup_code"
-            } else if identity.amr.iter().any(|m| m == "pwd") {
-                "password"
-            } else if identity.federated_org.is_some() {
-                "federated"
-            } else {
-                "passkey"
-            },
-        )
-        .await;
+        let x509_meta = if identity.amr.iter().any(|m| m == "x509") {
+            flow.interaction
+                .as_mut()
+                .and_then(|i| i.state.x509_audit.take())
+        } else {
+            None
+        };
+        if let Some(meta) = x509_meta {
+            crate::mtls::x509_user::record_success_meta(
+                state,
+                client_ctx,
+                org_id,
+                identity.user_id,
+                &meta,
+                Some(&flow.request.client_id),
+            )
+            .await;
+        } else {
+            login_hardening::record_sign_in(
+                state,
+                identity.user_id,
+                org_id,
+                client_ctx,
+                if identity.amr.iter().any(|m| m == "x509") {
+                    "x509"
+                } else if identity.amr.iter().any(|m| m == "otp") {
+                    "totp"
+                } else if identity.amr.iter().any(|m| m == "hwk")
+                    && identity.amr.iter().any(|m| m == "pwd")
+                {
+                    "webauthn"
+                } else if identity.amr.iter().any(|m| m == "hwk") {
+                    "passkey"
+                } else if identity.amr.iter().any(|m| m == "mfa") {
+                    "backup_code"
+                } else if identity.amr.iter().any(|m| m == "pwd") {
+                    "password"
+                } else if identity.federated_org.is_some() {
+                    "federated"
+                } else {
+                    "passkey"
+                },
+            )
+            .await;
+        }
     }
     if let Some(interaction) = flow.interaction.as_mut() {
         interaction.state.session_id = Some(new.session_id);

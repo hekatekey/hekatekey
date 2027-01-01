@@ -1927,9 +1927,13 @@ fn config_used_by_x509(flows: &[Value], config_id: &str) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|execs| {
                 execs.iter().any(|e| {
+                    let provider = e
+                        .get("authenticator")
+                        .or_else(|| e.get("providerId"))
+                        .and_then(Value::as_str);
                     config_id_of(e) == Some(config_id)
                         && matches!(
-                            e.get("authenticator").and_then(Value::as_str),
+                            provider,
                             Some(
                                 "auth-x509-client-username-form"
                                     | "direct-grant-auth-x509-username"
@@ -2244,6 +2248,11 @@ impl Default for BrowserLoginMethods {
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedX509Flow {
     pub required: bool,
+    /// Whether the same flow also contains an active password authenticator
+    /// (`auth-username-password-form` / `auth-password-form` for browser, or
+    /// `direct-grant-validate-password` for direct grant) that may serve as an
+    /// alternative when `required` is `false`.
+    pub password_allowed: bool,
     pub config: hekatekey_identity::mtls::X509UserAuthConfig,
 }
 
@@ -2330,8 +2339,21 @@ async fn resolve_x509_flow(
     };
     let configs = stored_configs(&document);
     let config = resolve_x509_config_for_exec(&configs, exec)?;
+    let password_allowed = !exec.mandatory_chain
+        && executions.iter().any(|e| {
+            let is_password = if provider_id == "direct-grant-auth-x509-username" {
+                e.provider == "direct-grant-validate-password"
+            } else {
+                matches!(
+                    e.provider.as_str(),
+                    "auth-username-password-form" | "auth-password-form"
+                )
+            };
+            is_password && matches!(e.requirement.as_str(), "REQUIRED" | "ALTERNATIVE")
+        });
     Ok(Some(ResolvedX509Flow {
         required: exec.mandatory_chain,
+        password_allowed,
         config,
     }))
 }
@@ -2365,28 +2387,44 @@ pub(crate) async fn browser_login_methods(
         return Ok(BrowserLoginMethods::default());
     }
     let find_exec = |name: &str| executions.iter().find(|e| e.provider == name);
-    let passkey_passwordless = match find_exec("webauthn-authenticator-passwordless") {
-        Some(exec) if exec.mandatory_chain => PasskeyPasswordlessMode::Required,
-        Some(exec) if matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE") => {
-            PasskeyPasswordlessMode::Alternative
-        }
-        _ => PasskeyPasswordlessMode::Disabled,
-    };
     let x509_exec = find_exec("auth-x509-client-username-form");
     let x509_required = x509_exec.is_some_and(|exec| exec.mandatory_chain);
     let x509_enabled = x509_exec
         .is_some_and(|exec| matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE"));
+    // When X.509 certificate auth is REQUIRED, passwordless passkey login must
+    // also be disabled so callers cannot bypass the mandatory certificate check.
+    let passkey_passwordless = if x509_required {
+        PasskeyPasswordlessMode::Disabled
+    } else {
+        match find_exec("webauthn-authenticator-passwordless") {
+            Some(exec) if exec.mandatory_chain => PasskeyPasswordlessMode::Required,
+            Some(exec) if matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE") => {
+                PasskeyPasswordlessMode::Alternative
+            }
+            _ => PasskeyPasswordlessMode::Disabled,
+        }
+    };
     let password_disabled =
         find_exec("auth-username-password-form").is_some_and(|exec| exec.requirement == "DISABLED");
-    // When passwordless WebAuthn or X.509 certificate auth is REQUIRED,
-    // password-only sign-in must not be accepted.
+    let has_active_password = executions.iter().any(|exec| {
+        matches!(
+            exec.provider.as_str(),
+            "auth-username-password-form" | "auth-password-form"
+        ) && matches!(exec.requirement.as_str(), "REQUIRED" | "ALTERNATIVE")
+    });
+    // When X.509 is REQUIRED or passkey-passwordless is REQUIRED, password-only
+    // sign-in is never accepted. When X.509 is enabled as ALTERNATIVE, password
+    // sign-in is only enabled if an active password step is ALSO present in the
+    // bound flow.
     let password_enabled = if x509_required {
         false
+    } else if x509_enabled {
+        has_active_password && passkey_passwordless != PasskeyPasswordlessMode::Required
     } else {
         match passkey_passwordless {
             PasskeyPasswordlessMode::Required => false,
             PasskeyPasswordlessMode::Alternative => !password_disabled,
-            PasskeyPasswordlessMode::Disabled => !(x509_enabled && password_disabled),
+            PasskeyPasswordlessMode::Disabled => true,
         }
     };
     let identifier_first = password_enabled

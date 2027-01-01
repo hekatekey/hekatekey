@@ -179,6 +179,17 @@ impl SealedTokenEnvelope {
     }
 }
 
+/// Verified X.509 certificate metadata carried across an interaction so the
+/// single `LoginSucceeded` audit event emitted at session establishment
+/// includes certificate thumbprint, subject, issuer, and serial number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X509AuditMeta {
+    pub cert_thumbprint: String,
+    pub subject_dn: String,
+    pub issuer_dn: String,
+    pub serial_hex: String,
+}
+
 /// A verified X.509 client certificate authentication awaiting user confirmation
 /// on the `login-x509-info` page (`auth-x509-client-username-form`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +221,10 @@ pub struct InteractionState {
     pub pending_broker: Option<PendingBrokerLogin>,
     #[serde(default)]
     pub pending_x509: Option<PendingX509Confirm>,
+    /// Certificate metadata from an X.509 primary authentication, consumed
+    /// once when the session is established.
+    #[serde(default)]
+    pub x509_audit: Option<X509AuditMeta>,
     /// The organization the user picked on the picker.
     #[serde(default)]
     pub organization_id: Option<Uuid>,
@@ -280,6 +295,7 @@ impl InteractionState {
             pending_second_factor: None,
             pending_broker: None,
             pending_x509: None,
+            x509_audit: None,
             signs_in_again: false,
             must_change_password: false,
             organization_id: None,

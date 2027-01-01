@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use super::authorize::{self, InteractionQuery, OrganizationChoice, Step};
 use super::interaction::{
-    self, Authenticated, Interaction, PendingSecondFactor, PendingX509Confirm,
+    self, Authenticated, Interaction, PendingSecondFactor, PendingX509Confirm, X509AuditMeta,
 };
 use super::params::Params;
 use crate::auth::evidence::Evidence;
@@ -583,6 +583,12 @@ async fn complete_x509_sign_in(
     verified: crate::mtls::x509_user::VerifiedX509User,
 ) -> Result<Outcome, ApiError> {
     interaction.state.forget_sign_in();
+    interaction.state.x509_audit = Some(X509AuditMeta {
+        cert_thumbprint: verified.cert_thumbprint.clone(),
+        subject_dn: verified.subject_dn.clone(),
+        issuer_dn: verified.issuer_dn.clone(),
+        serial_hex: verified.serial_hex.clone(),
+    });
     let user_id = verified.user.user_id;
     let totp = state
         .hardening
@@ -642,14 +648,7 @@ async fn complete_x509_sign_in(
             primary_otp_channel: None,
         });
     }
-    crate::mtls::x509_user::record_success(
-        state,
-        client_ctx,
-        org_id,
-        &verified,
-        Some(&client.client_id),
-    )
-    .await;
+    let _ = client;
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
 }
@@ -2767,11 +2766,16 @@ async fn webauthn_second_factor(
             .metadata(json!({ "method": "webauthn" })),
     )
     .await;
+    let base_amr = match pending.primary_amr.as_deref() {
+        Some("otp") => hekatekey_identity::oidc::amr_for_otp_with_second_factor("webauthn"),
+        Some("x509") => crate::mtls::x509_user::amr_for_x509(Some("webauthn")),
+        _ => amr_for(Some("webauthn")),
+    };
     interaction.state.pending_second_factor = None;
     interaction.state.authenticated = Some(Authenticated {
         user_id: pending.user_id,
         auth_time: Utc::now(),
-        amr: signed_in_by(amr_for(Some("webauthn")), pending.federated_org),
+        amr: signed_in_by(base_amr, pending.federated_org),
         federated_org: pending.federated_org,
         evidence: pending.evidence,
         primary_otp_channel: None,

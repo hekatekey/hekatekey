@@ -65,12 +65,30 @@ pub fn compile_bounded_regex(pattern: &str) -> Result<Regex, String> {
         .map_err(|e| format!("invalid regular expression: {e}"))
 }
 
+/// Compile a bounded, linear-time regular expression anchored to match the
+/// entire input string (`^(?:<pattern>)$`), equivalent to Java's
+/// `Pattern.matcher(input).matches()`.
+pub fn compile_bounded_full_regex(pattern: &str) -> Result<Regex, String> {
+    compile_bounded_regex(pattern)?;
+    let anchored = format!("^(?:{pattern})$");
+    RegexBuilder::new(&anchored)
+        .size_limit(MAX_REGEX_BYTES)
+        .dfa_size_limit(MAX_REGEX_BYTES)
+        .build()
+        .map_err(|e| format!("invalid regular expression: {e}"))
+}
+
 /// Whether `regex` matches the entire `input` string (equivalent to Java's
-/// `Pattern.matcher(input).matches()`, preventing unanchored substring bypasses).
+/// `Pattern.matcher(input).matches()`, preventing unanchored substring bypasses
+/// and handling ungrouped top-level alternations such as `CN=a|CN=ab`).
 pub fn matches_full_regex(regex: &Regex, input: &str) -> bool {
-    regex
-        .find(input)
-        .is_some_and(|m| m.start() == 0 && m.end() == input.len())
+    compile_bounded_full_regex(regex.as_str())
+        .map(|anchored| anchored.is_match(input))
+        .unwrap_or_else(|_| {
+            regex
+                .find(input)
+                .is_some_and(|m| m.start() == 0 && m.end() == input.len())
+        })
 }
 
 // ── client-x509 OAuth client policy ──────────────────────────────────────
@@ -94,7 +112,7 @@ impl ClientX509Policy {
             return Err("x509.subjectdn must not be empty".to_string());
         }
         if self.allow_regex {
-            compile_bounded_regex(subj)?;
+            compile_bounded_full_regex(subj)?;
         } else {
             let dn = DistinguishedName::parse(subj)
                 .map_err(|e| format!("tls_client_auth_subject_dn: {e}"))?;
@@ -128,11 +146,11 @@ impl ClientX509Policy {
             }
         }
         if self.allow_regex {
-            let Ok(re) = compile_bounded_regex(self.subject_dn.trim()) else {
+            let Ok(re) = compile_bounded_full_regex(self.subject_dn.trim()) else {
                 return false;
             };
             let subject_str = certificate.subject().to_string();
-            matches_full_regex(&re, &subject_str)
+            re.is_match(&subject_str)
         } else {
             let Ok(expected_subject) = DistinguishedName::parse(self.subject_dn.trim()) else {
                 return false;
@@ -449,6 +467,24 @@ impl X509UserAuthConfig {
                 other => return Err(format!("unsupported X.509 user mapper `{other}`")),
             },
         };
+
+        // Fail closed when revocation checking is requested: CRL, CRLDP, and
+        // OCSP revocation checks are not yet implemented, so enabling them must
+        // never silently accept potentially revoked certificates.
+        for key in [
+            "x509-cert-auth.crl-checking-enabled",
+            "crl-checking-enabled",
+            "x509-cert-auth.crldp-checking-enabled",
+            "crldp-checking-enabled",
+            "x509-cert-auth.ocsp-checking-enabled",
+            "ocsp-checking-enabled",
+        ] {
+            if cfg_bool(map, key, false) {
+                return Err(format!(
+                    "`{key}` is enabled, but CRL/OCSP certificate revocation checking is not supported"
+                ));
+            }
+        }
 
         let confirmation_page_disallowed =
             cfg_bool(map, "x509-cert-auth.confirmation-page-disallowed", false);
@@ -1040,5 +1076,35 @@ mod tests {
         };
         wrong_issuer.validate().unwrap();
         assert!(!wrong_issuer.matches(&cert));
+
+        // Ungrouped alternation must match the longer branch cleanly without
+        // prematurely matching the shorter prefix.
+        let alt = compile_bounded_regex("CN=a|CN=ab").unwrap();
+        assert!(matches_full_regex(&alt, "CN=a"));
+        assert!(matches_full_regex(&alt, "CN=ab"));
+        assert!(!matches_full_regex(&alt, "CN=abc"));
+        assert!(!matches_full_regex(&alt, "XCN=a"));
+
+        // CRL / CRLDP / OCSP revocation flags must fail closed.
+        for key in [
+            "x509-cert-auth.crl-checking-enabled",
+            "crl-checking-enabled",
+            "x509-cert-auth.crldp-checking-enabled",
+            "crldp-checking-enabled",
+            "x509-cert-auth.ocsp-checking-enabled",
+            "ocsp-checking-enabled",
+        ] {
+            let mut m = serde_json::Map::new();
+            m.insert(key.to_string(), json!("true"));
+            assert!(
+                X509UserAuthConfig::from_map(&m).is_err(),
+                "revocation flag `{key}=true` must fail closed"
+            );
+            m.insert(key.to_string(), json!("false"));
+            assert!(
+                X509UserAuthConfig::from_map(&m).is_ok(),
+                "revocation flag `{key}=false` should be accepted"
+            );
+        }
     }
 }
