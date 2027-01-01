@@ -29,7 +29,10 @@ hekatekey-storage-contract = { workspace = true }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 serde_json = { workspace = true }
-hekatekey-server = { workspace = true, features = ["test-support"] }
+# Path-only dev-dependency so Cargo strips it on `cargo publish`, breaking the
+# dev-dependency cycle with `hekatekey-server` (which optionally depends on
+# `hekatekey-postgres` under `test-support`).
+hekatekey-server = { path = "../hekatekey-server", features = ["test-support"] }
 axum = { workspace = true }
 reqwest = { workspace = true }
 rcgen = { workspace = true }

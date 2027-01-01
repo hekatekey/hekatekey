@@ -10,7 +10,6 @@ authors.workspace = true
 readme = "../../README.md"
 keywords = ["oauth2", "oidc", "firestore", "identity", "authentication"]
 categories = ["authentication", "database"]
-publish = false
 
 [dependencies]
 hekatekey-core = { workspace = true }

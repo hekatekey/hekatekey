@@ -10,8 +10,6 @@ authors.workspace = true
 readme = "../../README.md"
 keywords = ["oauth2", "oidc", "mongodb", "identity", "authentication"]
 categories = ["authentication", "database"]
-# Not published until every storage trait is implemented (#137).
-publish = false
 
 [dependencies]
 hekatekey-core = { workspace = true }
@@ -35,8 +33,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 hekatekey-storage-contract = { workspace = true }
-# Until every store exists: the ones the contract asks for besides.
-hekatekey-postgres = { workspace = true }
+# Path-only dev-dependency so Cargo strips it on `cargo publish`.
+hekatekey-postgres = { path = "../hekatekey-postgres" }
 sqlx = { workspace = true }
 
 [lints]

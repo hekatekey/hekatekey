@@ -1,0 +1,147 @@
+name: Publish Crates
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.9.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: publish-crates-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-crates:
+    name: Publish workspace crates to crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Validate release tag format
+        id: validate-tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.validate-tag.outputs.tag }}
+
+      - name: Verify tag matches workspace Cargo.toml version
+        env:
+          VERSION: ${{ steps.validate-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+
+          ver = sys.argv[1]
+          cargo = pathlib.Path("Cargo.toml").read_text()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo)
+          if not m or m.group(1) != ver:
+              sys.exit(
+                  f"Cargo.toml workspace version mismatch: expected {ver}, got {m.group(1) if m else None}"
+              )
+          print(f"Verified tag v{ver} matches Cargo.toml [workspace.package] version")
+          PY
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Authenticate to crates.io via Trusted Publishing (OIDC)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish workspace crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ steps.validate-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          USER_AGENT="hekatekey-release-ci (https://github.com/hekatekey/hekatekey)"
+
+          # Strict topological order for all 11 publishable workspace crates.
+          # `hekatekey-storage-contract` stays unpublished (`publish = false`).
+          CRATES=(
+            hekatekey-core
+            hekatekey-identity
+            hekatekey-postgres
+            hekatekey-dynamodb
+            hekatekey-mongodb
+            hekatekey-firestore
+            hekatekey-resource
+            hekatekey-server
+            hekatekey-mcp
+            hekatekey
+            hekatekey-lambda
+          )
+
+          is_published_api() {
+            local crate="$1"
+            local status
+            status=$(curl -sS --connect-timeout 10 --max-time 20 --retry 3 --retry-delay 2 \
+              -o /dev/null -w '%{http_code}' -A "${USER_AGENT}" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}") || status="000"
+            [[ "${status}" == "200" ]]
+          }
+
+          is_visible_in_sparse_index() {
+            local crate="$1"
+            local prefix="${crate:0:2}/${crate:2:2}"
+            local index_body
+            index_body=$(curl -fsSL --connect-timeout 10 --max-time 20 -A "${USER_AGENT}" \
+              "https://index.crates.io/${prefix}/${crate}") || return 1
+            grep -Fq "\"vers\":\"${VERSION}\"" <<< "${index_body}"
+          }
+
+          wait_for_index() {
+            local crate="$1"
+            local attempt
+            for attempt in $(seq 1 24); do
+              if is_published_api "${crate}" && is_visible_in_sparse_index "${crate}"; then
+                echo "Verified ${crate} ${VERSION} in crates.io API and sparse index (attempt ${attempt})"
+                return 0
+              fi
+              echo "Waiting for ${crate} ${VERSION} to propagate to crates.io index (attempt ${attempt}/24)..."
+              sleep 5
+            done
+            echo "Timed out waiting for ${crate} ${VERSION} to appear in crates.io index" >&2
+            return 1
+          }
+
+          for crate in "${CRATES[@]}"; do
+            if is_published_api "${crate}"; then
+              echo "Already published: ${crate} ${VERSION} — skipping"
+              continue
+            fi
+
+            echo "Publishing ${crate} ${VERSION}..."
+            cargo publish --locked -p "${crate}"
+
+            # Library crates must propagate to the sparse index before downstream
+            # workspace crates resolve them during `cargo publish`.
+            if [[ "${crate}" != "hekatekey" && "${crate}" != "hekatekey-lambda" ]]; then
+              wait_for_index "${crate}"
+            fi
+          done
