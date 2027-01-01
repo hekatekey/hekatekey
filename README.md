@@ -72,10 +72,13 @@
 
 ## Status
 
-HekateKey **`v0.8.0`** is tagged and published on
-[crates.io](https://crates.io/crates/hekatekey) (pre-1.0, adding Hexagonal OTP,
+HekateKey **`v0.8.0`** (pre-1.0) is tagged and published on
+[GitHub Releases](https://github.com/hekatekey/hekatekey/releases/tag/v0.8.0)
+and as the container image `ghcr.io/hekatekey/hekatekey:0.8.0`;
+[crates.io](https://crates.io/crates/hekatekey) still serves `0.2.1`.
+Version 0.8.0 adds Hexagonal OTP,
 `hekatekey mcp`, complete `realm-management` least-privilege roles, Keycloak
-passkey/security-key/recovery-code import, and Desktop Admin Console v2).
+passkey/security-key/recovery-code import, and Desktop Admin Console v2.
 Keycloak parity is tracked honestly,
 feature by feature, in
 [docs/keycloak-parity.md](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md):
@@ -312,10 +315,10 @@ Rust toolchain (or prebuilt release binaries from
 with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
 
 ```sh
-# Install from crates.io (installs the `hekatekey` binary):
-cargo install hekatekey
+# Install v0.8.0 from its Git tag (crates.io still serves 0.2.1):
+cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.8.0 hekatekey
 
-# Or build from source:
+# Or build from a checkout of this repository:
 cargo build --release -p hekatekey
 
 # Start local PostgreSQL + Mailpit (optional):
