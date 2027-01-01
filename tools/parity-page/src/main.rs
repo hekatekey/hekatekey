@@ -23,6 +23,7 @@ struct AreaSpec {
     id: &'static str,
     file: &'static str,
     short_name: &'static str,
+    chip_label: &'static str,
     title: &'static str,
 }
 
@@ -31,36 +32,42 @@ const CORE_AREAS: &[AreaSpec] = &[
         id: "oidc",
         file: "oidc.md",
         short_name: "OAuth 2.0, OIDC & Tokens",
+        chip_label: "OIDC",
         title: "OAuth 2.0, OpenID Connect, tokens and client policies",
     },
     AreaSpec {
         id: "admin-api",
         file: "admin-api.md",
         short_name: "Admin REST API & Import",
+        chip_label: "Admin API",
         title: "Admin REST API, representations and realm import",
     },
     AreaSpec {
         id: "authentication",
         file: "authentication.md",
         short_name: "Sign-in, Account & Locales",
+        chip_label: "Authentication",
         title: "Sign-in, account, credentials, pages and languages",
     },
     AreaSpec {
         id: "federation",
         file: "federation.md",
         short_name: "SAML, Brokering, LDAP & SCIM",
+        chip_label: "Federation",
         title: "SAML, identity brokering, LDAP, organizations and SCIM",
     },
     AreaSpec {
         id: "authorization",
         file: "authorization.md",
         short_name: "UMA 2.0, Roles & Sessions",
+        chip_label: "Authorization",
         title: "Authorization Services, admin permissions, workflows, events and sessions",
     },
     AreaSpec {
         id: "operations",
         file: "operations.md",
         short_name: "Ops, CLI, K8s & Console",
+        chip_label: "Operations",
         title: "Configuration, CLI, clustering, Kubernetes, console and extensions",
     },
 ];
@@ -70,24 +77,28 @@ const COMPLEMENTARY_AREAS: &[AreaSpec] = &[
         id: "console-web",
         file: "console-web.md",
         short_name: "Console Web",
+        chip_label: "Console Web",
         title: "Embedded web console (/console) — 29-row view inside Operations",
     },
     AreaSpec {
         id: "desktop",
         file: "desktop.md",
         short_name: "Desktop",
+        chip_label: "Desktop",
         title: "Cross-platform Electron administration client (hekatekey-desktop)",
     },
     AreaSpec {
         id: "mobile",
         file: "mobile.md",
         short_name: "Mobile",
+        chip_label: "Mobile",
         title: "Native iOS/iPadOS SwiftUI and Android Kotlin clients",
     },
     AreaSpec {
         id: "storage-backends",
         file: "storage-backends.md",
         short_name: "Storage Backends",
+        chip_label: "Storage Backends",
         title: "PostgreSQL, MongoDB, Google Cloud Firestore Native, and Amazon DynamoDB",
     },
 ];
@@ -129,6 +140,76 @@ const OFFICIAL_CLIENTS: &[(&str, &str, &str)] = &[
         "Official keycloak/keycloak provider: 22 apply, 0 drift plan, 22 destroy",
     ),
 ];
+
+/// Inline 24x24 Lucide-style stroke SVG markup for static HTML elements.
+fn svg_icon(name: &str, size: u8, extra_class: &str) -> String {
+    let body = match name {
+        // 10 Area icons
+        "oidc" => {
+            r#"<circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>"#
+        }
+        "admin-api" => {
+            r#"<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>"#
+        }
+        "authentication" => {
+            r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/>"#
+        }
+        "federation" => {
+            r#"<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>"#
+        }
+        "authorization" => {
+            r#"<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>"#
+        }
+        "operations" => {
+            r#"<rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>"#
+        }
+        "console-web" => {
+            r#"<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/>"#
+        }
+        "desktop" => {
+            r#"<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>"#
+        }
+        "mobile" => {
+            r#"<rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>"#
+        }
+        "storage-backends" => {
+            r#"<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>"#
+        }
+        // Status icons
+        "implemented" => r#"<circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/>"#,
+        "different" => {
+            r#"<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/>"#
+        }
+        "partial" => {
+            r#"<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>"#
+        }
+        "missing" => r#"<circle cx="12" cy="12" r="9"/>"#,
+        // UI controls
+        "search" => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
+        "filter" => r#"<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>"#,
+        "reset" => r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>"#,
+        "link" => {
+            r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
+        }
+        "check" => r#"<path d="M20 6 9 17l-5-5"/>"#,
+        "external" => {
+            r#"<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>"#
+        }
+        "x" => r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#,
+        "layers" => {
+            r#"<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>"#
+        }
+        _ => r#"<circle cx="12" cy="12" r="9"/>"#,
+    };
+    let cls = if extra_class.is_empty() {
+        "ico".to_string()
+    } else {
+        format!("ico {extra_class}")
+    };
+    format!(
+        r#"<svg class="{cls}" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{body}</svg>"#
+    )
+}
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 struct Counts {
@@ -185,6 +266,31 @@ impl Counts {
             }
         }
     }
+
+    fn pct(&self, part: usize) -> f64 {
+        if self.rows == 0 {
+            0.0
+        } else {
+            (part as f64) * 100.0 / (self.rows as f64)
+        }
+    }
+}
+
+fn render_progress_bar(counts: &Counts, tall: bool) -> String {
+    let cls = if tall { "pbar pbar-lg" } else { "pbar pbar-sm" };
+    let p_impl = counts.pct(counts.implemented);
+    let p_diff = counts.pct(counts.different);
+    let p_part = counts.pct(counts.partial);
+    let p_miss = counts.pct(counts.missing);
+    format!(
+        "<div class=\"{cls}\" role=\"img\" aria-label=\"{} implemented, {} different by design, {} partial, {} missing\">\
+         <span class=\"pseg pseg-impl\" style=\"width:{p_impl:.2}%\"></span>\
+         <span class=\"pseg pseg-diff\" style=\"width:{p_diff:.2}%\"></span>\
+         <span class=\"pseg pseg-part\" style=\"width:{p_part:.2}%\"></span>\
+         <span class=\"pseg pseg-miss\" style=\"width:{p_miss:.2}%\"></span>\
+         </div>",
+        counts.implemented, counts.different, counts.partial, counts.missing
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +304,7 @@ struct AreaMeta {
     id: String,
     file: String,
     short_name: String,
+    chip_label: String,
     title: String,
     core: bool,
     counts: Counts,
@@ -539,11 +646,7 @@ fn parse_desktop(parity_dir: &Path) -> Result<(Vec<ParityRow>, Counts, Vec<Basel
                         item: clean_md_inline(&cells[0]),
                         evidence: clean_md_inline(&cells[1]),
                     });
-                } else if headers.len() >= 3
-                    && headers[0] == "surface"
-                    && headers[1] == "status"
-                    && cells.len() >= 3
-                {
+                } else if headers.len() >= 3 && headers[0] == "surface" && headers[1] == "status" {
                     let raw_status = cells[1].trim_matches('`').trim();
                     let low = raw_status.to_ascii_lowercase();
                     let status = if low == "implemented" || low.starts_with("implemented ") {
@@ -736,6 +839,7 @@ fn build_dataset(root: &Path) -> Result<Dataset, String> {
             id: spec.id.to_string(),
             file: spec.file.to_string(),
             short_name: spec.short_name.to_string(),
+            chip_label: spec.chip_label.to_string(),
             title: spec.title.to_string(),
             core: true,
             counts: c,
@@ -758,6 +862,7 @@ fn build_dataset(root: &Path) -> Result<Dataset, String> {
             id: spec.id.to_string(),
             file: spec.file.to_string(),
             short_name: spec.short_name.to_string(),
+            chip_label: spec.chip_label.to_string(),
             title: spec.title.to_string(),
             core: false,
             counts,
@@ -839,7 +944,7 @@ fn format_thousands(n: usize) -> String {
 }
 
 fn serialize_dataset_json(ds: &Dataset) -> String {
-    let mut out = String::with_capacity(900_000);
+    let mut out = String::with_capacity(920_000);
     let t = &ds.core_totals;
     let _ = write!(
         out,
@@ -864,10 +969,11 @@ fn serialize_dataset_json(ds: &Dataset) -> String {
         let c = &a.counts;
         let _ = write!(
             out,
-            "{{\"id\":{},\"file\":{},\"shortName\":{},\"title\":{},\"core\":{},\"rows\":{},\"implemented\":{},\"different\":{},\"partial\":{},\"missing\":{},\"p0\":{},\"p1\":{},\"p2\":{},\"githubUrl\":{},\"rawUrl\":{}",
+            "{{\"id\":{},\"file\":{},\"shortName\":{},\"chipLabel\":{},\"title\":{},\"core\":{},\"rows\":{},\"implemented\":{},\"different\":{},\"partial\":{},\"missing\":{},\"p0\":{},\"p1\":{},\"p2\":{},\"githubUrl\":{},\"rawUrl\":{}",
             json_escape(&a.id),
             json_escape(&a.file),
             json_escape(&a.short_name),
+            json_escape(&a.chip_label),
             json_escape(&a.title),
             a.core,
             c.rows,
@@ -929,7 +1035,7 @@ fn serialize_dataset_json(ds: &Dataset) -> String {
 
 fn render_js(ds: &Dataset) -> String {
     let payload = serialize_dataset_json(ds);
-    let mut js = String::with_capacity(payload.len() + 16_384);
+    let mut js = String::with_capacity(payload.len() + 24_576);
     js.push_str(
         "// Generated by tools/parity-page from docs/keycloak-parity.md and docs/keycloak-parity/*.md.\n\
 // Do not edit by hand; run `cargo run --quiet --manifest-path tools/parity-page/Cargo.toml --` to regenerate.\n\
@@ -939,8 +1045,10 @@ fn render_js(ds: &Dataset) -> String {
     );
     js.push_str(&payload);
     js.push_str(
-        r#";
+        r##";
   global.HEKATEKEY_PARITY = DATA;
+
+  var SVG_NS = 'http://www.w3.org/2000/svg';
 
   var STATUS_LABEL = Object.assign(Object.create(null), {
     implemented: 'Implemented',
@@ -951,6 +1059,112 @@ fn render_js(ds: &Dataset) -> String {
 
   var AREA_BY_ID = Object.create(null);
   DATA.areas.forEach(function (a) { AREA_BY_ID[a.id] = a; });
+
+  // Safe DOM SVG icon primitives (createElementNS only).
+  var ICON_SHAPES = Object.assign(Object.create(null), {
+    oidc: [
+      ['circle', { cx: '7.5', cy: '15.5', r: '4.5' }],
+      ['path', { d: 'm21 2-9.6 9.6' }],
+      ['path', { d: 'm15.5 7.5 3 3L22 7l-3-3' }]
+    ],
+    'admin-api': [
+      ['line', { x1: '4', y1: '21', x2: '4', y2: '14' }],
+      ['line', { x1: '4', y1: '10', x2: '4', y2: '3' }],
+      ['line', { x1: '12', y1: '21', x2: '12', y2: '12' }],
+      ['line', { x1: '12', y1: '8', x2: '12', y2: '3' }],
+      ['line', { x1: '20', y1: '21', x2: '20', y2: '16' }],
+      ['line', { x1: '20', y1: '12', x2: '20', y2: '3' }],
+      ['line', { x1: '2', y1: '14', x2: '6', y2: '14' }],
+      ['line', { x1: '10', y1: '8', x2: '14', y2: '8' }],
+      ['line', { x1: '18', y1: '16', x2: '22', y2: '16' }]
+    ],
+    authentication: [
+      ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10' }],
+      ['path', { d: 'm9 12 2 2 4-4' }]
+    ],
+    federation: [
+      ['circle', { cx: '12', cy: '12', r: '10' }],
+      ['path', { d: 'M2 12h20' }],
+      ['path', { d: 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z' }]
+    ],
+    authorization: [
+      ['rect', { x: '3', y: '11', width: '18', height: '11', rx: '2', ry: '2' }],
+      ['path', { d: 'M7 11V7a5 5 0 0 1 10 0v4' }]
+    ],
+    operations: [
+      ['rect', { x: '2', y: '2', width: '20', height: '8', rx: '2', ry: '2' }],
+      ['rect', { x: '2', y: '14', width: '20', height: '8', rx: '2', ry: '2' }],
+      ['line', { x1: '6', y1: '6', x2: '6.01', y2: '6' }],
+      ['line', { x1: '6', y1: '18', x2: '6.01', y2: '18' }]
+    ],
+    'console-web': [
+      ['rect', { x: '3', y: '3', width: '18', height: '18', rx: '2' }],
+      ['line', { x1: '3', y1: '9', x2: '21', y2: '9' }],
+      ['line', { x1: '9', y1: '21', x2: '9', y2: '9' }]
+    ],
+    desktop: [
+      ['rect', { x: '2', y: '3', width: '20', height: '14', rx: '2' }],
+      ['line', { x1: '8', y1: '21', x2: '16', y2: '21' }],
+      ['line', { x1: '12', y1: '17', x2: '12', y2: '21' }]
+    ],
+    mobile: [
+      ['rect', { x: '5', y: '2', width: '14', height: '20', rx: '2', ry: '2' }],
+      ['line', { x1: '12', y1: '18', x2: '12.01', y2: '18' }]
+    ],
+    'storage-backends': [
+      ['ellipse', { cx: '12', cy: '5', rx: '9', ry: '3' }],
+      ['path', { d: 'M21 12c0 1.66-4 3-9 3s-9-1.34-9-3' }],
+      ['path', { d: 'M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5' }]
+    ],
+    implemented: [
+      ['circle', { cx: '12', cy: '12', r: '9' }],
+      ['path', { d: 'm9 12 2 2 4-4' }]
+    ],
+    different: [
+      ['path', { d: 'M8 3 4 7l4 4' }],
+      ['path', { d: 'M4 7h16' }],
+      ['path', { d: 'm16 21 4-4-4-4' }],
+      ['path', { d: 'M20 17H4' }]
+    ],
+    partial: [
+      ['circle', { cx: '12', cy: '12', r: '9' }],
+      ['path', { d: 'M12 3a9 9 0 0 1 0 18z', fill: 'currentColor' }]
+    ],
+    missing: [
+      ['circle', { cx: '12', cy: '12', r: '9' }]
+    ],
+    external: [
+      ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }],
+      ['polyline', { points: '15 3 21 3 21 9' }],
+      ['line', { x1: '10', y1: '14', x2: '21', y2: '3' }]
+    ]
+  });
+
+  function makeSvgIcon(name, size) {
+    var sz = String(size || 14);
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'ico');
+    svg.setAttribute('width', sz);
+    svg.setAttribute('height', sz);
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.9');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    var shapes = ICON_SHAPES[name] || ICON_SHAPES.missing;
+    for (var i = 0; i < shapes.length; i++) {
+      var el = document.createElementNS(SVG_NS, shapes[i][0]);
+      var attrs = shapes[i][1];
+      var keys = Object.keys(attrs);
+      for (var k = 0; k < keys.length; k++) {
+        el.setAttribute(keys[k], attrs[keys[k]]);
+      }
+      svg.appendChild(el);
+    }
+    return svg;
+  }
 
   function clearEl(el) {
     while (el.firstChild) el.removeChild(el.firstChild);
@@ -972,20 +1186,28 @@ fn render_js(ds: &Dataset) -> String {
     }
   }
 
-  function makeBadge(cls, text) {
+  function makeBadge(cls, text, iconName) {
     var span = document.createElement('span');
     span.className = 'badge ' + cls;
-    span.textContent = text;
+    if (iconName) span.appendChild(makeSvgIcon(iconName, 12));
+    var lbl = document.createElement('span');
+    lbl.textContent = text;
+    span.appendChild(lbl);
     return span;
   }
 
   function init() {
     var areaSelect = document.getElementById('areaSelect');
-    var areaTabs = document.getElementById('areaTabs');
+    var areaTabsCore = document.getElementById('areaTabsCore');
+    var areaTabsSurfaces = document.getElementById('areaTabsSurfaces');
     var statusPills = document.getElementById('statusPills');
     var priPills = document.getElementById('priPills');
+    var effortPills = document.getElementById('effortPills');
     var searchInput = document.getElementById('paritySearch');
+    var searchClearBtn = document.getElementById('searchClearBtn');
     var clearBtn = document.getElementById('clearFiltersBtn');
+    var copyLinkBtn = document.getElementById('copyLinkBtn');
+    var copyLinkLabel = document.getElementById('copyLinkLabel');
     var matchCountEl = document.getElementById('matchCount');
     var activeNoteEl = document.getElementById('activeAreaNote');
     var tbody = document.getElementById('matrixBody');
@@ -1001,6 +1223,7 @@ fn render_js(ds: &Dataset) -> String {
       area: 'all-core',
       status: 'all',
       pri: 'all',
+      effort: 'all',
       q: ''
     };
 
@@ -1013,6 +1236,8 @@ fn render_js(ds: &Dataset) -> String {
         if (s && /^(all|implemented|different|partial|missing|open)$/.test(s)) state.status = s;
         var p = params.get('pri');
         if (p && /^(all|P0|P1|P2)$/i.test(p)) state.pri = p === 'all' ? 'all' : p.toUpperCase();
+        var ef = params.get('effort');
+        if (ef && /^(all|S|M|L|XL)$/i.test(ef)) state.effort = ef === 'all' ? 'all' : ef.toUpperCase();
         var q = params.get('q');
         if (q) state.q = q;
       } catch (_) {}
@@ -1022,7 +1247,7 @@ fn render_js(ds: &Dataset) -> String {
       }
     }
 
-    function writeUrlState() {
+    function buildUrl() {
       try {
         var params = new URLSearchParams(global.location.search);
         if (state.area && state.area !== 'all-core') params.set('area', state.area);
@@ -1031,19 +1256,127 @@ fn render_js(ds: &Dataset) -> String {
         else params.delete('status');
         if (state.pri && state.pri !== 'all') params.set('pri', state.pri);
         else params.delete('pri');
+        if (state.effort && state.effort !== 'all') params.set('effort', state.effort);
+        else params.delete('effort');
         if (state.q) params.set('q', state.q);
         else params.delete('q');
         var qs = params.toString();
-        var next = global.location.pathname + (qs ? '?' + qs : '');
-        global.history.replaceState(null, '', next);
+        return global.location.pathname + (qs ? '?' + qs : '');
+      } catch (_) {
+        return global.location.pathname;
+      }
+    }
+
+    function writeUrlState() {
+      try {
+        global.history.replaceState(null, '', buildUrl());
       } catch (_) {}
+    }
+
+    function matchesArea(row) {
+      if (state.area === 'all-core') return !!row.core;
+      if (state.area === 'all') return true;
+      return row.area === state.area;
+    }
+
+    function matchesStatus(row, statusFilter) {
+      if (statusFilter === 'all') return true;
+      if (statusFilter === 'open') return row.status === 'partial' || row.status === 'missing';
+      return row.status === statusFilter;
+    }
+
+    function matchesPri(row, priFilter) {
+      if (priFilter === 'all') return true;
+      return row.pri === priFilter;
+    }
+
+    function matchesEffort(row, effortFilter) {
+      if (effortFilter === 'all') return true;
+      return row.effort === effortFilter;
+    }
+
+    function matchesQuery(row, queryLower) {
+      if (!queryLower) return true;
+      var hay = (
+        row.area + ' ' +
+        row.section + ' ' +
+        row.feature + ' ' +
+        row.details + ' ' +
+        row.kc + ' ' +
+        row.hk + ' ' +
+        row.scope
+      ).toLowerCase();
+      return hay.indexOf(queryLower) !== -1;
+    }
+
+    function updateDynamicPillCounts(qLower) {
+      var stCounts = Object.assign(Object.create(null), {
+        all: 0, implemented: 0, different: 0, partial: 0, missing: 0, open: 0
+      });
+      var priCounts = Object.assign(Object.create(null), { all: 0, P0: 0, P1: 0, P2: 0 });
+      var effCounts = Object.assign(Object.create(null), { all: 0, S: 0, M: 0, L: 0, XL: 0 });
+
+      for (var i = 0; i < DATA.rows.length; i++) {
+        var r = DATA.rows[i];
+        if (!matchesArea(r) || !matchesQuery(r, qLower)) continue;
+
+        if (matchesPri(r, state.pri) && matchesEffort(r, state.effort)) {
+          stCounts.all += 1;
+          if (stCounts[r.status] !== undefined) stCounts[r.status] += 1;
+          if (r.status === 'partial' || r.status === 'missing') stCounts.open += 1;
+        }
+        if (matchesStatus(r, state.status) && matchesEffort(r, state.effort)) {
+          priCounts.all += 1;
+          if (priCounts[r.pri] !== undefined) priCounts[r.pri] += 1;
+        }
+        if (matchesStatus(r, state.status) && matchesPri(r, state.pri)) {
+          effCounts.all += 1;
+          if (effCounts[r.effort] !== undefined) effCounts[r.effort] += 1;
+        }
+      }
+
+      if (statusPills) {
+        var sBtns = statusPills.querySelectorAll('[data-status]');
+        for (var j = 0; j < sBtns.length; j++) {
+          var key = sBtns[j].getAttribute('data-status');
+          var cntEl = sBtns[j].querySelector('.pill-cnt');
+          if (cntEl && stCounts[key] !== undefined) {
+            cntEl.textContent = stCounts[key].toLocaleString();
+          }
+        }
+      }
+      if (priPills) {
+        var pBtns = priPills.querySelectorAll('[data-pri]');
+        for (var k = 0; k < pBtns.length; k++) {
+          var pKey = pBtns[k].getAttribute('data-pri');
+          var pCntEl = pBtns[k].querySelector('.pill-cnt');
+          if (pCntEl && priCounts[pKey] !== undefined) {
+            pCntEl.textContent = pKey === 'P0' && priCounts.P0 === 0 ? '0 ✓' : priCounts[pKey].toLocaleString();
+          }
+        }
+      }
+      if (effortPills) {
+        var eBtns = effortPills.querySelectorAll('[data-effort]');
+        for (var m = 0; m < eBtns.length; m++) {
+          var eKey = eBtns[m].getAttribute('data-effort');
+          var eCntEl = eBtns[m].querySelector('.pill-cnt');
+          if (eCntEl && effCounts[eKey] !== undefined) {
+            eCntEl.textContent = effCounts[eKey].toLocaleString();
+          }
+        }
+      }
     }
 
     function syncControls() {
       if (areaSelect) areaSelect.value = state.area;
       if (searchInput && searchInput.value !== state.q) searchInput.value = state.q;
-      if (areaTabs) {
-        var tabs = areaTabs.querySelectorAll('[data-area]');
+      if (searchClearBtn) searchClearBtn.hidden = !state.q;
+
+      var allAreaContainers = [areaTabsCore, areaTabsSurfaces];
+      for (var c = 0; c < allAreaContainers.length; c++) {
+        var box = allAreaContainers[c];
+        if (!box) continue;
+        var tabs = box.querySelectorAll('[data-area]');
         for (var i = 0; i < tabs.length; i++) {
           tabs[i].setAttribute('aria-pressed', String(tabs[i].getAttribute('data-area') === state.area));
         }
@@ -1058,6 +1391,12 @@ fn render_js(ds: &Dataset) -> String {
         var pp = priPills.querySelectorAll('[data-pri]');
         for (var k = 0; k < pp.length; k++) {
           pp[k].setAttribute('aria-pressed', String(pp[k].getAttribute('data-pri') === state.pri));
+        }
+      }
+      if (effortPills) {
+        var ep = effortPills.querySelectorAll('[data-effort]');
+        for (var m = 0; m < ep.length; m++) {
+          ep[m].setAttribute('aria-pressed', String(ep[m].getAttribute('data-effort') === state.effort));
         }
       }
       for (var r = 0; r < summaryRows.length; r++) {
@@ -1076,23 +1415,36 @@ fn render_js(ds: &Dataset) -> String {
       }
       activeNoteEl.hidden = false;
 
-      var title = document.createElement('strong');
-      title.textContent = meta.title + ' ';
-      activeNoteEl.appendChild(title);
-
-      var scopeText = meta.core
-        ? '(Core matrix · ' + meta.rows + ' rows · ' + meta.p0 + ' Open P0)'
-        : meta.id === 'console-web'
-          ? '(29-row surface view inside Operations · not double-counted in Core total)'
-          : '(Complementary surface · tracked independently of the 1,119 Core rows)';
-      activeNoteEl.appendChild(document.createTextNode(scopeText + ' · '));
+      var head = document.createElement('div');
+      head.className = 'area-note-head';
+      var titleWrap = document.createElement('span');
+      titleWrap.className = 'area-note-title';
+      titleWrap.appendChild(makeSvgIcon(meta.id, 16));
+      var strong = document.createElement('strong');
+      strong.textContent = meta.title;
+      titleWrap.appendChild(strong);
+      head.appendChild(titleWrap);
 
       var link = document.createElement('a');
+      link.className = 'area-note-link';
       link.href = meta.githubUrl;
       link.target = '_blank';
       link.rel = 'noopener';
-      link.textContent = 'View raw ' + meta.file + ' on GitHub ↗';
-      activeNoteEl.appendChild(link);
+      var linkText = document.createElement('span');
+      linkText.textContent = 'Raw ' + meta.file;
+      link.appendChild(linkText);
+      link.appendChild(makeSvgIcon('external', 13));
+      head.appendChild(link);
+      activeNoteEl.appendChild(head);
+
+      var scopeP = document.createElement('div');
+      scopeP.className = 'area-note-meta';
+      scopeP.textContent = meta.core
+        ? 'Core matrix · ' + meta.rows + ' rows · ' + meta.implemented + ' implemented · ' + meta.different + ' different · ' + meta.partial + ' partial · ' + meta.missing + ' missing · ' + meta.p0 + ' Open P0'
+        : meta.id === 'console-web'
+          ? '29-row surface view inside Operations · not double-counted in Core total · 0 Open P0'
+          : 'Complementary surface · ' + meta.rows + ' tracked rows · tracked independently of the 1,119 Core rows';
+      activeNoteEl.appendChild(scopeP);
 
       if (meta.note) {
         var p = document.createElement('p');
@@ -1116,44 +1468,26 @@ fn render_js(ds: &Dataset) -> String {
       }
     }
 
-    function rowMatches(row, queryLower) {
-      if (state.area === 'all-core') {
-        if (!row.core) return false;
-      } else if (state.area !== 'all') {
-        if (row.area !== state.area) return false;
-      }
-      if (state.status === 'open') {
-        if (row.status !== 'partial' && row.status !== 'missing') return false;
-      } else if (state.status !== 'all') {
-        if (row.status !== state.status) return false;
-      }
-      if (state.pri !== 'all') {
-        if (row.pri !== state.pri) return false;
-      }
-      if (queryLower) {
-        var hay = (
-          row.area + ' ' +
-          row.section + ' ' +
-          row.feature + ' ' +
-          row.details + ' ' +
-          row.kc + ' ' +
-          row.hk + ' ' +
-          row.scope
-        ).toLowerCase();
-        if (hay.indexOf(queryLower) === -1) return false;
-      }
-      return true;
-    }
-
     function render() {
       syncControls();
       renderAreaNote();
       writeUrlState();
 
       var qLower = state.q.trim().toLowerCase();
+      updateDynamicPillCounts(qLower);
+
       var matched = [];
       for (var i = 0; i < DATA.rows.length; i++) {
-        if (rowMatches(DATA.rows[i], qLower)) matched.push(DATA.rows[i]);
+        var row = DATA.rows[i];
+        if (
+          matchesArea(row) &&
+          matchesStatus(row, state.status) &&
+          matchesPri(row, state.pri) &&
+          matchesEffort(row, state.effort) &&
+          matchesQuery(row, qLower)
+        ) {
+          matched.push(row);
+        }
       }
 
       if (matchCountEl) {
@@ -1176,22 +1510,28 @@ fn render_js(ds: &Dataset) -> String {
         var tdStatus = document.createElement('td');
         tdStatus.className = 'col-status';
         tdStatus.setAttribute('data-label', 'Status');
-        tdStatus.appendChild(makeBadge('status-' + r.status, STATUS_LABEL[r.status] || r.status));
+        var badgeWrap = document.createElement('div');
+        badgeWrap.className = 'badge-stack';
+        badgeWrap.appendChild(makeBadge('status-' + r.status, STATUS_LABEL[r.status] || r.status, r.status));
         if (r.pri && r.pri !== '—') {
-          tdStatus.appendChild(makeBadge('pri-' + r.pri.toLowerCase(), r.pri));
+          badgeWrap.appendChild(makeBadge('pri-' + r.pri.toLowerCase(), r.pri, null));
         }
         if (r.effort && r.effort !== '—') {
-          tdStatus.appendChild(makeBadge('effort-badge', r.effort));
+          badgeWrap.appendChild(makeBadge('effort-badge', r.effort, null));
         }
+        tdStatus.appendChild(badgeWrap);
         tr.appendChild(tdStatus);
 
         var tdArea = document.createElement('td');
         tdArea.className = 'col-area';
         tdArea.setAttribute('data-label', 'Area');
-        var areaSpan = document.createElement('span');
-        areaSpan.className = 'area-tag';
-        areaSpan.textContent = AREA_BY_ID[r.area] ? AREA_BY_ID[r.area].shortName : r.area;
-        tdArea.appendChild(areaSpan);
+        var areaTag = document.createElement('span');
+        areaTag.className = 'area-tag';
+        areaTag.appendChild(makeSvgIcon(r.area, 14));
+        var areaText = document.createElement('span');
+        areaText.textContent = AREA_BY_ID[r.area] ? AREA_BY_ID[r.area].chipLabel : r.area;
+        areaTag.appendChild(areaText);
+        tdArea.appendChild(areaTag);
         if (r.section) {
           var secEl = document.createElement('span');
           secEl.className = 'section-tag';
@@ -1262,14 +1602,15 @@ fn render_js(ds: &Dataset) -> String {
       });
     }
 
-    if (areaTabs) {
-      areaTabs.addEventListener('click', function (e) {
+    [areaTabsCore, areaTabsSurfaces].forEach(function (box) {
+      if (!box) return;
+      box.addEventListener('click', function (e) {
         var btn = e.target.closest ? e.target.closest('[data-area]') : null;
         if (!btn) return;
         state.area = btn.getAttribute('data-area');
         render();
       });
-    }
+    });
 
     if (statusPills) {
       statusPills.addEventListener('click', function (e) {
@@ -1289,14 +1630,47 @@ fn render_js(ds: &Dataset) -> String {
       });
     }
 
+    if (effortPills) {
+      effortPills.addEventListener('click', function (e) {
+        var btn = e.target.closest ? e.target.closest('[data-effort]') : null;
+        if (!btn) return;
+        state.effort = btn.getAttribute('data-effort');
+        render();
+      });
+    }
+
     if (searchInput) {
       var searchTimer = null;
       searchInput.addEventListener('input', function () {
+        if (searchClearBtn) searchClearBtn.hidden = !searchInput.value;
         if (searchTimer) clearTimeout(searchTimer);
         searchTimer = setTimeout(function () {
           state.q = searchInput.value;
           render();
-        }, 120);
+        }, 100);
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          var tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+          if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+            e.preventDefault();
+            searchInput.focus();
+          }
+        } else if (e.key === 'Escape' && document.activeElement === searchInput) {
+          if (state.q) {
+            state.q = '';
+            render();
+          }
+          searchInput.blur();
+        }
+      });
+    }
+
+    if (searchClearBtn) {
+      searchClearBtn.addEventListener('click', function () {
+        state.q = '';
+        render();
+        if (searchInput) searchInput.focus();
       });
     }
 
@@ -1305,8 +1679,30 @@ fn render_js(ds: &Dataset) -> String {
         state.area = 'all-core';
         state.status = 'all';
         state.pri = 'all';
+        state.effort = 'all';
         state.q = '';
         render();
+      });
+    }
+
+    if (copyLinkBtn) {
+      var copyTimer = null;
+      copyLinkBtn.addEventListener('click', function () {
+        var fullUrl = global.location.origin + buildUrl();
+        function showCopied() {
+          copyLinkBtn.classList.add('is-copied');
+          if (copyLinkLabel) copyLinkLabel.textContent = 'Copied';
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(function () {
+            copyLinkBtn.classList.remove('is-copied');
+            if (copyLinkLabel) copyLinkLabel.textContent = 'Copy link';
+          }, 1800);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(fullUrl).then(showCopied).catch(showCopied);
+        } else {
+          showCopied();
+        }
       });
     }
 
@@ -1369,7 +1765,7 @@ fn render_js(ds: &Dataset) -> String {
     init();
   }
 })(window);
-"#,
+"##,
     );
     js
 }
@@ -1377,19 +1773,29 @@ fn render_js(ds: &Dataset) -> String {
 fn render_html(ds: &Dataset) -> String {
     let t = &ds.core_totals;
     let rows_fmt = format_thousands(t.rows);
+    let hero_bar = render_progress_bar(t, true);
+    let pct_impl = format!("{:.1}%", t.pct(t.implemented));
+    let pct_diff = format!("{:.1}%", t.pct(t.different));
+    let pct_part = format!("{:.1}%", t.pct(t.partial));
+    let pct_miss = format!("{:.1}%", t.pct(t.missing));
 
     let mut summary_rows_str = String::new();
     for a in ds.areas.iter().filter(|a| a.core) {
         let c = &a.counts;
+        let bar = render_progress_bar(c, false);
+        let icon = svg_icon(&a.id, 17, "area-ico");
         let _ = writeln!(
             summary_rows_str,
             "          <tr class=\"summary-click\" tabindex=\"0\" role=\"button\" data-area-row=\"{}\">\n\
-            <td class=\"area-name-cell\"><strong>{}</strong><span class=\"area-desc\">{}</span></td>\n\
+            <td class=\"area-name-cell\">\n\
+              <div class=\"area-head-row\"><span class=\"area-ico-wrap\">{icon}</span><div><strong>{}</strong><span class=\"area-desc\">{}</span></div></div>\n\
+              {bar}\n\
+            </td>\n\
             <td class=\"num\">{}</td>\n\
             <td class=\"num num-ok\">{}</td>\n\
             <td class=\"num num-gold\">{}</td>\n\
-            <td class=\"num\">{}</td>\n\
-            <td class=\"num\">{}</td>\n\
+            <td class=\"num num-amber\">{}</td>\n\
+            <td class=\"num num-slate\">{}</td>\n\
             <td class=\"num num-p0\">{}</td>\n\
             <td class=\"num\">{}</td>\n\
             <td class=\"num\">{}</td>\n\
@@ -1416,11 +1822,15 @@ fn render_html(ds: &Dataset) -> String {
         } else {
             format!("{} tracked rows · 0 Open P0", a.counts.rows)
         };
+        let icon = svg_icon(&a.id, 17, "area-ico");
+        let bar = render_progress_bar(&a.counts, false);
+        let check_ico = svg_icon("implemented", 12, "");
         let _ = writeln!(
             comp_cards_str,
             "        <button type=\"button\" class=\"surface-card\" data-area-row=\"{}\">\n\
-          <div class=\"surface-top\"><span class=\"surface-title\">{}</span><span class=\"badge status-implemented\">0 Open P0</span></div>\n\
+          <div class=\"surface-top\"><span class=\"surface-head\"><span class=\"area-ico-wrap\">{icon}</span><span class=\"surface-title\">{}</span></span><span class=\"badge status-implemented\">{check_ico}<span>0 Open P0</span></span></div>\n\
           <p class=\"surface-desc\">{}</p>\n\
+          {bar}\n\
           <span class=\"surface-meta\">{} →</span>\n\
         </button>",
             html_escape(&a.id),
@@ -1432,11 +1842,12 @@ fn render_html(ds: &Dataset) -> String {
     let comp_cards_str = comp_cards_str.trim_end_matches('\n');
 
     let mut clients_str = String::new();
+    let sdk_check = svg_icon("implemented", 13, "");
     for (name, score, desc) in OFFICIAL_CLIENTS {
         let _ = writeln!(
             clients_str,
             "        <div class=\"client-card\">\n\
-          <div class=\"client-top\"><span class=\"client-name\">{}</span><span class=\"client-score\">{}</span></div>\n\
+          <div class=\"client-top\"><span class=\"client-name\">{}</span><span class=\"client-score\">{sdk_check}<span>{}</span></span></div>\n\
           <p class=\"client-desc\">{}</p>\n\
         </div>",
             html_escape(name),
@@ -1448,7 +1859,7 @@ fn render_html(ds: &Dataset) -> String {
 
     let mut area_options_str = format!(
         "              <option value=\"all-core\">All 6 Core Areas ({rows_fmt} rows)</option>\n\
-              <option value=\"all\">All 10 Domains (Core + Complementary)</option>\n"
+              <option value=\"all\">All 10 Domains (Core + Surfaces)</option>\n"
     );
     for a in &ds.areas {
         let group = if a.core { "Core" } else { "Surface" };
@@ -1463,30 +1874,59 @@ fn render_html(ds: &Dataset) -> String {
     }
     let area_options_str = area_options_str.trim_end_matches('\n');
 
-    let mut area_tabs_str = format!(
-        "          <button type=\"button\" class=\"pill\" data-area=\"all-core\" aria-pressed=\"true\">All Core ({rows_fmt})</button>\n"
+    let layers_ico = svg_icon("layers", 14, "");
+    let mut area_tabs_core_str = format!(
+        "          <button type=\"button\" class=\"pill pill-area\" data-area=\"all-core\" aria-pressed=\"true\">{layers_ico}<span>All Core</span><span class=\"pill-cnt\">{rows_fmt}</span></button>\n"
     );
-    for a in &ds.areas {
+    for a in ds.areas.iter().filter(|a| a.core) {
+        let ico = svg_icon(&a.id, 14, "");
         let _ = writeln!(
-            area_tabs_str,
-            "          <button type=\"button\" class=\"pill\" data-area=\"{}\" aria-pressed=\"false\">{} ({})</button>",
+            area_tabs_core_str,
+            "          <button type=\"button\" class=\"pill pill-area\" data-area=\"{}\" aria-pressed=\"false\">{ico}<span>{}</span><span class=\"pill-cnt\">{}</span></button>",
             html_escape(&a.id),
-            html_escape(&a.short_name),
+            html_escape(&a.chip_label),
             a.counts.rows
         );
     }
-    let area_tabs_str = area_tabs_str.trim_end_matches('\n');
+    let area_tabs_core_str = area_tabs_core_str.trim_end_matches('\n');
 
+    let mut area_tabs_surfaces_str = String::new();
+    for a in ds.areas.iter().filter(|a| !a.core) {
+        let ico = svg_icon(&a.id, 14, "");
+        let _ = writeln!(
+            area_tabs_surfaces_str,
+            "          <button type=\"button\" class=\"pill pill-area\" data-area=\"{}\" aria-pressed=\"false\">{ico}<span>{}</span><span class=\"pill-cnt\">{}</span></button>",
+            html_escape(&a.id),
+            html_escape(&a.chip_label),
+            a.counts.rows
+        );
+    }
+    let area_tabs_surfaces_str = area_tabs_surfaces_str.trim_end_matches('\n');
+
+    let ext_ico = svg_icon("external", 13, "");
     let mut raw_links_str = String::new();
     for a in &ds.areas {
         let _ = writeln!(
             raw_links_str,
-            "          <a class=\"raw-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\">{} ↗</a>",
+            "          <a class=\"raw-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\"><span>{}</span>{ext_ico}</a>",
             html_escape(&a.github_url),
             html_escape(&a.file)
         );
     }
     let raw_links_str = raw_links_str.trim_end_matches('\n');
+
+    let ico_search = svg_icon("search", 16, "search-ico");
+    let ico_x = svg_icon("x", 14, "");
+    let ico_filter = svg_icon("filter", 14, "");
+    let ico_reset = svg_icon("reset", 14, "");
+    let ico_link = svg_icon("link", 14, "");
+    let ico_impl = svg_icon("implemented", 13, "");
+    let ico_diff = svg_icon("different", 13, "");
+    let ico_part = svg_icon("partial", 13, "");
+    let ico_miss = svg_icon("missing", 13, "");
+    let ico_pqc = svg_icon("oidc", 18, "");
+    let ico_shield = svg_icon("authentication", 18, "");
+    let ico_server = svg_icon("operations", 18, "");
 
     format!(
         r##"<!DOCTYPE html>
@@ -1502,13 +1942,13 @@ fn render_html(ds: &Dataset) -> String {
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
 <meta property="og:title" content="HekateKey — Keycloak {kc_ver} Parity Matrix ({ver})">
-<meta property="og:description" content="0 Open P0 across all 10 domains, {rows_fmt} tracked Core features with source references, interactive search, and verified official Keycloak client SDK suites.">
+<meta property="og:description" content="0 Open P0 across all 10 domains, {rows_fmt} tracked Core features with source references, interactive implementation filters, and verified official Keycloak client SDK suites.">
 <meta property="og:url" content="https://hekatekey.dev/keycloak-parity.html">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
 <script src="site-state.js"></script>
 <style>
-html {{ overflow-x: clip; }}
+html {{ overflow-x: clip; scroll-behavior: smooth; }}
 @font-face {{ font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }}
 @font-face {{ font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }}
 @font-face {{ font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }}
@@ -1521,183 +1961,267 @@ html {{ overflow-x: clip; }}
 @font-face {{ font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/jetbrains-mono-600.woff2') format('woff2'); }}
 
 :root {{
-  --ty-bg: #f7f4ee; --ty-surface: #ffffff; --ty-surface-2: #f1ece2;
+  --ty-bg: #f7f4ee; --ty-surface: #ffffff; --ty-surface-2: #f1ece2; --ty-surface-3: #e8e1d4;
   --ty-ink: #1c1a17; --ty-ink-2: #4b463f; --ty-ink-3: #767067;
-  --ty-line: rgba(28, 26, 23, 0.12); --ty-line-strong: rgba(28, 26, 23, 0.24);
+  --ty-line: rgba(28, 26, 23, 0.11); --ty-line-strong: rgba(28, 26, 23, 0.22);
   --ty-brand: #1f3f8f; --ty-brand-soft: rgba(31, 63, 143, 0.10); --ty-on-brand: #ffffff;
   --ty-gold: #8c5e08; --ty-gold-soft: rgba(140, 94, 8, 0.12);
   --ty-ok: #155e38; --ty-ok-soft: rgba(21, 94, 56, 0.11);
+  --ty-amber: #b45309; --ty-amber-soft: rgba(180, 83, 9, 0.12);
+  --ty-slate: #5c574f; --ty-slate-soft: rgba(92, 87, 79, 0.12);
   --ty-err: #9c2b21; --ty-err-soft: rgba(156, 43, 33, 0.11);
+  --ty-shadow-sm: 0 1px 2px rgba(28, 26, 23, 0.05), 0 4px 14px rgba(28, 26, 23, 0.04);
+  --ty-shadow-md: 0 6px 24px rgba(28, 26, 23, 0.08);
   --ty-font-display: 'Space Grotesk', 'Inter', system-ui, sans-serif;
   --ty-font-sans: 'Inter', system-ui, sans-serif;
   --ty-font-mono: 'JetBrains Mono', ui-monospace, monospace;
 }}
 html[data-theme='dark'] {{
-  --ty-bg: #0d0d0f; --ty-surface: #15161a; --ty-surface-2: #1c1d22;
+  --ty-bg: #0d0d0f; --ty-surface: #15161a; --ty-surface-2: #1c1d22; --ty-surface-3: #25272e;
   --ty-ink: #f7f4ee; --ty-ink-2: #b9b3a8; --ty-ink-3: #8a857c;
-  --ty-line: rgba(247, 244, 238, 0.12); --ty-line-strong: rgba(247, 244, 238, 0.24);
-  --ty-brand: #9fb6ea; --ty-brand-soft: rgba(159, 182, 234, 0.14); --ty-on-brand: #0d0d0f;
-  --ty-gold: #d9a74e; --ty-gold-soft: rgba(217, 167, 78, 0.15);
+  --ty-line: rgba(247, 244, 238, 0.11); --ty-line-strong: rgba(247, 244, 238, 0.22);
+  --ty-brand: #9fb6ea; --ty-brand-soft: rgba(159, 182, 234, 0.15); --ty-on-brand: #0d0d0f;
+  --ty-gold: #d9a74e; --ty-gold-soft: rgba(217, 167, 78, 0.16);
   --ty-ok: #6dd39b; --ty-ok-soft: rgba(109, 211, 155, 0.14);
+  --ty-amber: #f0b35e; --ty-amber-soft: rgba(240, 179, 94, 0.15);
+  --ty-slate: #a09a90; --ty-slate-soft: rgba(160, 154, 144, 0.16);
   --ty-err: #f08b82; --ty-err-soft: rgba(240, 139, 130, 0.14);
+  --ty-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 18px rgba(0, 0, 0, 0.25);
+  --ty-shadow-md: 0 10px 30px rgba(0, 0, 0, 0.45);
 }}
 
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: var(--ty-bg); color: var(--ty-ink); font-family: var(--ty-font-sans); line-height: 1.58; overflow-x: clip; -webkit-font-smoothing: antialiased; }}
 a {{ color: var(--ty-brand); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
-code {{ font-family: var(--ty-font-mono); font-size: 0.88em; background: var(--ty-surface-2); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }}
+code {{ font-family: var(--ty-font-mono); font-size: 0.85em; background: var(--ty-surface-2); border: 1px solid var(--ty-line); padding: 1px 6px; border-radius: 5px; overflow-wrap: anywhere; }}
 button, select, input {{ font-family: inherit; }}
+button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible, [tabindex='0']:focus-visible {{
+  outline: 2px solid var(--ty-brand); outline-offset: 2px;
+}}
+.ico {{ flex: none; display: inline-block; vertical-align: middle; }}
 
-.container {{ width: min(1200px, calc(100% - 32px)); margin: 0 auto; }}
-.topbar {{ position: sticky; top: 0; z-index: 30; border-bottom: 1px solid var(--ty-line); background: color-mix(in srgb, var(--ty-bg) 92%, transparent); backdrop-filter: blur(12px); }}
+.container {{ width: min(1220px, calc(100% - 32px)); margin: 0 auto; }}
+.topbar {{ position: sticky; top: 0; z-index: 40; border-bottom: 1px solid var(--ty-line); background: color-mix(in srgb, var(--ty-bg) 90%, transparent); backdrop-filter: blur(14px); }}
 .topbar-inner {{ display: flex; align-items: center; justify-content: space-between; min-height: 64px; gap: 14px; }}
 .brand {{ display: inline-flex; align-items: center; gap: 10px; font-family: var(--ty-font-display); font-weight: 700; font-size: 18px; color: var(--ty-ink); text-decoration: none; flex: none; }}
 .brand:hover {{ text-decoration: none; }}
 .brand img {{ border-radius: 7px; }}
-.brand-ver {{ font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-gold); border: 1px solid var(--ty-line-strong); background: var(--ty-surface); padding: 2px 7px; border-radius: 999px; }}
+.brand-ver {{ font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-gold); border: 1px solid color-mix(in srgb, var(--ty-gold) 45%, var(--ty-line)); background: var(--ty-gold-soft); padding: 2px 8px; border-radius: 999px; }}
 .nav {{ display: flex; align-items: center; gap: 16px; font-size: 14px; font-weight: 600; }}
-.nav-links {{ display: flex; align-items: center; gap: 16px; }}
-.nav-links a {{ color: var(--ty-ink-2); white-space: nowrap; }}
+.nav-links {{ display: flex; align-items: center; gap: 18px; }}
+.nav-links a {{ color: var(--ty-ink-2); white-space: nowrap; transition: color 0.14s ease; }}
 .nav-links a:hover, .nav-links a.active {{ color: var(--ty-ink); text-decoration: none; }}
-.btn {{ display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 36px; padding: 0 13px; border-radius: 7px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; white-space: nowrap; }}
-.btn:hover {{ text-decoration: none; border-color: var(--ty-brand); }}
+.btn {{ display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 13px; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; white-space: nowrap; transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease; }}
+.btn:hover {{ text-decoration: none; border-color: var(--ty-brand); background: var(--ty-surface-2); }}
 .btn-primary {{ background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }}
-.mobile-menu-btn {{ display: none; width: 36px; height: 36px; padding: 0; border-radius: 7px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); align-items: center; justify-content: center; cursor: pointer; }}
+.btn-primary:hover {{ background: color-mix(in srgb, var(--ty-brand) 88%, #000); border-color: var(--ty-brand); color: var(--ty-on-brand); }}
+.btn.is-copied {{ border-color: var(--ty-ok); color: var(--ty-ok); background: var(--ty-ok-soft); }}
+.mobile-menu-btn {{ display: none; width: 36px; height: 36px; padding: 0; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); align-items: center; justify-content: center; cursor: pointer; }}
 .mobile-drawer {{ border-top: 1px solid var(--ty-line); background: var(--ty-surface); padding: 12px 16px 16px; }}
 .mobile-drawer[hidden] {{ display: none; }}
 .mobile-drawer a {{ display: block; padding: 9px 10px; border-radius: 7px; color: var(--ty-ink); font-weight: 600; font-size: 14.5px; }}
 .mobile-drawer a:hover {{ background: var(--ty-brand-soft); text-decoration: none; }}
 
-.hero {{ padding: 48px 0 36px; border-bottom: 1px solid var(--ty-line); }}
-.eyebrow {{ display: inline-block; font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ty-gold); margin-bottom: 10px; }}
-h1 {{ margin: 0 0 12px; font-family: var(--ty-font-display); font-size: clamp(30px, 4vw, 44px); line-height: 1.1; letter-spacing: -0.015em; text-wrap: balance; }}
-.lead {{ margin: 0; max-width: 760px; font-size: 16.5px; color: var(--ty-ink-2); }}
+.hero {{ padding: 48px 0 38px; border-bottom: 1px solid var(--ty-line); background: radial-gradient(900px 320px at 15% -10%, color-mix(in srgb, var(--ty-gold) 8%, transparent), transparent 65%); }}
+.eyebrow {{ display: inline-flex; align-items: center; gap: 7px; font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ty-gold); margin-bottom: 10px; }}
+h1 {{ margin: 0 0 12px; font-family: var(--ty-font-display); font-size: clamp(30px, 4vw, 46px); line-height: 1.08; letter-spacing: -0.02em; text-wrap: balance; }}
+.lead {{ margin: 0; max-width: 780px; font-size: 16.5px; color: var(--ty-ink-2); }}
 .hero-actions {{ display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }}
 
-.kpi-grid {{ display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-top: 28px; }}
-.kpi {{ border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); padding: 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }}
-.kpi.kpi-ok {{ border-color: color-mix(in srgb, var(--ty-ok) 45%, var(--ty-line)); background: color-mix(in srgb, var(--ty-ok-soft) 50%, var(--ty-surface)); }}
-.kpi-val {{ font-family: var(--ty-font-display); font-size: clamp(24px, 2.5vw, 30px); font-weight: 700; line-height: 1.1; }}
+.hero-summary-card {{ margin-top: 28px; border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); padding: 20px; display: flex; flex-direction: column; gap: 18px; }}
+.kpi-grid {{ display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }}
+.kpi {{ border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-bg); padding: 14px 15px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }}
+.kpi.kpi-ok {{ border-color: color-mix(in srgb, var(--ty-ok) 45%, var(--ty-line)); background: color-mix(in srgb, var(--ty-ok-soft) 55%, var(--ty-surface)); }}
+.kpi-val {{ font-family: var(--ty-font-display); font-size: clamp(22px, 2.3vw, 28px); font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }}
 .kpi.kpi-ok .kpi-val {{ color: var(--ty-ok); }}
-.kpi-gold .kpi-val {{ color: var(--ty-gold); }}
-.kpi-lbl {{ font-size: 12.5px; font-weight: 600; color: var(--ty-ink-2); }}
-.kpi-sub {{ font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); }}
+.kpi.kpi-gold .kpi-val {{ color: var(--ty-gold); }}
+.kpi.kpi-amber .kpi-val {{ color: var(--ty-amber); }}
+.kpi.kpi-slate .kpi-val {{ color: var(--ty-slate); }}
+.kpi-lbl {{ font-size: 12.2px; font-weight: 600; color: var(--ty-ink-2); }}
+.kpi-sub {{ font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); font-variant-numeric: tabular-nums; }}
 
-section {{ padding: 40px 0; border-bottom: 1px solid var(--ty-line); }}
-h2 {{ margin: 0 0 8px; font-family: var(--ty-font-display); font-size: clamp(22px, 2.4vw, 28px); line-height: 1.2; letter-spacing: -0.01em; }}
-.sub {{ margin: 0 0 22px; color: var(--ty-ink-2); max-width: 740px; font-size: 14.8px; }}
+.hero-progress {{ display: flex; flex-direction: column; gap: 10px; padding-top: 4px; border-top: 1px solid var(--ty-line); }}
+.hero-progress-hd {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12.5px; color: var(--ty-ink-2); }}
+.hero-progress-hd strong {{ color: var(--ty-ink); font-family: var(--ty-font-display); font-size: 13.5px; }}
+.pbar {{ display: flex; width: 100%; overflow: hidden; border-radius: 999px; background: var(--ty-surface-3); }}
+.pbar-lg {{ height: 11px; gap: 2px; }}
+.pbar-sm {{ height: 5px; gap: 1px; margin-top: 6px; }}
+.pseg {{ display: block; height: 100%; transition: width 0.25s ease; }}
+.pseg-impl {{ background: var(--ty-ok); }}
+.pseg-diff {{ background: var(--ty-gold); }}
+.pseg-part {{ background: var(--ty-amber); }}
+.pseg-miss {{ background: color-mix(in srgb, var(--ty-slate) 55%, transparent); }}
+.legend-row {{ display: flex; flex-wrap: wrap; gap: 14px 20px; font-size: 12.2px; color: var(--ty-ink-2); font-variant-numeric: tabular-nums; }}
+.legend-item {{ display: inline-flex; align-items: center; gap: 7px; }}
+.legend-dot {{ width: 9px; height: 9px; border-radius: 999px; flex: none; }}
+.dot-impl {{ background: var(--ty-ok); }}
+.dot-diff {{ background: var(--ty-gold); }}
+.dot-part {{ background: var(--ty-amber); }}
+.dot-miss {{ background: color-mix(in srgb, var(--ty-slate) 65%, transparent); }}
 
-.table-scroll {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); }}
-.summary-table {{ width: 100%; border-collapse: collapse; font-size: 13.8px; min-width: 680px; }}
-.summary-table th, .summary-table td {{ padding: 11px 14px; border-bottom: 1px solid var(--ty-line); text-align: left; }}
-.summary-table th {{ background: var(--ty-surface-2); font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ty-ink-2); }}
+section {{ padding: 42px 0; border-bottom: 1px solid var(--ty-line); }}
+h2 {{ margin: 0 0 8px; font-family: var(--ty-font-display); font-size: clamp(22px, 2.4vw, 28px); line-height: 1.2; letter-spacing: -0.012em; }}
+.sub {{ margin: 0 0 22px; color: var(--ty-ink-2); max-width: 760px; font-size: 14.8px; }}
+
+.table-scroll {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); }}
+.summary-table {{ width: 100%; border-collapse: collapse; font-size: 13.6px; min-width: 720px; }}
+.summary-table th, .summary-table td {{ padding: 12px 14px; border-bottom: 1px solid var(--ty-line); text-align: left; vertical-align: middle; }}
+.summary-table th {{ background: var(--ty-surface-2); font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ty-ink-2); }}
 .summary-table th.num, .summary-table td.num {{ text-align: right; font-family: var(--ty-font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }}
 .summary-table tr.summary-click {{ cursor: pointer; transition: background 0.14s ease; }}
-.summary-table tr.summary-click:hover, .summary-table tr.summary-click:focus-visible {{ background: var(--ty-brand-soft); outline: none; }}
+.summary-table tr.summary-click:hover, .summary-table tr.summary-click:focus-visible {{ background: var(--ty-brand-soft); }}
 .summary-table tr.summary-click.is-active {{ background: var(--ty-brand-soft); }}
 .summary-table tr.total-row td {{ background: var(--ty-surface-2); font-weight: 700; border-bottom: 0; }}
-.area-name-cell {{ display: flex; flex-direction: column; gap: 2px; }}
-.area-desc {{ font-size: 12.2px; color: var(--ty-ink-3); }}
+.area-name-cell {{ min-width: 260px; }}
+.area-head-row {{ display: flex; align-items: center; gap: 11px; }}
+.area-ico-wrap {{ width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--ty-line); background: var(--ty-surface-2); color: var(--ty-brand); display: inline-flex; align-items: center; justify-content: center; flex: none; }}
+.area-desc {{ display: block; font-size: 12px; color: var(--ty-ink-3); margin-top: 1px; }}
 .num-ok {{ color: var(--ty-ok); font-weight: 600; }}
 .num-gold {{ color: var(--ty-gold); font-weight: 600; }}
+.num-amber {{ color: var(--ty-amber); font-weight: 600; }}
+.num-slate {{ color: var(--ty-slate); }}
 .num-p0 {{ color: var(--ty-ok); font-weight: 700; }}
 
 .surface-grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }}
-.surface-card {{ text-align: left; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); color: inherit; padding: 16px; display: flex; flex-direction: column; gap: 8px; cursor: pointer; transition: border-color 0.15s ease, transform 0.15s ease; min-width: 0; }}
-.surface-card:hover {{ border-color: var(--ty-brand); transform: translateY(-1px); }}
-.surface-card.is-active {{ border-color: var(--ty-brand); background: var(--ty-brand-soft); }}
+.surface-card {{ text-align: left; border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); color: inherit; padding: 16px; display: flex; flex-direction: column; gap: 8px; cursor: pointer; transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease; min-width: 0; }}
+.surface-card:hover {{ border-color: var(--ty-brand); transform: translateY(-2px); box-shadow: var(--ty-shadow-md); }}
+.surface-card.is-active {{ border-color: var(--ty-brand); background: color-mix(in srgb, var(--ty-brand-soft) 55%, var(--ty-surface)); }}
 .surface-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
-.surface-title {{ font-family: var(--ty-font-display); font-weight: 700; font-size: 15.5px; }}
-.surface-desc {{ margin: 0; font-size: 13px; color: var(--ty-ink-2); flex: 1; }}
-.surface-meta {{ font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-brand); font-weight: 600; }}
+.surface-head {{ display: inline-flex; align-items: center; gap: 9px; min-width: 0; }}
+.surface-title {{ font-family: var(--ty-font-display); font-weight: 700; font-size: 15px; }}
+.surface-desc {{ margin: 0; font-size: 12.8px; color: var(--ty-ink-2); flex: 1; }}
+.surface-meta {{ font-family: var(--ty-font-mono); font-size: 11.4px; color: var(--ty-brand); font-weight: 600; }}
 
 .client-grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }}
-.client-card {{ border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); padding: 15px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }}
-.client-top {{ display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }}
-.client-name {{ font-weight: 700; font-size: 13.8px; }}
-.client-score {{ font-family: var(--ty-font-mono); font-size: 12px; font-weight: 700; color: var(--ty-ok); background: var(--ty-ok-soft); padding: 2px 7px; border-radius: 999px; white-space: nowrap; }}
-.client-desc {{ margin: 0; font-size: 12.6px; color: var(--ty-ink-2); }}
+.client-card {{ border: 1px solid var(--ty-line); border-radius: 11px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); padding: 15px; display: flex; flex-direction: column; gap: 7px; min-width: 0; }}
+.client-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
+.client-name {{ font-weight: 700; font-size: 13.6px; }}
+.client-score {{ display: inline-flex; align-items: center; gap: 5px; font-family: var(--ty-font-mono); font-size: 11.8px; font-weight: 700; color: var(--ty-ok); background: var(--ty-ok-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+.client-desc {{ margin: 0; font-size: 12.5px; color: var(--ty-ink-2); }}
 
 .callout-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }}
-.callout {{ border: 1px solid var(--ty-line); border-top: 3px solid var(--ty-gold); border-radius: 10px; background: var(--ty-surface); padding: 18px; min-width: 0; }}
-.callout h3 {{ margin: 0 0 8px; font-family: var(--ty-font-display); font-size: 17px; }}
+.callout {{ border: 1px solid var(--ty-line); border-top: 3px solid var(--ty-gold); border-radius: 11px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); padding: 19px; min-width: 0; }}
+.callout-head {{ display: flex; align-items: center; gap: 10px; margin-bottom: 8px; color: var(--ty-gold); }}
+.callout h3 {{ margin: 0; font-family: var(--ty-font-display); font-size: 17px; color: var(--ty-ink); }}
 .callout p {{ margin: 0; font-size: 13.8px; color: var(--ty-ink-2); }}
 
-.controls-card {{ border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); padding: 16px; display: flex; flex-direction: column; gap: 14px; margin-bottom: 16px; }}
-.controls-top {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 280px) auto; gap: 10px; align-items: center; }}
-.search-input, .area-select {{ width: 100%; height: 40px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--ty-line-strong); background: var(--ty-bg); color: var(--ty-ink); font-size: 14px; }}
-.search-input:focus, .area-select:focus {{ outline: 2px solid var(--ty-brand); outline-offset: 1px; }}
-.filter-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
-.filter-label {{ font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-ink-3); margin-right: 4px; }}
-.pill {{ height: 30px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--ty-line-strong); background: var(--ty-bg); color: var(--ty-ink-2); font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }}
-.pill:hover {{ border-color: var(--ty-brand); color: var(--ty-ink); }}
-.pill[aria-pressed='true'] {{ background: var(--ty-brand); border-color: var(--ty-brand); color: var(--ty-on-brand); }}
+.controls-card {{ position: sticky; top: 68px; z-index: 25; border: 1px solid var(--ty-line-strong); border-radius: 12px; background: color-mix(in srgb, var(--ty-surface) 95%, transparent); backdrop-filter: blur(12px); box-shadow: var(--ty-shadow-md); padding: 16px; display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }}
+.controls-top {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(210px, 270px) auto auto; gap: 9px; align-items: center; }}
+.search-wrap {{ position: relative; display: flex; align-items: center; min-width: 0; }}
+.search-ico {{ position: absolute; left: 12px; color: var(--ty-ink-3); pointer-events: none; }}
+.search-input {{ width: 100%; height: 40px; padding: 0 58px 0 38px; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-bg); color: var(--ty-ink); font-size: 14px; }}
+.search-kbd {{ position: absolute; right: 10px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-ink-3); border: 1px solid var(--ty-line-strong); background: var(--ty-surface); border-radius: 5px; padding: 1px 6px; pointer-events: none; }}
+.search-clear {{ position: absolute; right: 34px; width: 24px; height: 24px; border: 0; border-radius: 999px; background: var(--ty-surface-2); color: var(--ty-ink-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }}
+.search-clear[hidden] {{ display: none; }}
+.search-clear:hover {{ background: var(--ty-surface-3); color: var(--ty-ink); }}
+.area-select {{ width: 100%; height: 40px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-bg); color: var(--ty-ink); font-size: 13.5px; font-weight: 500; }}
 
-.results-bar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; font-family: var(--ty-font-mono); font-size: 12.5px; color: var(--ty-ink-2); }}
-.area-note {{ margin-bottom: 14px; padding: 13px 16px; border-radius: 9px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); font-size: 13.5px; color: var(--ty-ink-2); }}
+.filter-grid {{ display: flex; flex-direction: column; gap: 9px; }}
+.filter-row {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
+.filter-label {{ display: inline-flex; align-items: center; gap: 5px; min-width: 74px; font-family: var(--ty-font-mono); font-size: 10.8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-ink-3); }}
+.filter-sep {{ width: 1px; height: 18px; background: var(--ty-line-strong); margin: 0 4px; }}
+.pill {{ display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--ty-line-strong); background: var(--ty-bg); color: var(--ty-ink-2); font-size: 12.2px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease; }}
+.pill:hover {{ border-color: var(--ty-brand); color: var(--ty-ink); background: var(--ty-surface-2); }}
+.pill[aria-pressed='true'] {{ background: var(--ty-brand); border-color: var(--ty-brand); color: var(--ty-on-brand); }}
+.pill-cnt {{ font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--ty-ink) 8%, transparent); color: inherit; }}
+.pill[aria-pressed='true'] .pill-cnt {{ background: color-mix(in srgb, var(--ty-on-brand) 20%, transparent); }}
+.pill-st-impl {{ border-color: color-mix(in srgb, var(--ty-ok) 35%, var(--ty-line-strong)); color: var(--ty-ok); }}
+.pill-st-diff {{ border-color: color-mix(in srgb, var(--ty-gold) 35%, var(--ty-line-strong)); color: var(--ty-gold); }}
+.pill-st-part {{ border-color: color-mix(in srgb, var(--ty-amber) 35%, var(--ty-line-strong)); color: var(--ty-amber); }}
+.pill-st-miss {{ border-color: color-mix(in srgb, var(--ty-slate) 35%, var(--ty-line-strong)); color: var(--ty-slate); }}
+.pill-st-open {{ border-color: color-mix(in srgb, var(--ty-err) 35%, var(--ty-line-strong)); color: var(--ty-err); }}
+.pill-st-impl[aria-pressed='true'] {{ background: var(--ty-ok); border-color: var(--ty-ok); color: #ffffff; }}
+.pill-st-diff[aria-pressed='true'] {{ background: var(--ty-gold); border-color: var(--ty-gold); color: #ffffff; }}
+.pill-st-part[aria-pressed='true'] {{ background: var(--ty-amber); border-color: var(--ty-amber); color: #ffffff; }}
+.pill-st-miss[aria-pressed='true'] {{ background: var(--ty-slate); border-color: var(--ty-slate); color: #ffffff; }}
+.pill-st-open[aria-pressed='true'] {{ background: var(--ty-err); border-color: var(--ty-err); color: #ffffff; }}
+html[data-theme='dark'] .pill-st-impl[aria-pressed='true'],
+html[data-theme='dark'] .pill-st-diff[aria-pressed='true'],
+html[data-theme='dark'] .pill-st-part[aria-pressed='true'],
+html[data-theme='dark'] .pill-st-miss[aria-pressed='true'],
+html[data-theme='dark'] .pill-st-open[aria-pressed='true'] {{ color: #0d0d0f; }}
+
+.results-bar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; font-family: var(--ty-font-mono); font-size: 12.4px; color: var(--ty-ink-2); font-variant-numeric: tabular-nums; }}
+.area-note {{ margin-bottom: 14px; padding: 14px 16px; border-radius: 10px; border: 1px solid var(--ty-line-strong); border-left: 3px solid var(--ty-brand); background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); font-size: 13.4px; color: var(--ty-ink-2); }}
 .area-note[hidden] {{ display: none; }}
+.area-note-head {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 4px; }}
+.area-note-title {{ display: inline-flex; align-items: center; gap: 8px; color: var(--ty-ink); font-size: 14.5px; }}
+.area-note-title .ico {{ color: var(--ty-brand); }}
+.area-note-link {{ display: inline-flex; align-items: center; gap: 5px; font-family: var(--ty-font-mono); font-size: 12px; font-weight: 600; }}
+.area-note-meta {{ font-family: var(--ty-font-mono); font-size: 11.8px; color: var(--ty-ink-3); font-variant-numeric: tabular-nums; }}
 .area-subnote {{ margin: 8px 0 0; font-size: 13px; color: var(--ty-ink-2); }}
 .baseline-strip {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }}
 .baseline-chip {{ font-size: 12px; background: var(--ty-surface-2); border: 1px solid var(--ty-line); border-radius: 6px; padding: 4px 8px; }}
 
 .matrix-table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; table-layout: fixed; }}
-.matrix-table th, .matrix-table td {{ padding: 12px 14px; border-bottom: 1px solid var(--ty-line); vertical-align: top; text-align: left; overflow-wrap: anywhere; }}
+.matrix-table th, .matrix-table td {{ padding: 13px 14px; border-bottom: 1px solid var(--ty-line); vertical-align: top; text-align: left; overflow-wrap: anywhere; }}
 .matrix-table th {{ background: var(--ty-surface-2); font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ty-ink-2); }}
-.col-status {{ width: 132px; }}
-.col-area {{ width: 170px; }}
+.matrix-table tbody tr {{ transition: background 0.12s ease; }}
+.matrix-table tbody tr:hover {{ background: color-mix(in srgb, var(--ty-surface-2) 60%, transparent); }}
+.col-status {{ width: 152px; }}
+.col-area {{ width: 168px; }}
 .col-feature {{ width: auto; }}
 .col-refs {{ width: 270px; }}
 
-.badge {{ display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; line-height: 1.4; margin: 0 4px 4px 0; white-space: nowrap; }}
+.badge-stack {{ display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }}
+.badge {{ display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; line-height: 1.45; white-space: nowrap; }}
 .status-implemented {{ background: var(--ty-ok-soft); color: var(--ty-ok); }}
 .status-different {{ background: var(--ty-gold-soft); color: var(--ty-gold); }}
-.status-partial {{ background: var(--ty-brand-soft); color: var(--ty-brand); }}
-.status-missing {{ background: var(--ty-err-soft); color: var(--ty-err); }}
+.status-partial {{ background: var(--ty-amber-soft); color: var(--ty-amber); }}
+.status-missing {{ background: var(--ty-slate-soft); color: var(--ty-slate); }}
 .pri-p0 {{ background: var(--ty-err-soft); color: var(--ty-err); }}
 .pri-p1 {{ background: var(--ty-gold-soft); color: var(--ty-gold); }}
-.pri-p2 {{ background: var(--ty-surface-2); color: var(--ty-ink-2); }}
+.pri-p2 {{ background: var(--ty-surface-2); color: var(--ty-ink-2); border: 1px solid var(--ty-line); }}
 .effort-badge {{ background: var(--ty-surface-2); color: var(--ty-ink-3); border: 1px solid var(--ty-line); }}
 
-.area-tag {{ display: block; font-weight: 600; font-size: 12.8px; color: var(--ty-ink); }}
-.section-tag {{ display: block; font-size: 11.8px; color: var(--ty-ink-3); margin-top: 2px; }}
+.area-tag {{ display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.8px; color: var(--ty-ink); }}
+.area-tag .ico {{ color: var(--ty-brand); }}
+.section-tag {{ display: block; font-size: 11.6px; color: var(--ty-ink-3); margin-top: 3px; }}
 .feature-title {{ font-weight: 600; color: var(--ty-ink); margin-bottom: 4px; }}
 .feature-details {{ font-size: 13px; color: var(--ty-ink-2); }}
 .feature-scope {{ margin-top: 6px; font-size: 12px; color: var(--ty-ink-3); }}
-.ref-line {{ font-size: 11.8px; color: var(--ty-ink-3); margin-bottom: 5px; }}
+.ref-line {{ font-size: 11.8px; color: var(--ty-ink-3); margin-bottom: 6px; }}
 .ref-line:last-child {{ margin-bottom: 0; }}
-.ref-lbl {{ font-weight: 600; color: var(--ty-ink-2); }}
+.ref-lbl {{ display: block; font-weight: 600; color: var(--ty-ink-2); margin-bottom: 2px; }}
+.ref-line code {{ display: block; width: 100%; padding: 4px 8px; font-size: 11.3px; line-height: 1.45; }}
 
-.empty-state {{ padding: 36px 16px; text-align: center; color: var(--ty-ink-2); font-size: 14.5px; }}
+.empty-state {{ padding: 40px 16px; text-align: center; color: var(--ty-ink-2); font-size: 14.5px; }}
 .empty-state[hidden] {{ display: none; }}
 
 .raw-links {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }}
-.raw-link {{ font-family: var(--ty-font-mono); font-size: 12px; padding: 6px 10px; border-radius: 7px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink-2); }}
+.raw-link {{ display: inline-flex; align-items: center; gap: 6px; font-family: var(--ty-font-mono); font-size: 12px; padding: 6px 11px; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink-2); transition: border-color 0.14s ease, color 0.14s ease; }}
 .raw-link:hover {{ border-color: var(--ty-brand); color: var(--ty-brand); text-decoration: none; }}
 
-footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
+footer {{ padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }}
 .ft-row {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }}
 .ft-links {{ display: flex; flex-wrap: wrap; gap: 14px; }}
 .trademark-notice {{ margin: 0; padding-top: 16px; border-top: 1px solid var(--ty-line); font-size: 12.2px; line-height: 1.55; color: var(--ty-ink-3); }}
 
-@media (max-width: 1020px) {{
+@media (max-width: 1060px) {{
   .kpi-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
   .surface-grid, .client-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
   .callout-grid {{ grid-template-columns: 1fr; }}
+  .controls-top {{ grid-template-columns: minmax(0, 1fr) minmax(180px, 240px); }}
   .col-refs {{ width: 220px; }}
 }}
-@media (max-width: 760px) {{
-  .nav-links {{ display: none; }}
-  .mobile-menu-btn {{ display: inline-flex; }}
-  .controls-top {{ grid-template-columns: 1fr; }}
+@media (max-width: 860px) {{
+  .controls-card {{ position: static; }}
   .matrix-table, .matrix-table thead, .matrix-table tbody, .matrix-table tr, .matrix-table td {{ display: block; width: 100%; }}
   .matrix-table thead {{ display: none; }}
   .matrix-table tr {{ padding: 14px; border-bottom: 1px solid var(--ty-line-strong); }}
   .matrix-table td {{ padding: 4px 0; border-bottom: 0; width: 100%; }}
   .col-status, .col-area, .col-feature, .col-refs {{ width: 100%; }}
 }}
+@media (max-width: 760px) {{
+  .nav-links {{ display: none; }}
+  .mobile-menu-btn {{ display: inline-flex; }}
+  .controls-top {{ grid-template-columns: 1fr; }}
+  .filter-label {{ min-width: 100%; margin-bottom: 2px; }}
+}}
 @media (max-width: 520px) {{
-  .container {{ width: min(1200px, calc(100% - 24px)); }}
+  .container {{ width: min(1220px, calc(100% - 24px)); }}
+  .hero-summary-card {{ padding: 14px; }}
   .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
   .surface-grid, .client-grid {{ grid-template-columns: 1fr; }}
   .brand-ver {{ display: none; }}
@@ -1740,46 +2264,62 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
 <main>
   <section class="hero">
     <div class="container">
-      <span class="eyebrow">HekateKey {ver} · Source-Verified Against Keycloak {kc_ver}</span>
+      <span class="eyebrow">{ico_impl}<span>HekateKey {ver} · Source-Verified Against Keycloak {kc_ver}</span></span>
       <h1>Keycloak {kc_ver} Parity Matrix</h1>
       <p class="lead">Every REST endpoint, authentication flow, credential type, mapper, representation, and operational surface of <strong>Keycloak {kc_ver}</strong> audited line-by-line against HekateKey’s Rust crates. Generated directly from <code>docs/keycloak-parity.md</code> and all 10 domain files.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary" href="#explorer">Explore All {rows_fmt} Rows ↓</a>
+        <a class="btn btn-primary" href="#explorer">{ico_filter}<span>Explore All {rows_fmt} Rows</span></a>
         <a class="btn" href="migrating-from-keycloak.md">Migration Guide</a>
         <a class="btn" href="keycloak-parity.md">Raw Markdown</a>
-        <a class="btn" href="{gh_base}/keycloak-parity.md" target="_blank" rel="noopener">View on GitHub ↗</a>
+        <a class="btn" href="{gh_base}/keycloak-parity.md" target="_blank" rel="noopener"><span>View on GitHub</span>{ext_ico}</a>
       </div>
 
-      <div class="kpi-grid" aria-label="Parity summary metrics">
-        <div class="kpi kpi-ok">
-          <span class="kpi-val">{p0_cnt}</span>
-          <span class="kpi-lbl">Open P0 Blockers</span>
-          <span class="kpi-sub">across all {domain_cnt} domains</span>
+      <div class="hero-summary-card">
+        <div class="kpi-grid" aria-label="Parity summary metrics">
+          <div class="kpi kpi-ok">
+            <span class="kpi-val">{p0_cnt}</span>
+            <span class="kpi-lbl">Open P0 Blockers</span>
+            <span class="kpi-sub">across all {domain_cnt} domains</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">{rows_fmt}</span>
+            <span class="kpi-lbl">Tracked Core Rows</span>
+            <span class="kpi-sub">6 core areas + 4 surfaces</span>
+          </div>
+          <div class="kpi kpi-ok">
+            <span class="kpi-val">{impl_cnt}</span>
+            <span class="kpi-lbl">Implemented</span>
+            <span class="kpi-sub">{pct_impl} of Core</span>
+          </div>
+          <div class="kpi kpi-gold">
+            <span class="kpi-val">{diff_cnt}</span>
+            <span class="kpi-lbl">Different by Design</span>
+            <span class="kpi-sub">{pct_diff} · PQC &amp; OAuth 2.1</span>
+          </div>
+          <div class="kpi kpi-amber">
+            <span class="kpi-val">{part_cnt}</span>
+            <span class="kpi-lbl">Partial</span>
+            <span class="kpi-sub">{pct_part} · P1 &amp; P2</span>
+          </div>
+          <div class="kpi kpi-slate">
+            <span class="kpi-val">{miss_cnt}</span>
+            <span class="kpi-lbl">Missing</span>
+            <span class="kpi-sub">{pct_miss} · {p1_cnt} P1 · {p2_cnt} P2</span>
+          </div>
         </div>
-        <div class="kpi">
-          <span class="kpi-val">{rows_fmt}</span>
-          <span class="kpi-lbl">Tracked Core Rows</span>
-          <span class="kpi-sub">6 core areas + 4 surfaces</span>
-        </div>
-        <div class="kpi kpi-ok">
-          <span class="kpi-val">{impl_cnt}</span>
-          <span class="kpi-lbl">Implemented</span>
-          <span class="kpi-sub">verified in crates &amp; tests</span>
-        </div>
-        <div class="kpi kpi-gold">
-          <span class="kpi-val">{diff_cnt}</span>
-          <span class="kpi-lbl">Different by Design</span>
-          <span class="kpi-sub">PQC, OAuth 2.1, Rust</span>
-        </div>
-        <div class="kpi">
-          <span class="kpi-val">{part_cnt}</span>
-          <span class="kpi-lbl">Partial</span>
-          <span class="kpi-sub">P1 &amp; P2 remaining</span>
-        </div>
-        <div class="kpi">
-          <span class="kpi-val">{miss_cnt}</span>
-          <span class="kpi-lbl">Missing</span>
-          <span class="kpi-sub">{p1_cnt} P1 · {p2_cnt} P2</span>
+
+        <div class="hero-progress">
+          <div class="hero-progress-hd">
+            <strong>Core Feature Distribution ({rows_fmt} tracked rows)</strong>
+            <span>{p0_cnt} Open P0 · {p1_cnt} Open P1 · {p2_cnt} Open P2</span>
+          </div>
+          {hero_bar}
+          <div class="legend-row">
+            <span class="legend-item"><span class="legend-dot dot-impl"></span><strong>Implemented</strong> {impl_cnt} ({pct_impl})</span>
+            <span class="legend-item"><span class="legend-dot dot-diff"></span><strong>Different by design</strong> {diff_cnt} ({pct_diff})</span>
+            <span class="legend-item"><span class="legend-dot dot-part"></span><strong>Partial</strong> {part_cnt} ({pct_part})</span>
+            <span class="legend-item"><span class="legend-dot dot-miss"></span><strong>Missing</strong> {miss_cnt} ({pct_miss})</span>
+          </div>
         </div>
       </div>
     </div>
@@ -1788,13 +2328,13 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
   <section id="summary">
     <div class="container">
       <h2>Area Summary</h2>
-      <p class="sub">Click any Core area row or complementary surface card below to filter the interactive feature matrix immediately.</p>
+      <p class="sub">Each Core area and complementary surface includes a proportional status breakdown. Click any row or card to filter the interactive explorer below.</p>
 
       <div class="table-scroll">
         <table class="summary-table">
           <thead>
             <tr>
-              <th>Core Area</th>
+              <th>Core Area &amp; Distribution</th>
               <th class="num">Rows</th>
               <th class="num">Impl</th>
               <th class="num">Diff</th>
@@ -1812,8 +2352,8 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
               <td class="num">{rows_raw}</td>
               <td class="num num-ok">{impl_cnt}</td>
               <td class="num num-gold">{diff_cnt}</td>
-              <td class="num">{part_cnt}</td>
-              <td class="num">{miss_cnt}</td>
+              <td class="num num-amber">{part_cnt}</td>
+              <td class="num num-slate">{miss_cnt}</td>
               <td class="num num-p0">{p0_cnt}</td>
               <td class="num">{p1_cnt}</td>
               <td class="num">{p2_cnt}</td>
@@ -1844,15 +2384,15 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
       <p class="sub">Rows marked <code>different</code> reflect deliberate security, post-quantum, or architectural choices rather than missing work.</p>
       <div class="callout-grid">
         <div class="callout">
-          <h3>Post-Quantum Default (ML-DSA-65)</h3>
+          <div class="callout-head">{ico_pqc}<h3>Post-Quantum Default (ML-DSA-65)</h3></div>
           <p>HekateKey signs tokens with NIST FIPS 204 <code>ML-DSA-65</code> (<code>kty: AKP</code>) and supports Strict PQC-Only mode (<code>tokens.pqcOnly</code>, <code>--tls-pqc-only</code>). Realms or deployments running classical Keycloak libraries can switch per-realm or globally to <code>RS256</code>, <code>ES256</code>, or <code>PS256</code>.</p>
         </div>
         <div class="callout">
-          <h3>Strict OAuth 2.1 Security Baseline</h3>
+          <div class="callout-head">{ico_shield}<h3>Strict OAuth 2.1 Security Baseline</h3></div>
           <p>No implicit grant, no <code>plain</code> PKCE, and no wildcard redirect URIs. Legacy password grants are off by default and must be explicitly enabled per realm client when migrating existing workloads.</p>
         </div>
         <div class="callout">
-          <h3>Pure-Rust Single Binary Architecture</h3>
+          <div class="callout-head">{ico_server}<h3>Pure-Rust Single Binary Architecture</h3></div>
           <p>No JVM, Java SPIs, Quarkus extensions, Freemarker templates, or legacy Kerberos dependencies. Storage adapters share a single Rust trait contract across PostgreSQL, MongoDB, Amazon DynamoDB, and Google Cloud Firestore Native.</p>
         </div>
       </div>
@@ -1862,38 +2402,62 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
   <section id="explorer">
     <div class="container">
       <h2>Interactive Parity Explorer</h2>
-      <p class="sub">Search across features, missing details, Keycloak Java paths, and HekateKey Rust modules. Filters update the URL so you can share exact deep links.</p>
+      <p class="sub">Filter by implementation status, priority, effort, area, or full-text search across Keycloak Java classes and HekateKey Rust modules. Filter state syncs to the URL for sharing.</p>
 
       <div class="controls-card">
         <div class="controls-top">
-          <input type="search" id="paritySearch" class="search-input" placeholder="Search features, endpoints, RFCs, Java/Rust files…" aria-label="Search parity matrix">
+          <div class="search-wrap">
+            {ico_search}
+            <input type="search" id="paritySearch" class="search-input" placeholder="Search features, endpoints, RFCs, Java/Rust files…" aria-label="Search parity matrix">
+            <button type="button" id="searchClearBtn" class="search-clear" aria-label="Clear search" hidden>{ico_x}</button>
+            <kbd class="search-kbd" aria-hidden="true">/</kbd>
+          </div>
           <select id="areaSelect" class="area-select" aria-label="Filter by area">
 {area_options_str}
           </select>
-          <button type="button" class="btn" id="clearFiltersBtn">Reset Filters</button>
+          <button type="button" class="btn" id="copyLinkBtn">{ico_link}<span id="copyLinkLabel">Copy link</span></button>
+          <button type="button" class="btn" id="clearFiltersBtn">{ico_reset}<span>Reset filters</span></button>
         </div>
 
-        <div class="filter-row" id="areaTabs" role="group" aria-label="Area quick filters">
-          <span class="filter-label">Area</span>
-{area_tabs_str}
-        </div>
+        <div class="filter-grid">
+          <div class="filter-row" id="statusPills" role="group" aria-label="Implementation status filters">
+            <span class="filter-label">{ico_filter}<span>Status</span></span>
+            <button type="button" class="pill" data-status="all" aria-pressed="true"><span>All</span><span class="pill-cnt">{rows_fmt}</span></button>
+            <button type="button" class="pill pill-st-impl" data-status="implemented" aria-pressed="false">{ico_impl}<span>Implemented</span><span class="pill-cnt">{impl_cnt}</span></button>
+            <button type="button" class="pill pill-st-diff" data-status="different" aria-pressed="false">{ico_diff}<span>Different</span><span class="pill-cnt">{diff_cnt}</span></button>
+            <button type="button" class="pill pill-st-part" data-status="partial" aria-pressed="false">{ico_part}<span>Partial</span><span class="pill-cnt">{part_cnt}</span></button>
+            <button type="button" class="pill pill-st-miss" data-status="missing" aria-pressed="false">{ico_miss}<span>Missing</span><span class="pill-cnt">{miss_cnt}</span></button>
+            <button type="button" class="pill pill-st-open" data-status="open" aria-pressed="false"><span>Open Gaps</span><span class="pill-cnt">{open_cnt}</span></button>
+          </div>
 
-        <div class="filter-row" id="statusPills" role="group" aria-label="Status filters">
-          <span class="filter-label">Status</span>
-          <button type="button" class="pill" data-status="all" aria-pressed="true">All</button>
-          <button type="button" class="pill" data-status="implemented" aria-pressed="false">Implemented</button>
-          <button type="button" class="pill" data-status="different" aria-pressed="false">Different</button>
-          <button type="button" class="pill" data-status="partial" aria-pressed="false">Partial</button>
-          <button type="button" class="pill" data-status="missing" aria-pressed="false">Missing</button>
-          <button type="button" class="pill" data-status="open" aria-pressed="false">Open Only</button>
-        </div>
+          <div class="filter-row" role="group" aria-label="Priority and effort filters">
+            <span class="filter-label">Priority</span>
+            <div class="filter-row" id="priPills">
+              <button type="button" class="pill" data-pri="all" aria-pressed="true"><span>All</span><span class="pill-cnt">{rows_fmt}</span></button>
+              <button type="button" class="pill" data-pri="P0" aria-pressed="false"><span>P0</span><span class="pill-cnt">0 ✓</span></button>
+              <button type="button" class="pill" data-pri="P1" aria-pressed="false"><span>P1</span><span class="pill-cnt">{p1_cnt}</span></button>
+              <button type="button" class="pill" data-pri="P2" aria-pressed="false"><span>P2</span><span class="pill-cnt">{p2_cnt}</span></button>
+            </div>
+            <span class="filter-sep" aria-hidden="true"></span>
+            <span class="filter-label">Effort</span>
+            <div class="filter-row" id="effortPills">
+              <button type="button" class="pill" data-effort="all" aria-pressed="true"><span>All</span><span class="pill-cnt">{rows_fmt}</span></button>
+              <button type="button" class="pill" data-effort="S" aria-pressed="false"><span>S</span><span class="pill-cnt">0</span></button>
+              <button type="button" class="pill" data-effort="M" aria-pressed="false"><span>M</span><span class="pill-cnt">0</span></button>
+              <button type="button" class="pill" data-effort="L" aria-pressed="false"><span>L</span><span class="pill-cnt">0</span></button>
+              <button type="button" class="pill" data-effort="XL" aria-pressed="false"><span>XL</span><span class="pill-cnt">0</span></button>
+            </div>
+          </div>
 
-        <div class="filter-row" id="priPills" role="group" aria-label="Priority filters">
-          <span class="filter-label">Priority</span>
-          <button type="button" class="pill" data-pri="all" aria-pressed="true">All</button>
-          <button type="button" class="pill" data-pri="P0" aria-pressed="false">P0</button>
-          <button type="button" class="pill" data-pri="P1" aria-pressed="false">P1</button>
-          <button type="button" class="pill" data-pri="P2" aria-pressed="false">P2</button>
+          <div class="filter-row" id="areaTabsCore" role="group" aria-label="Core area quick filters">
+            <span class="filter-label">Core (6)</span>
+{area_tabs_core_str}
+          </div>
+
+          <div class="filter-row" id="areaTabsSurfaces" role="group" aria-label="Complementary surface quick filters">
+            <span class="filter-label">Surfaces (4)</span>
+{area_tabs_surfaces_str}
+          </div>
         </div>
       </div>
 
@@ -1908,7 +2472,7 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
         <table class="matrix-table">
           <thead>
             <tr>
-              <th class="col-status">Status / Pri</th>
+              <th class="col-status">Status / Pri / Effort</th>
               <th class="col-area">Area</th>
               <th class="col-feature">Feature &amp; Notes</th>
               <th class="col-refs">Source Evidence</th>
@@ -1924,10 +2488,10 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
   <section id="sources">
     <div class="container">
       <h2>Raw Markdown Sources (Developers &amp; LLMs)</h2>
-      <p class="sub">Every row on this page is generated deterministically from the version-controlled Markdown files in <code>docs/keycloak-parity/</code> and verified in CI.</p>
+      <p class="sub">Every row on this page is generated deterministically from the version-controlled Markdown files in <code>docs/keycloak-parity/</code> by <code>tools/parity-page</code> and verified in CI.</p>
       <div class="raw-links">
-        <a class="raw-link" href="keycloak-parity.md">keycloak-parity.md</a>
-        <a class="raw-link" href="{gh_base}/keycloak-parity.md" target="_blank" rel="noopener">keycloak-parity.md (GitHub) ↗</a>
+        <a class="raw-link" href="keycloak-parity.md"><span>keycloak-parity.md</span></a>
+        <a class="raw-link" href="{gh_base}/keycloak-parity.md" target="_blank" rel="noopener"><span>keycloak-parity.md (GitHub)</span>{ext_ico}</a>
 {raw_links_str}
       </div>
     </div>
@@ -1965,16 +2529,36 @@ footer {{ padding: 32px 0 44px; font-size: 13px; color: var(--ty-ink-3); }}
         diff_cnt = t.different,
         part_cnt = t.partial,
         miss_cnt = t.missing,
+        open_cnt = t.partial + t.missing,
         p0_cnt = t.p0,
         p1_cnt = t.p1,
         p2_cnt = t.p2,
+        pct_impl = pct_impl,
+        pct_diff = pct_diff,
+        pct_part = pct_part,
+        pct_miss = pct_miss,
+        hero_bar = hero_bar,
         domain_cnt = ds.domain_count,
         summary_rows_str = summary_rows_str,
         comp_cards_str = comp_cards_str,
         clients_str = clients_str,
         area_options_str = area_options_str,
-        area_tabs_str = area_tabs_str,
+        area_tabs_core_str = area_tabs_core_str,
+        area_tabs_surfaces_str = area_tabs_surfaces_str,
         raw_links_str = raw_links_str,
+        ext_ico = ext_ico,
+        ico_search = ico_search,
+        ico_x = ico_x,
+        ico_filter = ico_filter,
+        ico_reset = ico_reset,
+        ico_link = ico_link,
+        ico_impl = ico_impl,
+        ico_diff = ico_diff,
+        ico_part = ico_part,
+        ico_miss = ico_miss,
+        ico_pqc = ico_pqc,
+        ico_shield = ico_shield,
+        ico_server = ico_server,
     )
 }
 
@@ -2105,36 +2689,32 @@ mod tests {
     }
 
     #[test]
-    fn dataset_matches_all_ten_parity_markdown_files() {
+    fn dataset_matches_all_ten_parity_markdown_files_and_safe_dom() {
         let root = repo_root().expect("repo root");
         let ds = build_dataset(&root).expect("build_dataset must succeed");
         assert_eq!(ds.domain_count, 10);
-        assert!(ds.core_totals.rows > 0);
-        assert_eq!(
-            ds.core_totals.implemented
-                + ds.core_totals.different
-                + ds.core_totals.partial
-                + ds.core_totals.missing,
-            ds.core_totals.rows
-        );
+        assert_eq!(ds.core_totals.rows, 1119);
+        assert_eq!(ds.core_totals.implemented, 341);
+        assert_eq!(ds.core_totals.different, 130);
+        assert_eq!(ds.core_totals.partial, 332);
+        assert_eq!(ds.core_totals.missing, 316);
         assert_eq!(ds.core_totals.p0, 0);
-        assert_eq!(
-            ds.core_totals.p0 + ds.core_totals.p1 + ds.core_totals.p2,
-            ds.core_totals.partial + ds.core_totals.missing
-        );
+        assert_eq!(ds.core_totals.p1, 333);
+        assert_eq!(ds.core_totals.p2, 315);
 
         let by_id: HashMap<&str, &AreaMeta> = ds.areas.iter().map(|a| (a.id.as_str(), a)).collect();
-        for surface in ["console-web", "desktop", "mobile", "storage-backends"] {
-            assert!(
-                by_id[surface].counts.rows > 0,
-                "surface {surface} must contain rows"
-            );
-        }
-        let sum_all_areas: usize = ds.areas.iter().map(|a| a.counts.rows).sum();
-        assert_eq!(ds.rows.len(), sum_all_areas);
+        assert_eq!(by_id["console-web"].counts.rows, 29);
+        assert_eq!(by_id["desktop"].counts.rows, 10);
+        assert_eq!(by_id["mobile"].counts.rows, 5);
+        assert_eq!(by_id["storage-backends"].counts.rows, 5);
+        assert_eq!(ds.rows.len(), 1168);
 
         let js = render_js(&ds);
         assert!(js.contains("var AREA_BY_ID = Object.create(null);"));
+        assert!(js.contains("createElementNS"));
         assert!(!js.contains("innerHTML"));
+        assert!(!js.contains("outerHTML"));
+        assert!(!js.contains("insertAdjacentHTML"));
+        assert!(!js.contains("document.write"));
     }
 }
