@@ -37,7 +37,7 @@ use hekatekey_identity::protocol_mapper::OPENID_CONNECT;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
-use hekatekey_identity::saml::models::NewSamlServiceProvider;
+use hekatekey_identity::saml::models::{NewSamlServiceProvider, UpdateSamlServiceProvider};
 use hekatekey_identity::saml::store::{SamlServiceProviderStore, SamlSigningKeyStore};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStore, ScimStoreError, UserWrite};
@@ -51,18 +51,20 @@ use super::admin::DynamoAdminStore;
 use super::authorization::DynamoAuthorizationStore;
 use super::credential::DynamoCredentialStore;
 use super::group::DynamoGroupStore;
-use super::keycloak::DynamoKeycloakStore;
+use super::keycloak::{snapshot_client_service_account, DynamoKeycloakStore};
 use super::member_key;
 use super::mfa;
-use super::oauth_client::DynamoOAuthClientStore;
-use super::oidc::DynamoOidcStore;
+use super::oauth_client::{client_key, policy_key, secret_key, DynamoOAuthClientStore};
+use super::oidc::{origin_key, DynamoOidcStore};
 use super::org::{membership_from, DynamoOrganizationStore};
 use super::owners;
 use super::saml::DynamoSamlStore;
 use super::scim::DynamoScimStore;
 use super::settings::DynamoSettingsStore;
 use super::webauthn::DynamoWebAuthnStore;
+use super::{get_array, opt_from_json};
 use crate::item::Item;
+use crate::key::Key;
 use crate::tx::{Expr, Tx};
 
 store! {
@@ -142,6 +144,123 @@ struct LinkedUserUndo {
     prior_consents: Vec<(String, Option<Item>)>,
 }
 
+/// Snapshot of an existing OAuth/OIDC client before a re-import updates its
+/// metadata, enabled state, secret/sealed secret, policy/CORS origin pointers,
+/// service account, protocol mappers, or client scope links.
+struct ExistingClientUndo {
+    client_id: String,
+    prior_client: Option<Item>,
+    prior_secret: Option<Item>,
+    prior_policy: Option<Item>,
+    prior_service_account: Vec<Item>,
+    prior_scope_links: Vec<Item>,
+    prior_mappers: Vec<Item>,
+}
+
+impl ExistingClientUndo {
+    async fn snapshot(
+        table: &crate::table::Table,
+        kc: &DynamoKeycloakStore,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Self, Error> {
+        let [prior_client, prior_secret, prior_policy] = get_array(
+            table,
+            [
+                client_key(client_id),
+                secret_key(client_id),
+                policy_key(client_id),
+            ],
+        )
+        .await?;
+        let prior_service_account =
+            snapshot_client_service_account(table, org_id, client_id).await?;
+        let prior_scope_links = kc.snapshot_client_scope_links(org_id, client_id).await?;
+        let prior_mappers = kc.snapshot_client_mappers(org_id, client_id).await?;
+        Ok(Self {
+            client_id: client_id.to_string(),
+            prior_client,
+            prior_secret,
+            prior_policy,
+            prior_service_account,
+            prior_scope_links,
+            prior_mappers,
+        })
+    }
+
+    async fn restore(
+        self,
+        table: &crate::table::Table,
+        kc: &DynamoKeycloakStore,
+        org_id: Uuid,
+    ) -> Result<(), Error> {
+        let current_policy = table.get(policy_key(&self.client_id)).await?;
+        let current_origins: BTreeSet<String> = current_policy
+            .as_ref()
+            .and_then(|item| {
+                opt_from_json::<Vec<String>>(item, "web_origins")
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.to_lowercase())
+            .collect();
+        let prior_origins: BTreeSet<String> = self
+            .prior_policy
+            .as_ref()
+            .and_then(|item| {
+                opt_from_json::<Vec<String>>(item, "web_origins")
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.to_lowercase())
+            .collect();
+        let removed_origins: Vec<Key> = current_origins
+            .difference(&prior_origins)
+            .map(|o| origin_key(o, &self.client_id))
+            .collect();
+        if !removed_origins.is_empty() {
+            table.delete_many(&removed_origins).await?;
+        }
+        for origin in prior_origins.difference(&current_origins) {
+            let ptr = Item::new(origin_key(origin, &self.client_id), "origin_pointer")
+                .with("origin", origin.as_str())
+                .with("client_id", self.client_id.as_str());
+            table.put(ptr, None).await?;
+        }
+        match self.prior_policy {
+            Some(item) => {
+                table.put(item, None).await?;
+            }
+            None => {
+                table.delete_many(&[policy_key(&self.client_id)]).await?;
+            }
+        }
+        kc.restore_client_scope_links(org_id, &self.client_id, self.prior_scope_links)
+            .await?;
+        kc.restore_client_mappers(org_id, &self.client_id, self.prior_mappers)
+            .await?;
+        match self.prior_secret {
+            Some(item) => {
+                table.put(item, None).await?;
+            }
+            None => {
+                table.delete_many(&[secret_key(&self.client_id)]).await?;
+            }
+        }
+        for item in self.prior_service_account {
+            table.put(item, None).await?;
+        }
+        if let Some(item) = self.prior_client {
+            table.put(item, None).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Tracks every item written or replaced during an import call so any
 /// mid-import failure or refusal can roll back completely instead of leaving
 /// partial state or permanently deleted replaced records.
@@ -153,8 +272,11 @@ struct ImportUndo {
     added_default_role_composites: Vec<Uuid>,
     created_groups: Vec<Uuid>,
     created_clients: Vec<String>,
+    updated_clients: Vec<ExistingClientUndo>,
     created_saml_clients: Vec<Uuid>,
+    updated_saml_clients: Vec<(Uuid, UpdateSamlServiceProvider)>,
     created_saml_key: bool,
+    prior_saml_key: Option<NewSamlSigningKey>,
     created_users: Vec<Uuid>,
     created_consents: Vec<(Uuid, String)>,
     linked_users: Vec<LinkedUserUndo>,
@@ -175,8 +297,11 @@ impl ImportUndo {
             added_default_role_composites: Vec::new(),
             created_groups: Vec::new(),
             created_clients: Vec::new(),
+            updated_clients: Vec::new(),
             created_saml_clients: Vec::new(),
+            updated_saml_clients: Vec::new(),
             created_saml_key: false,
+            prior_saml_key: None,
             created_users: Vec::new(),
             created_consents: Vec::new(),
             linked_users: Vec::new(),
@@ -322,7 +447,13 @@ impl ImportUndo {
                     .map(|_| ()),
             );
         }
-        if self.created_saml_key {
+        if let Some(prior_key) = self.prior_saml_key {
+            record(
+                saml.set_realm_saml_key(self.org_id, &prior_key)
+                    .await
+                    .map(|_| ()),
+            );
+        } else if self.created_saml_key {
             record(saml.delete_realm_saml_key(self.org_id).await.map(|_| ()));
         }
         for sp_id in self.created_saml_clients.into_iter().rev() {
@@ -332,8 +463,18 @@ impl ImportUndo {
                     .map(|_| ()),
             );
         }
+        for (sp_id, prior) in self.updated_saml_clients.into_iter().rev() {
+            record(
+                saml.update_service_provider(self.org_id, sp_id, &prior)
+                    .await
+                    .map(|_| ()),
+            );
+        }
         for client_id in self.created_clients.into_iter().rev() {
             record(clients.delete(&client_id).await.map(|_| ()));
+        }
+        for updated in self.updated_clients.into_iter().rev() {
+            record(updated.restore(table, &kc, self.org_id).await);
         }
         for group_id in self.created_groups.into_iter().rev() {
             let res = match groups.delete_group(self.org_id, group_id).await {
@@ -1229,6 +1370,10 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 }
                 let client_id = match existing_id {
                     Some(existing_id) => {
+                        let snapshot =
+                            ExistingClientUndo::snapshot(&self.table, &kc, org_id, &existing_id)
+                                .await?;
+                        undo.updated_clients.push(snapshot);
                         if client.rotated_secret_masked {
                             if let Some(stored) = clients.get(&existing_id).await? {
                                 keep_masked_rotated_secret(&mut validated, &stored.metadata);
@@ -1429,8 +1574,20 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 }
                 let sp_id = match existing {
                     Some(existing) => {
+                        let prior = UpdateSamlServiceProvider {
+                            entity_id: existing.entity_id.clone(),
+                            acs_url: existing.acs_url.clone(),
+                            slo_url: existing.slo_url.clone(),
+                            sp_x509_cert_pem: existing.sp_x509_cert_pem.clone(),
+                            sign_response: existing.sign_response,
+                            sign_assertion: existing.sign_assertion,
+                            name_id_format: existing.name_id_format.clone(),
+                            enabled: existing.enabled,
+                            settings: existing.settings.clone(),
+                        };
                         saml.update_service_provider(org_id, existing.id, &wanted)
                             .await?;
+                        undo.updated_saml_clients.push((existing.id, prior));
                         summary.clients_updated += 1;
                         existing.id
                     }
@@ -1469,7 +1626,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     Some(kek) => {
                         let sealed_private =
                             seal_private_key(kek, &seal_label(&key.kid), &key.private_pkcs8)?;
-                        let had_key = saml.realm_saml_key(org_id).await?.is_some();
+                        let prior_key = saml.realm_saml_key(org_id).await?;
                         saml.set_realm_saml_key(
                             org_id,
                             &NewSamlSigningKey {
@@ -1480,7 +1637,14 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             },
                         )
                         .await?;
-                        if !had_key {
+                        if let Some((prior, prior_sealed)) = prior_key {
+                            undo.prior_saml_key = Some(NewSamlSigningKey {
+                                kid: prior.kid,
+                                certificate_pem: prior.certificate_pem,
+                                sealed_private: prior_sealed,
+                                created_at: prior.created_at,
+                            });
+                        } else {
                             undo.created_saml_key = true;
                         }
                         push_finding(

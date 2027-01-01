@@ -1,4 +1,4 @@
-# HekateKey (`hekatekey.dev` · `v0.8.0`)
+# HekateKey (`hekatekey.dev` · `v0.9.0`)
 
 > Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and Keycloak-compatible regulated APIs — one Apache-2.0 Rust binary (100% pure `rustls` + `aws-lc-rs`, zero OpenSSL) over PostgreSQL, MongoDB, Amazon DynamoDB (including native AWS Lambda Web Functions), or Google Cloud Firestore Native, post-quantum by default.
 
@@ -14,8 +14,8 @@
 - Live WebCrypto Verifier: https://hekatekey.dev/token-check.html
 - OpenAPI 3.1: https://hekatekey.dev/openapi.json
 - Repository: https://github.com/hekatekey/hekatekey
-- Crates.io: https://crates.io/crates/hekatekey (still at 0.2.1; use the release, the container image or the v0.8.0 tag)
-- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.8.0`
+- Crates.io: https://crates.io/crates/hekatekey
+- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.9.0`
 
 ## AI Agent Authentication, Governance & MCP (First-Class Principals)
 - **Human sponsor accountability (`sponsor_user_id`):** Every agent belongs to an active organization member. Disabling or offboarding the sponsor (including via SCIM 2.0) immediately causes agent token requests to fail with `401 invalid_client`.
@@ -30,7 +30,7 @@
 - **Native AWS Lambda Web Functions (`crates/hekatekey-lambda` + `deploy/aws-lambda/`):** Single stripped ARM64 `provided.al2023` `bootstrap` binary (`~14.6 MiB` zip, `GLIBC <= 2.34`) running directly over Lambda Function URLs + DynamoDB with multi-value `Set-Cookie`, HSTS, verified `RequestContext` / ALB client IPs, and hybrid `ML-KEM-768` root-key sealing.
 
 ## Keycloak 26.8.4 Parity & Verified Official Clients
-- **Parity matrix (`docs/keycloak-parity.md`):** 1,119 tracked rows, **26 Open P0** remaining. Includes Hosted Account Console Web UI (`/realms/{realm}/account`), **41 login languages** with automatic `dir="rtl"` (`ar`/`fa`), pure-Rust ISO/IEC 18004 SVG TOTP QR codes under `script-src 'none'`, complete **UMA 2.0** (`uma-ticket` with `claim_token`, `pct`, re-evaluated `rpt` upgrade, `submit_request`, Bearer grant, Protection API), complete `/authentication/flows/*` Admin API, First Broker Login & Organization email-domain routing, SAML mappers & multi-cert rollover, and all Keycloak social presets plus Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, and Instagram.
+- **Parity matrix (`docs/keycloak-parity.md`):** 1,119 tracked rows, **0 Open P0** remaining. Includes Hosted Account Console Web UI (`/realms/{realm}/account`), **41 login languages** with automatic `dir="rtl"` (`ar`/`fa`), pure-Rust ISO/IEC 18004 SVG TOTP QR codes under `script-src 'none'`, complete **UMA 2.0** (`uma-ticket` with `claim_token`, `pct`, re-evaluated `rpt` upgrade, `submit_request`, Bearer grant, Protection API), complete `/authentication/flows/*` Admin API, First Broker Login & Organization email-domain routing, SAML mappers & multi-cert rollover, and all Keycloak social presets plus Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, and Instagram.
 - **Verified official clients (including live AWS Lambda + DynamoDB):** `kcadm.sh` 26.8.4 (**42/42**), Java `org.keycloak:keycloak-admin-client:26.0.13` (**32/32**, **11/11** strict Jackson), Java `org.keycloak:keycloak-authz-client:26.0.13` & `org.keycloak:keycloak-policy-enforcer:26.0.13` (**9/9**), `keycloak-connect@26.1.1` (**17/17**), Terraform `keycloak/keycloak` (**22/22** apply / **0** drift / **22/22** destroy), `python-keycloak` (**88/88**), `@keycloak/keycloak-admin-client` (**78/78**), and black-box security & FIPS 204 probe (**274 PASS / 0 FAIL / 9 WARN**).
 
 ## Hexagonal OTP (`v0.8.0`)

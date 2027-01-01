@@ -50,7 +50,7 @@ pub(crate) fn client_key(client_id: &str) -> Key {
 pub(crate) fn policy_key(client_id: &str) -> Key {
     Key::new(client_pk(client_id), "POLICY")
 }
-fn secret_key(client_id: &str) -> Key {
+pub(crate) fn secret_key(client_id: &str) -> Key {
     Key::new(client_pk(client_id), "SECRET")
 }
 /// The agent that is this client: at most one.

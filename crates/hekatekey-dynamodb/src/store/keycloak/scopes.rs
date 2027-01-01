@@ -1594,6 +1594,82 @@ impl DynamoKeycloakStore {
         }
     }
 
+    pub(crate) async fn snapshot_client_scope_links(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<Item>, Error> {
+        query_org(&self.table, org_id, &client_link_prefix(client_id)).await
+    }
+
+    pub(crate) async fn restore_client_scope_links(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+        prior: Vec<Item>,
+    ) -> Result<(), Error> {
+        let current = query_org(&self.table, org_id, &client_link_prefix(client_id)).await?;
+        let prior_keys: HashSet<Key> = prior
+            .iter()
+            .map(Item::key)
+            .collect::<Result<HashSet<_>, _>>()?;
+        let stale: Vec<Key> = current
+            .iter()
+            .map(Item::key)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|key| !prior_keys.contains(key))
+            .collect();
+        if !stale.is_empty() {
+            self.table.delete_many(&stale).await?;
+        }
+        for item in prior {
+            self.table.put(item, None).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn snapshot_client_mappers(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<Item>, Error> {
+        query_org(
+            &self.table,
+            org_id,
+            &mapper_prefix(&MapperContainer::Client(client_id.to_string())),
+        )
+        .await
+    }
+
+    pub(crate) async fn restore_client_mappers(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+        prior: Vec<Item>,
+    ) -> Result<(), Error> {
+        let container = MapperContainer::Client(client_id.to_string());
+        let current = query_org(&self.table, org_id, &mapper_prefix(&container)).await?;
+        let prior_keys: HashSet<Key> = prior
+            .iter()
+            .map(Item::key)
+            .collect::<Result<HashSet<_>, _>>()?;
+        let stale: Vec<Key> = current
+            .iter()
+            .map(Item::key)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|key| !prior_keys.contains(key))
+            .collect();
+        if !stale.is_empty() {
+            self.table.delete_many(&stale).await?;
+        }
+        for item in prior {
+            self.table.put(item, None).await?;
+        }
+        Ok(())
+    }
+
     pub async fn set_client_extras(
         &self,
         client_id: &str,

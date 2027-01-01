@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HekateKey Documentation — Complete Reference</title>
-<meta name="description" content="Searchable reference documentation for HekateKey v0.8.0+: 4 storage backends (PostgreSQL, MongoDB, DynamoDB/AWS Lambda, Firestore Native), post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768, PQC-Only), Keycloak 26.8.4 parity, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, and Axum SDK.">
+<meta name="description" content="Searchable reference documentation for HekateKey v0.9.0+: 4 storage backends (PostgreSQL, MongoDB, DynamoDB/AWS Lambda, Firestore Native), post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768, PQC-Only), Keycloak 26.8.4 parity, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, and Axum SDK.">
 <link rel="canonical" href="https://hekatekey.dev/docs.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
 <meta property="og:title" content="HekateKey Documentation — Complete Reference">
-<meta property="og:description" content="Complete reference documentation for HekateKey v0.8.0+ with ⌘K instant search and deep anchors on every section.">
+<meta property="og:description" content="Complete reference documentation for HekateKey v0.9.0+ with ⌘K instant search and deep anchors on every section.">
 <meta property="og:url" content="https://hekatekey.dev/docs.html">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
@@ -218,7 +218,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       <a class="brand" href="index.html">
         <img src="logo-mark.svg" alt="HekateKey mark" width="28" height="28">
         <span>HekateKey</span>
-        <span class="brand-sub">docs · v0.8.0+</span>
+        <span class="brand-sub">docs · v0.9.0+</span>
       </a>
     </div>
 
@@ -291,7 +291,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
 
   <main class="doc-main">
     <section class="doc-section" id="overview">
-      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.8.0+</div>
+      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.9.0+</div>
       <h1><span data-doc-s="overview_h">Overview &amp; Architectural Guarantees</span> <a class="anchor-link" href="#overview">#</a></h1>
       <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>, plus native ARM64 <code>hekatekey-lambda</code>) over PostgreSQL, MongoDB, Amazon DynamoDB, or Google Cloud Firestore Native — 100% pure <code>rustls</code> + <code>aws-lc-rs</code> with zero OpenSSL: Keycloak 26.8.4 parity (41 locales, Account Console, UMA 2.0), Hexagonal OTP (SMTP, official Meta WhatsApp Cloud API, official Telegram Gateway/Bot API), WebAuthn Passkeys, OAuth 2.1, FAPI 2.0, AI agent delegation &amp; MCP, and end-to-end NIST post-quantum crypto.</p>
       <div class="table-wrap">
@@ -311,11 +311,12 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       <div class="doc-kicker" data-doc-s="install_k">Getting Started</div>
       <h2><span data-doc-s="install_h">Installation &amp; Prebuilt Binaries</span> <a class="anchor-link" href="#install">#</a></h2>
       <p data-doc-html="install_p">Pull the container image from <code>ghcr.io</code>, deploy native ARM64 <code>hekatekey-lambda</code> on AWS Lambda Function URLs (<code>deploy/aws-lambda/</code>), or download verified archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64 with glibc 2.34+, macOS arm64/x86_64, Windows x86_64).</p>
-      <pre data-code-lang="bash"><code># Build v0.8.0 from source (installs the `hekatekey` binary)
-cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.8.0 hekatekey
+      <pre data-code-lang="bash"><code># Install from crates.io (or build v0.9.0 from its Git tag)
+cargo install --locked hekatekey
+# cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.9.0 hekatekey
 
 # Pull the multi-arch container image from GHCR
-docker pull ghcr.io/hekatekey/hekatekey:0.8.0
+docker pull ghcr.io/hekatekey/hekatekey:0.9.0
 
 # Or build native ARM64 AWS Lambda Web Functions binary (`bootstrap`)
 ./deploy/aws-lambda/build-arm64.sh</code></pre>
@@ -380,7 +381,7 @@ pqcOnly = false # set true to enforce ML-DSA-65/87 only</code></pre>
     </section>
 
     <section class="doc-section" id="pqc">
-      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.8.0+</div>
+      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.9.0+</div>
       <h2><span data-doc-s="pqc_h">Post-Quantum Cryptography (FIPS 203 &amp; 204)</span> <a class="anchor-link" href="#pqc">#</a></h2>
       <ul>
         <li data-doc-html="pqc_li1"><strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203) &amp; <code>--tls-pqc-only</code>:</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF, Meta/Telegram OTP), SMTP, and database connections run exclusively on pure <code>rustls</code> + <code>aws-lc-rs</code> with zero OpenSSL. Pass <code>--tls-pqc-only</code> to require <code>X25519MLKEM768</code> exclusively.</li>
@@ -443,18 +444,18 @@ pqcOnly = false # set true to enforce ML-DSA-65/87 only</code></pre>
         <table>
           <thead><tr><th data-doc-s="crates_th1">Crate</th><th data-doc-s="crates_th2">Version</th><th data-doc-s="crates_th3">Purpose</th></tr></thead>
           <tbody>
-            <tr><td><code>hekatekey-core</code></td><td>0.8.0</td><td data-doc-html="crates_r1">Shared error types across the workspace.</td></tr>
-            <tr><td><code>hekatekey-identity</code></td><td>0.8.0</td><td data-doc-html="crates_r2">Pure domain logic, OAuth/OIDC/FAPI/UMA/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.</td></tr>
-            <tr><td><code>hekatekey-postgres</code></td><td>0.8.0</td><td data-doc-html="crates_r3">PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
-            <tr><td><code>hekatekey-mongodb</code></td><td>0.8.0</td><td>MongoDB &amp; Firestore Enterprise (MongoDB-compatible) storage implementations and migrations.</td></tr>
-            <tr><td><code>hekatekey-dynamodb</code></td><td>0.8.0</td><td>Amazon DynamoDB single-table storage adapter and automatic table creation (<code>--create-table</code>).</td></tr>
-            <tr><td><code>hekatekey-firestore</code></td><td>0.8.0</td><td>Google Cloud Firestore Native storage adapter on pure <code>rustls</code> + <code>aws-lc-rs</code> (zero OpenSSL).</td></tr>
-            <tr><td><code>hekatekey-storage-contract</code></td><td>0.8.0</td><td>Shared storage contract test suite verified across all four adapters.</td></tr>
-            <tr><td><code>hekatekey-resource</code></td><td>0.8.0</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline <code>ML-DSA-65/87</code>/<code>ES256</code>/<code>RS256</code>/<code>PS256</code> &amp; introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
-            <tr><td><code>hekatekey-server</code></td><td>0.8.0</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), 41-locale hosted UI, Account Console, <code>/console</code>, SMTP mailer, and Hexagonal OTP adapters.</td></tr>
-            <tr><td><code>hekatekey-mcp</code></td><td>0.8.0</td><td>Official MCP stdio JSON-RPC 2.0 server (47 tools, <code>--read-only</code>, Bearer &amp; <code>client_credentials</code>).</td></tr>
-            <tr><td><code>hekatekey</code></td><td>0.8.0</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>import-keycloak</code>, <code>openapi</code>, <code>mcp</code>).</td></tr>
-            <tr><td><code>hekatekey-lambda</code></td><td>0.8.0</td><td>Native ARM64 AWS Lambda Web Functions binary (<code>bootstrap</code>) for Function URLs, API Gateway, and ALB.</td></tr>
+            <tr><td><code>hekatekey-core</code></td><td>0.9.0</td><td data-doc-html="crates_r1">Shared error types across the workspace.</td></tr>
+            <tr><td><code>hekatekey-identity</code></td><td>0.9.0</td><td data-doc-html="crates_r2">Pure domain logic, OAuth/OIDC/FAPI/UMA/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.</td></tr>
+            <tr><td><code>hekatekey-postgres</code></td><td>0.9.0</td><td data-doc-html="crates_r3">PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
+            <tr><td><code>hekatekey-mongodb</code></td><td>0.9.0</td><td>MongoDB &amp; Firestore Enterprise (MongoDB-compatible) storage implementations and migrations.</td></tr>
+            <tr><td><code>hekatekey-dynamodb</code></td><td>0.9.0</td><td>Amazon DynamoDB single-table storage adapter and automatic table creation (<code>--create-table</code>).</td></tr>
+            <tr><td><code>hekatekey-firestore</code></td><td>0.9.0</td><td>Google Cloud Firestore Native storage adapter on pure <code>rustls</code> + <code>aws-lc-rs</code> (zero OpenSSL).</td></tr>
+            <tr><td><code>hekatekey-storage-contract</code></td><td>0.9.0</td><td>Shared storage contract test suite verified across all four adapters.</td></tr>
+            <tr><td><code>hekatekey-resource</code></td><td>0.9.0</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline <code>ML-DSA-65/87</code>/<code>ES256</code>/<code>RS256</code>/<code>PS256</code> &amp; introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
+            <tr><td><code>hekatekey-server</code></td><td>0.9.0</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), 41-locale hosted UI, Account Console, <code>/console</code>, SMTP mailer, and Hexagonal OTP adapters.</td></tr>
+            <tr><td><code>hekatekey-mcp</code></td><td>0.9.0</td><td>Official MCP stdio JSON-RPC 2.0 server (47 tools, <code>--read-only</code>, Bearer &amp; <code>client_credentials</code>).</td></tr>
+            <tr><td><code>hekatekey</code></td><td>0.9.0</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>import-keycloak</code>, <code>openapi</code>, <code>mcp</code>).</td></tr>
+            <tr><td><code>hekatekey-lambda</code></td><td>0.9.0</td><td>Native ARM64 AWS Lambda Web Functions binary (<code>bootstrap</code>) for Function URLs, API Gateway, and ALB.</td></tr>
           </tbody>
         </table>
       </div>
