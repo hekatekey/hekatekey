@@ -1487,4 +1487,158 @@ async fn default_groups_enforce_vouching_on_post_marking_role_grant_and_move() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (e) Limited admin CANNOT add `view-users` as a composite of `default-roles-{realm}` -> 403!
+    let (status, default_role) = send(
+        app,
+        bearer(
+            "GET",
+            &format!("/admin/realms/{realm}/roles/default-roles-{realm}"),
+            tok,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{default_role}");
+    let default_role_id = default_role["id"].as_str().unwrap();
+
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{default_role_id}/composites"),
+            &limited,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (f) Limited admin CANNOT escalate via transitive composite closure of `default-roles-{realm}`:
+    //     default-roles-{realm} -> chain-a -> chain-b, then adding view-users to chain-b -> 403!
+    for rname in ["chain-a", "chain-b", "grp-a", "grp-b"] {
+        let (status, _) = send(
+            app,
+            bearer(
+                "POST",
+                &format!("/admin/realms/{realm}/roles"),
+                tok,
+                Some(json!({ "name": rname })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let fetch_role = |name: &str| {
+        let name = name.to_string();
+        async move {
+            let (status, body) = send(
+                app,
+                bearer(
+                    "GET",
+                    &format!("/admin/realms/{realm}/roles/{name}"),
+                    tok,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let chain_a = fetch_role("chain-a").await;
+    let chain_b = fetch_role("chain-b").await;
+    let grp_a = fetch_role("grp-a").await;
+    let grp_b = fetch_role("grp-b").await;
+    let chain_a_id = chain_a["id"].as_str().unwrap();
+    let chain_b_id = chain_b["id"].as_str().unwrap();
+    let grp_a_id = grp_a["id"].as_str().unwrap();
+    let grp_b_id = grp_b["id"].as_str().unwrap();
+
+    // Link default-roles-{realm} -> chain-a -> chain-b.
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{default_role_id}/composites"),
+            tok,
+            Some(json!([chain_a])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{chain_a_id}/composites"),
+            tok,
+            Some(json!([chain_b])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Limited admin attempts to add view-users to transitive child `chain-b` -> 403!
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{chain_b_id}/composites"),
+            &limited,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (g) Link grp-a -> grp-b and map grp-a to default group `/plain`;
+    //     limited admin attempts to add view-users to transitive child `grp-b` -> 403!
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{grp_a_id}/composites"),
+            tok,
+            Some(json!([grp_b])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/groups/{plain_id}/role-mappings/realm"),
+            tok,
+            Some(json!([grp_a])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{grp_b_id}/composites"),
+            &limited,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // (h) Full operator still succeeds adding composite onto default-roles-{realm} -> 204!
+    let (status, _) = send(
+        app,
+        bearer(
+            "POST",
+            &format!("/admin/realms/{realm}/roles-by-id/{default_role_id}/composites"),
+            tok,
+            Some(json!([view_users_role])),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }

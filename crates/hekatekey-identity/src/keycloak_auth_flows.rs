@@ -196,6 +196,7 @@ pub struct FlowAuthSummary {
     pub has_active_x509: bool,
     pub has_active_password: bool,
     pub has_active_passkey: bool,
+    pub has_active_direct_grant_otp: bool,
     pub requires_x509: bool,
     pub requires_password: bool,
     pub requires_passkey: bool,
@@ -208,6 +209,20 @@ pub struct FlowAuthSummary {
     /// `Some(config_id)` for the first reachable X.509 execution along an
     /// `allows_x509_alone` branch (`Some(None)` if it uses default config).
     pub x509_config_id: Option<Option<String>>,
+}
+
+impl FlowAuthSummary {
+    /// Whether this flow or subflow contains any active primary or direct-grant
+    /// authentication factor (X.509, password, passwordless passkey, or
+    /// direct-grant OTP). Browser second-factor MFA (`auth-otp-form`,
+    /// `webauthn-authenticator`) is intentionally excluded so browser X.509 +
+    /// TOTP/WebAuthn 2FA remains supported.
+    pub fn has_active_primary_factor(&self) -> bool {
+        self.has_active_x509
+            || self.has_active_password
+            || self.has_active_passkey
+            || self.has_active_direct_grant_otp
+    }
 }
 
 fn is_password_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
@@ -224,6 +239,10 @@ fn is_password_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
 fn is_passkey_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
     x509_provider != "direct-grant-auth-x509-username"
         && provider == "webauthn-authenticator-passwordless"
+}
+
+fn is_direct_grant_otp_provider_for_x509(provider: &str, x509_provider: &str) -> bool {
+    x509_provider == "direct-grant-auth-x509-username" && provider == "direct-grant-validate-otp"
 }
 
 pub fn summarize_x509_flow_rec(
@@ -308,10 +327,12 @@ pub fn summarize_x509_flow_rec(
             let is_x509 = provider == x509_provider;
             let is_pwd = is_password_provider_for_x509(provider, x509_provider);
             let is_passkey = is_passkey_provider_for_x509(provider, x509_provider);
+            let is_dg_otp = is_direct_grant_otp_provider_for_x509(provider, x509_provider);
             FlowAuthSummary {
                 has_active_x509: is_x509,
                 has_active_password: is_pwd,
                 has_active_passkey: is_passkey,
+                has_active_direct_grant_otp: is_dg_otp,
                 requires_x509: is_x509,
                 requires_password: is_pwd,
                 requires_passkey: is_passkey,
@@ -354,7 +375,10 @@ pub fn summarize_x509_flow_rec(
 
     let cond_has_x509 = conditional_children.iter().any(|c| c.has_active_x509);
     let cond_has_pwd_or_pk = conditional_children.iter().any(|c| {
-        c.has_active_password || c.has_active_passkey || c.has_conditional_password_or_passkey
+        c.has_active_password
+            || c.has_active_passkey
+            || c.has_active_direct_grant_otp
+            || c.has_conditional_password_or_passkey
     });
     let has_conditional_password_or_passkey = cond_has_pwd_or_pk
         || effective_primary
@@ -366,6 +390,12 @@ pub fn summarize_x509_flow_rec(
         || conditional_children.iter().any(|c| c.has_active_password);
     let has_active_passkey = effective_primary.iter().any(|c| c.has_active_passkey)
         || conditional_children.iter().any(|c| c.has_active_passkey);
+    let has_active_direct_grant_otp = effective_primary
+        .iter()
+        .any(|c| c.has_active_direct_grant_otp)
+        || conditional_children
+            .iter()
+            .any(|c| c.has_active_direct_grant_otp);
 
     let (req_x509, req_pwd, req_passkey) = if has_required {
         (
@@ -383,8 +413,21 @@ pub fn summarize_x509_flow_rec(
         (false, false, false)
     };
 
+    // Any REQUIRED level that combines an X.509 branch with a second primary or
+    // direct-grant factor branch (even if that branch offers ALTERNATIVEs like
+    // [password, passkey] or [password, direct-grant-validate-otp]) cannot be
+    // enforced safely by single-factor X.509 handlers and must fail closed.
+    let required_factor_children = effective_primary
+        .iter()
+        .filter(|c| c.has_active_primary_factor())
+        .count();
+    let any_required_has_x509 = effective_primary.iter().any(|c| c.has_active_x509);
+    let required_multi_factor_with_x509 =
+        has_required && required_factor_children >= 2 && any_required_has_x509;
+
     let has_combined_required = child_combined
         || (req_x509 && (req_pwd || req_passkey))
+        || required_multi_factor_with_x509
         || cond_has_x509
         || (has_active_x509 && has_conditional_password_or_passkey);
 
@@ -430,6 +473,7 @@ pub fn summarize_x509_flow_rec(
         has_active_x509,
         has_active_password,
         has_active_passkey,
+        has_active_direct_grant_otp,
         requires_x509: req_x509,
         requires_password: req_pwd,
         requires_passkey: req_passkey,
@@ -1122,6 +1166,120 @@ mod tests {
                 .any(|e| e.contains("Combining REQUIRED X.509")),
             "{cond_errs:?}"
         );
+    }
+
+    #[test]
+    fn refuses_required_multi_factor_subflow_combinations_with_x509_and_allows_browser_2fa() {
+        // Case 1: X.509 REQUIRED + subflow REQUIRED [password ALTERNATIVE, passkey ALTERNATIVE]
+        let case1: Map<String, Value> = serde_json::from_value(json!({
+            "browserFlow": "x509-and-alt-factors",
+            "authenticationFlows": [
+                {
+                    "alias": "x509-and-alt-factors",
+                    "providerId": "basic-flow",
+                    "topLevel": true,
+                    "authenticationExecutions": [
+                        { "authenticator": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                        { "authenticatorFlow": true, "flowAlias": "pwd-or-passkey", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                },
+                {
+                    "alias": "pwd-or-passkey",
+                    "providerId": "basic-flow",
+                    "topLevel": false,
+                    "authenticationExecutions": [
+                        { "authenticator": "auth-username-password-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "authenticator": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let errs1 = plan_imported_flows("acme", &case1, |_, _| false, |_, _| false).unwrap_err();
+        assert!(
+            errs1.iter().any(|e| e.contains("Combining REQUIRED X.509")),
+            "case1 should be rejected: {errs1:?}"
+        );
+
+        // Case 2: Direct grant X.509 REQUIRED + subflow REQUIRED [password ALTERNATIVE, direct-grant-validate-otp ALTERNATIVE]
+        let case2: Map<String, Value> = serde_json::from_value(json!({
+            "directGrantFlow": "dg-x509-and-alt",
+            "authenticationFlows": [
+                {
+                    "alias": "dg-x509-and-alt",
+                    "providerId": "basic-flow",
+                    "topLevel": true,
+                    "authenticationExecutions": [
+                        { "authenticator": "direct-grant-auth-x509-username", "requirement": "REQUIRED", "priority": 10 },
+                        { "authenticatorFlow": true, "flowAlias": "dg-pwd-or-otp", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                },
+                {
+                    "alias": "dg-pwd-or-otp",
+                    "providerId": "basic-flow",
+                    "topLevel": false,
+                    "authenticationExecutions": [
+                        { "authenticator": "direct-grant-validate-password", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "authenticator": "direct-grant-validate-otp", "requirement": "ALTERNATIVE", "priority": 20 }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let errs2 = plan_imported_flows("acme", &case2, |_, _| false, |_, _| false).unwrap_err();
+        assert!(
+            errs2.iter().any(|e| e.contains("Combining REQUIRED X.509")),
+            "case2 should be rejected: {errs2:?}"
+        );
+
+        // Case 3: password REQUIRED + subflow REQUIRED [X.509 ALTERNATIVE, passkey ALTERNATIVE]
+        let case3: Map<String, Value> = serde_json::from_value(json!({
+            "browserFlow": "pwd-and-x509-alt",
+            "authenticationFlows": [
+                {
+                    "alias": "pwd-and-x509-alt",
+                    "providerId": "basic-flow",
+                    "topLevel": true,
+                    "authenticationExecutions": [
+                        { "authenticator": "auth-username-password-form", "requirement": "REQUIRED", "priority": 10 },
+                        { "authenticatorFlow": true, "flowAlias": "x509-or-passkey", "requirement": "REQUIRED", "priority": 20 }
+                    ]
+                },
+                {
+                    "alias": "x509-or-passkey",
+                    "providerId": "basic-flow",
+                    "topLevel": false,
+                    "authenticationExecutions": [
+                        { "authenticator": "auth-x509-client-username-form", "requirement": "ALTERNATIVE", "priority": 10 },
+                        { "authenticator": "webauthn-authenticator-passwordless", "requirement": "ALTERNATIVE", "priority": 20 }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let errs3 = plan_imported_flows("acme", &case3, |_, _| false, |_, _| false).unwrap_err();
+        assert!(
+            errs3.iter().any(|e| e.contains("Combining REQUIRED X.509")),
+            "case3 should be rejected: {errs3:?}"
+        );
+
+        // Valid browser 2FA: X.509 REQUIRED + auth-otp-form REQUIRED + webauthn-authenticator REQUIRED MUST still succeed.
+        let valid_2fa: Map<String, Value> = serde_json::from_value(json!({
+            "browserFlow": "x509-browser-2fa",
+            "authenticationFlows": [{
+                "alias": "x509-browser-2fa",
+                "providerId": "basic-flow",
+                "topLevel": true,
+                "authenticationExecutions": [
+                    { "authenticator": "auth-x509-client-username-form", "requirement": "REQUIRED", "priority": 10 },
+                    { "authenticator": "auth-otp-form", "requirement": "REQUIRED", "priority": 20 },
+                    { "authenticator": "webauthn-authenticator", "requirement": "REQUIRED", "priority": 30 }
+                ]
+            }]
+        }))
+        .unwrap();
+        plan_imported_flows("acme", &valid_2fa, |_, _| false, |_, _| false)
+            .expect("browser X.509 + TOTP/WebAuthn 2FA must remain allowed");
     }
 
     #[test]

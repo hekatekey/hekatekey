@@ -1729,14 +1729,20 @@ async fn change_composites(
         if !added_ids.is_empty() {
             let added_grants = closure(state, realm.org_id, &added_ids).await?;
             if !AdminRoles::among(realm.org_id, &added_grants).is_empty() {
+                let mut protected_roots = vec![default_role_id(realm.org_id)];
                 for dg in super::groups::default_group_ids(state, realm.org_id).await? {
-                    if group_grants(state, realm.org_id, dg)
-                        .await?
-                        .contains(&row.role_id)
-                    {
-                        admin.check_vouching()?;
-                        break;
+                    for gid in group_chain(state, realm.org_id, dg).await? {
+                        protected_roots.extend(
+                            direct(state, realm.org_id, RoleHolder::Group(gid))
+                                .await?
+                                .into_iter()
+                                .map(|r| r.role_id),
+                        );
                     }
+                }
+                let protected = closure(state, realm.org_id, &protected_roots).await?;
+                if protected.contains(&row.role_id) {
+                    admin.check_vouching()?;
                 }
             }
         }
