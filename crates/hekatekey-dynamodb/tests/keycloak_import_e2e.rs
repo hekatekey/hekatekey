@@ -130,7 +130,13 @@ async fn disabled_imported_client_persists_disabled_with_alias_and_extras() {
         expires_at: None,
     });
 
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
     let run = ImportRun::new(TotpSeeds::Sealed(Arc::new(TotpSeedKeeper::default())));
     let summary = stores.importer.import(&plan, &policy, &run).await.unwrap();
     assert!(!summary.refused, "{:?}", summary.findings);
@@ -309,7 +315,13 @@ async fn failed_new_realm_import_leaves_zero_state_and_allows_retry() {
     };
     let oidc = DynamoOidcStore::new(guard.0.clone());
     let oauth = DynamoOAuthClientStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
     let keeper = Arc::new(TotpSeedKeeper::default());
 
     let broken_realm = json!({
@@ -427,7 +439,13 @@ async fn failed_import_into_existing_realm_and_mid_write_failure_roll_back_compl
     let oidc = DynamoOidcStore::new(guard.0.clone());
     let oauth = DynamoOAuthClientStore::new(guard.0.clone());
     let groups = DynamoGroupStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
     let keeper = Arc::new(TotpSeedKeeper::default());
 
     // 1. Seed an existing realm with user `alice` and group `existing-group`.
@@ -626,7 +644,13 @@ async fn rollback_restores_linked_member_role_and_active_state_and_refuses_overw
     let oidc = DynamoOidcStore::new(guard.0.clone());
     let scim = DynamoScimStore::new(guard.0.clone());
     let admin = DynamoAdminStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
     let keeper = Arc::new(TotpSeedKeeper::default());
 
     // Create an org with an active Admin member who has NO SCIM doc yet.
@@ -1189,7 +1213,13 @@ async fn partial_overwrite_oidc_client_same_and_new_id_and_cli_dup_refusal() {
     let kc = DynamoKeycloakStore::new(guard.0.clone());
     let oidc = DynamoOidcStore::new(guard.0.clone());
     let clients = DynamoOAuthClientStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
 
     // 1. CLI import (`ImportRun::new`, not `new_realm`/`partial`) refuses
     //    intra-plan duplicate usernames/emails/clientIds BEFORE creating the org!
@@ -1340,7 +1370,13 @@ async fn partial_replaced_owner_refused_in_phase1_and_mid_write_failure_restores
     let clients = DynamoOAuthClientStore::new(guard.0.clone());
     let saml = DynamoSamlStore::new(guard.0.clone());
     let groups = DynamoGroupStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
 
     let sp_entity = "https://sp.rollback.test/saml";
     let seed_json = json!({
@@ -1576,7 +1612,13 @@ async fn linked_member_rollback_restores_attributes_roles_and_groups() {
     let kc = DynamoKeycloakStore::new(guard.0.clone());
     let groups = DynamoGroupStore::new(guard.0.clone());
     let scim = DynamoScimStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
 
     let org = orgs.create_organization("Linked Authz Org").await.unwrap();
     oidc.set_organization_slug(org.org_id, Some("linked-authz"))
@@ -1726,7 +1768,13 @@ async fn partial_replaced_mid_delete_error_restores_saml_sp_and_sentinels() {
     };
     let kc = DynamoKeycloakStore::new(guard.0.clone());
     let saml = DynamoSamlStore::new(guard.0.clone());
-    let policy = RegistrationPolicy::default();
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
 
     let sp_entity = "https://sp.middelete.test";
     let seed_json = json!({
@@ -1887,6 +1935,218 @@ async fn partial_replaced_mid_delete_error_restores_saml_sp_and_sentinels() {
         restored_roles,
         vec!["sp-heavy-role".to_string()],
         "SAML client role must remain intact after mid-delete rollback"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn dynamodb_cli_import_p0_entities_and_full_rollback_of_doc_composites_and_consents() {
+    use hekatekey_dynamodb::store::DynamoAuthorizationStore;
+    use hekatekey_identity::authorization::ConsentStore;
+    use hekatekey_identity::keycloak_default_roles::default_role_id;
+    use hekatekey_identity::keycloak_storage::{DEFAULT_GROUPS_DOC_FIELD, ORGANIZATIONS_DOC_FIELD};
+
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let kc = DynamoKeycloakStore::new(guard.0.clone());
+    let clients = DynamoOAuthClientStore::new(guard.0.clone());
+    let authz = DynamoAuthorizationStore::new(guard.0.clone());
+    let mut policy = RegistrationPolicy::default();
+    policy
+        .grant_types
+        .push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    policy
+        .grant_types
+        .push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[0x42; 32]).unwrap());
+
+    let export_json = json!({
+        "realm": "dynamo-b1-p0",
+        "displayName": "Dynamo B1 P0",
+        "enabled": true,
+        "loginTheme": "dynamo-theme",
+        "eventsEnabled": true,
+        "adminEventsEnabled": true,
+        "localizationTexts": { "en": { "hello": "world" } },
+        "browserFlow": "dynamo-browser",
+        "authenticationFlows": [{
+            "alias": "dynamo-browser",
+            "providerId": "basic-flow",
+            "topLevel": true,
+            "authenticationExecutions": [{
+                "authenticator": "auth-username-password-form",
+                "requirement": "REQUIRED",
+                "priority": 10
+            }]
+        }],
+        "clients": [{
+            "clientId": "jwt-device-ciba",
+            "enabled": false,
+            "publicClient": false,
+            "clientAuthenticatorType": "client-secret-jwt",
+            "secret": "test-jwt-secret-value",
+            "standardFlowEnabled": true,
+            "redirectUris": ["https://app.dynamo-b1.test/cb"],
+            "attributes": {
+                "oauth2.device.authorization.grant.enabled": "true",
+                "oidc.ciba.grant.enabled": "true",
+                "ciba.backchannel.token.delivery.mode": "poll"
+            }
+        }],
+        "roles": {
+            "realm": [{ "name": "default-extra" }]
+        },
+        "defaultRole": {
+            "name": "default-roles-dynamo-b1-p0",
+            "composites": {
+                "realm": ["default-extra"]
+            }
+        },
+        "groups": [{ "name": "engineers", "path": "/engineers" }],
+        "defaultGroups": ["/engineers"],
+        "identityProviderMappers": [{
+            "name": "role-map",
+            "identityProviderAlias": "ext-idp",
+            "identityProviderMapper": "oidc-user-attribute-idp-mapper",
+            "config": { "claim": "team", "user.attribute": "team" }
+        }],
+        "organizations": [{
+            "name": "Dynamo Org",
+            "alias": "dynamo-org",
+            "enabled": true,
+            "domains": [{ "name": "org.dynamo-b1.test", "verified": true }],
+            "members": [{ "username": "alice" }]
+        }],
+        "users": [{
+            "username": "alice",
+            "email": "alice@dynamo-b1.test",
+            "enabled": true,
+            "emailVerified": true,
+            "clientConsents": [{
+                "clientId": "jwt-device-ciba",
+                "grantedClientScopes": ["openid", "profile"]
+            }]
+        }]
+    });
+    let export: RealmExport = serde_json::from_value(export_json).unwrap();
+    let plan = plan_import(&export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    assert!(!plan.is_blocked(), "{:?}", plan.findings);
+
+    let mut run = ImportRun::new(TotpSeeds::AsTheyCame);
+    run.kek = Some(kek.clone());
+    let summary = stores.importer.import(&plan, &policy, &run).await.unwrap();
+    assert!(!summary.refused, "{:?}", summary.findings);
+    let org_id = summary.org_id;
+
+    // 1. Verify disabled client + sealed secret + Device/CIBA grants.
+    let cid = kc
+        .hekatekey_client_id(org_id, "jwt-device-ciba")
+        .await
+        .unwrap()
+        .expect("imported client");
+    let stored_client = clients.get(&cid).await.unwrap().expect("oauth client");
+    assert!(!stored_client.enabled, "disabled client must stay disabled");
+    assert_eq!(
+        stored_client.metadata.token_endpoint_auth_method.as_deref(),
+        Some("client_secret_jwt")
+    );
+    assert!(
+        clients.sealed_secret(&cid).await.unwrap().is_some(),
+        "client_secret_jwt must have a sealed secret"
+    );
+    let grants = stored_client
+        .metadata
+        .grant_types
+        .as_deref()
+        .unwrap_or_default();
+    assert!(grants.iter().any(|g| g.contains("device_code")));
+    assert!(grants.iter().any(|g| g.contains("ciba")));
+
+    // 2. Verify realm document, _hkDefaultGroups, _hkIdpMappers, _hkOrganizations,
+    //    defaultRole composites, and user consents.
+    let doc = kc.realm_document(org_id).await.unwrap();
+    assert_eq!(doc["loginTheme"], "dynamo-theme");
+    assert_eq!(doc["eventsEnabled"], true);
+    assert_eq!(doc["browserFlow"], "dynamo-browser");
+    assert_eq!(doc["localizationTexts"]["en"]["hello"], "world");
+    assert_eq!(doc[DEFAULT_GROUPS_DOC_FIELD].as_array().unwrap().len(), 1);
+    assert_eq!(
+        doc[hekatekey_identity::idp_mapper::REALM_DOC_FIELD]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(doc[ORGANIZATIONS_DOC_FIELD].as_array().unwrap().len(), 1);
+
+    let comp_names: Vec<String> = kc
+        .composite_children(default_role_id(org_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert!(
+        comp_names.iter().any(|n| n == "default-extra"),
+        "{comp_names:?}"
+    );
+
+    let alice_uid = *summary
+        .written
+        .get(&(ResourceType::User, "alice".to_string()))
+        .expect("alice uid");
+    let consent = authz
+        .get_consent(alice_uid, &cid, org_id)
+        .await
+        .unwrap()
+        .expect("imported consent");
+    assert!(consent.scopes.iter().any(|s| s == "openid"));
+    assert!(consent.scopes.iter().any(|s| s == "profile"));
+
+    // 3. Mid-write failure on a follow-up import into the SAME org rolls back
+    //    new defaultRole composites, new consents, and realm document changes!
+    let mut bad_export: RealmExport = serde_json::from_value(json!({
+        "realm": "dynamo-b1-p0",
+        "enabled": true,
+        "loginTheme": "should-roll-back",
+        "roles": { "realm": [{ "name": "rolled-back-role" }] },
+        "defaultRole": {
+            "name": "default-roles-dynamo-b1-p0",
+            "composites": { "realm": ["rolled-back-role"] }
+        },
+        "users": [{
+            "username": "boom-b1",
+            "email": "boom-b1@dynamo-b1.test",
+            "enabled": true
+        }]
+    }))
+    .unwrap();
+    bad_export.users[0].first_name = Some("x".repeat(450_000));
+    let bad_plan = plan_import(&bad_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let err = stores.importer.import(&bad_plan, &policy, &run).await;
+    assert!(err.is_err(), "oversized user must trigger rollback");
+
+    let doc_after = kc.realm_document(org_id).await.unwrap();
+    assert_eq!(
+        doc_after["loginTheme"], "dynamo-theme",
+        "realm document must be restored after rollback"
+    );
+    let comp_after: Vec<String> = kc
+        .composite_children(default_role_id(org_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert!(
+        !comp_after.iter().any(|n| n == "rolled-back-role"),
+        "defaultRole composite must be rolled back: {comp_after:?}"
     );
 
     guard.cleanup().await;

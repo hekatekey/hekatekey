@@ -2,29 +2,34 @@
 //! `hekatekey import-keycloak`, `POST /admin/realms`, and `partialImport`
 //! across DynamoDB and AWS Lambda without any `dynamodb:Scan`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::UserAdminStore;
+use hekatekey_identity::authorization::ConsentStore;
 use hekatekey_identity::client::hash_client_secret;
 use hekatekey_identity::client_scope;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::idp_mapper;
 use hekatekey_identity::keycloak_contents::partial::ResourceType;
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_import::{
-    Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, KeycloakImporter, PlannedUser,
-    Severity, TotpSeeds,
+    render_imported_organizations, seal_client_secret, Finding, GeneratedSecret, ImportPlan,
+    ImportRun, ImportSummary, KeycloakImporter, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_representation::scope as scope_repr;
 use hekatekey_identity::keycloak_second_factors::{mfa_to_store, MfaToStore, PasskeysImported};
 use hekatekey_identity::keycloak_storage::{
-    ClientScopeRow, KeycloakRole, MapperContainer, RoleHolder,
+    ClientScopeRow, KeycloakRole, MapperContainer, RoleHolder, DEFAULT_GROUPS_DOC_FIELD,
+    ORGANIZATIONS_DOC_FIELD,
 };
 use hekatekey_identity::oauth_client::{
     validate_metadata, ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
+    TokenEndpointAuthMethod,
 };
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::protocol_mapper::OPENID_CONNECT;
@@ -42,6 +47,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::admin::DynamoAdminStore;
+use super::authorization::DynamoAuthorizationStore;
 use super::credential::DynamoCredentialStore;
 use super::group::DynamoGroupStore;
 use super::keycloak::DynamoKeycloakStore;
@@ -122,6 +128,7 @@ struct LinkedUserUndo {
     prior_attributes: Option<Item>,
     added_roles: Vec<Uuid>,
     added_groups: Vec<Uuid>,
+    prior_consents: Vec<(String, Option<Item>)>,
 }
 
 /// Tracks every item written or replaced during an import call so any
@@ -132,14 +139,18 @@ struct ImportUndo {
     created_org: bool,
     created_scopes: Vec<Uuid>,
     created_roles: Vec<Uuid>,
+    added_default_role_composites: Vec<Uuid>,
     created_groups: Vec<Uuid>,
     created_clients: Vec<String>,
     created_saml_clients: Vec<Uuid>,
     created_saml_key: bool,
     created_users: Vec<Uuid>,
+    created_consents: Vec<(Uuid, String)>,
     linked_users: Vec<LinkedUserUndo>,
     created_webauthn: Vec<(Uuid, Uuid)>,
     created_mfa: Vec<Uuid>,
+    realm_doc_modified: bool,
+    prior_realm_document: Option<Item>,
     replaced_items: Vec<Item>,
 }
 
@@ -150,14 +161,18 @@ impl ImportUndo {
             created_org: false,
             created_scopes: Vec::new(),
             created_roles: Vec::new(),
+            added_default_role_composites: Vec::new(),
             created_groups: Vec::new(),
             created_clients: Vec::new(),
             created_saml_clients: Vec::new(),
             created_saml_key: false,
             created_users: Vec::new(),
+            created_consents: Vec::new(),
             linked_users: Vec::new(),
             created_webauthn: Vec::new(),
             created_mfa: Vec::new(),
+            realm_doc_modified: false,
+            prior_realm_document: None,
             replaced_items: Vec::new(),
         }
     }
@@ -172,6 +187,7 @@ impl ImportUndo {
         let saml = DynamoSamlStore::new(table.clone());
         let scim = DynamoScimStore::new(table.clone());
         let passkeys = DynamoWebAuthnStore::new(table.clone());
+        let authz = DynamoAuthorizationStore::new(table.clone());
 
         let mut first_error: Option<Error> = None;
         let mut record = |res: Result<(), Error>| {
@@ -183,6 +199,14 @@ impl ImportUndo {
             }
         };
 
+        for (user_id, client_id) in self.created_consents.into_iter().rev() {
+            record(
+                authz
+                    .revoke_consent(user_id, &client_id, self.org_id)
+                    .await
+                    .map(|_| ()),
+            );
+        }
         for (user_id, cred_id) in self.created_webauthn.into_iter().rev() {
             record(
                 passkeys
@@ -206,6 +230,16 @@ impl ImportUndo {
             record(res);
         }
         for linked in self.linked_users.into_iter().rev() {
+            for (client_id, prior) in linked.prior_consents.into_iter().rev() {
+                let res = match prior {
+                    Some(item) => table.put(item, None).await.map(|_| ()),
+                    None => authz
+                        .revoke_consent(linked.user_id, &client_id, self.org_id)
+                        .await
+                        .map(|_| ()),
+                };
+                record(res);
+            }
             for gid in linked.added_groups.into_iter().rev() {
                 let res = match groups
                     .remove_group_member(self.org_id, gid, linked.user_id)
@@ -284,6 +318,12 @@ impl ImportUndo {
             };
             record(res);
         }
+        for child_id in self.added_default_role_composites.into_iter().rev() {
+            record(
+                kc.remove_composite(default_role_id(self.org_id), child_id)
+                    .await,
+            );
+        }
         for role_id in self.created_roles.into_iter().rev() {
             record(kc.delete_role(self.org_id, role_id).await.map(|_| ()));
         }
@@ -311,6 +351,17 @@ impl ImportUndo {
         }
         // Restore every snapshotted `partial.replaced` item AFTER newly created
         // items have been deleted so unique aliases and keys never collide.
+        if !self.created_org && self.realm_doc_modified {
+            let doc_res = match self.prior_realm_document {
+                Some(item) => table.put(item, None).await.map(|_| ()),
+                None => {
+                    table
+                        .delete_many(&[super::keycloak::realm_key(self.org_id)])
+                        .await
+                }
+            };
+            record(doc_res);
+        }
         for item in self.replaced_items.into_iter().rev() {
             record(table.put(item, None).await.map(|_| ()));
         }
@@ -668,6 +719,16 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             "client `{}` already exists in this realm",
                             client.keycloak_client_id
                         ),
+                    ));
+                }
+                if strict
+                    && client.issued.is_none()
+                    && validated.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
+                    && (run.kek.is_none() || client.secret.is_none())
+                {
+                    return Ok(refused_finding(
+                        &client.keycloak_client_id,
+                        "client_secret_jwt needs a sealed secret: pass --unseal-passphrase-file",
                     ));
                 }
             }
@@ -1127,14 +1188,39 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                 issued.sealed.clone(),
                                 issued.expires_at,
                             ),
-                            None => (
-                                match &client.secret {
-                                    Some(secret) => Some(hash_client_secret(secret)?),
-                                    None => None,
-                                },
-                                None,
-                                None,
-                            ),
+                            None => {
+                                let sealed = if validated.auth_method()
+                                    == TokenEndpointAuthMethod::ClientSecretJwt
+                                {
+                                    match (&run.kek, client.secret.as_deref()) {
+                                        (Some(kek), Some(secret)) => Some(seal_client_secret(
+                                            kek,
+                                            &client.client_id,
+                                            secret,
+                                        )?),
+                                        _ => {
+                                            push_finding(
+                                                &mut summary,
+                                                Severity::Skipped,
+                                                format!("client:{}", client.keycloak_client_id),
+                                                "client_secret_jwt needs a sealed secret: pass \
+                                                 --unseal-passphrase-file",
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                (
+                                    match &client.secret {
+                                        Some(secret) => Some(hash_client_secret(secret)?),
+                                        None => None,
+                                    },
+                                    sealed,
+                                    None,
+                                )
+                            }
                         };
                         let new_client = NewOAuthClient {
                             client_id: client.client_id.clone(),
@@ -1378,6 +1464,46 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 summary.written.insert((kind, written_name), role_id);
             }
 
+            // Attach extra composites to the realm's built-in `default-roles-{realm}`.
+            if !plan.default_role_composites.is_empty() {
+                kc.seed_default_roles(org_id).await?;
+                let default_id = default_role_id(org_id);
+                let prior_children: HashSet<Uuid> = kc
+                    .composite_children(default_id)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.role_id)
+                    .collect();
+                for name in &plan.default_role_composites.realm {
+                    if let Some(&child_id) = role_ids.get(&(None, name.clone())) {
+                        if child_id != default_id {
+                            kc.add_composite(default_id, child_id).await?;
+                            if !prior_children.contains(&child_id)
+                                && !undo.added_default_role_composites.contains(&child_id)
+                            {
+                                undo.added_default_role_composites.push(child_id);
+                            }
+                        }
+                    }
+                }
+                for (kc_cid, names) in &plan.default_role_composites.client {
+                    if let Some(cid) = client_ids.get(kc_cid) {
+                        for name in names {
+                            if let Some(&child_id) =
+                                role_ids.get(&(Some(cid.clone()), name.clone()))
+                            {
+                                kc.add_composite(default_id, child_id).await?;
+                                if !prior_children.contains(&child_id)
+                                    && !undo.added_default_role_composites.contains(&child_id)
+                                {
+                                    undo.added_default_role_composites.push(child_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Import top-level and nested groups.
             let mut group_ids: HashMap<String, Uuid> = HashMap::new();
             for group in &plan.groups {
@@ -1497,6 +1623,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     prior_attributes: None,
                                     added_roles: Vec::new(),
                                     added_groups: Vec::new(),
+                                    prior_consents: Vec::new(),
                                 });
                             }
                         }
@@ -1542,6 +1669,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         prior_attributes: None,
                         added_roles: Vec::new(),
                         added_groups: Vec::new(),
+                        prior_consents: Vec::new(),
                     });
                     summary.users_linked += 1;
                     Some(idx)
@@ -1646,9 +1774,102 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         }
                     }
                 }
+                if !user.consents.is_empty() {
+                    let authz = DynamoAuthorizationStore::new(self.table.clone());
+                    for consent in &user.consents {
+                        let Some(cid) = client_ids.get(&consent.client_id) else {
+                            continue;
+                        };
+                        if let Some(idx) = linked_idx {
+                            if !undo.linked_users[idx]
+                                .prior_consents
+                                .iter()
+                                .any(|(existing_cid, _)| existing_cid == cid)
+                            {
+                                let prior = authz
+                                    .snapshot_consent(created.user_id, org_id, cid)
+                                    .await?;
+                                undo.linked_users[idx]
+                                    .prior_consents
+                                    .push((cid.clone(), prior));
+                            }
+                        } else {
+                            undo.created_consents
+                                .push((created.user_id, cid.clone()));
+                        }
+                        authz
+                            .grant_consent(created.user_id, cid, org_id, &consent.scopes)
+                            .await?;
+                    }
+                }
                 summary
                     .written
                     .insert((ResourceType::User, user.username.clone()), created.user_id);
+            }
+
+            // Persist CLI realm document fields, resolved `_hkDefaultGroups`,
+            // `_hkIdpMappers`, and `_hkOrganizations` on the realm document.
+            let is_cli = run.new_realm.is_none() && run.partial.is_none();
+            let needs_cli_doc = is_cli
+                && (plan.realm_document.is_some()
+                    || !plan.identity_provider_mappers.is_empty()
+                    || !plan.organizations.is_empty());
+            if needs_cli_doc || !plan.default_groups.is_empty() {
+                if !undo.created_org && !undo.realm_doc_modified {
+                    undo.prior_realm_document =
+                        self.table.get(super::keycloak::realm_key(org_id)).await?;
+                    undo.realm_doc_modified = true;
+                }
+                let mut doc = kc.realm_document(org_id).await?;
+                if !doc.is_object() {
+                    doc = serde_json::json!({});
+                }
+                if is_cli {
+                    if let Some(Value::Object(extra)) = &plan.realm_document {
+                        if let Some(obj) = doc.as_object_mut() {
+                            for (k, v) in extra {
+                                obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    if !plan.identity_provider_mappers.is_empty() {
+                        doc[idp_mapper::REALM_DOC_FIELD] =
+                            Value::Array(plan.identity_provider_mappers.clone());
+                    }
+                    if !plan.organizations.is_empty() {
+                        let mut users_by_id: BTreeSet<Uuid> = BTreeSet::new();
+                        let mut users_by_name: BTreeMap<String, Uuid> = BTreeMap::new();
+                        for ((kind, uname), uid) in &summary.written {
+                            if *kind == ResourceType::User {
+                                users_by_id.insert(*uid);
+                                if let Some(k) = user_name_key(uname) {
+                                    users_by_name.insert(k, *uid);
+                                }
+                            }
+                        }
+                        let rendered = render_imported_organizations(
+                            &plan.organizations,
+                            &users_by_id,
+                            &users_by_name,
+                        );
+                        doc[ORGANIZATIONS_DOC_FIELD] = Value::Array(rendered);
+                    }
+                }
+                if !plan.default_groups.is_empty() {
+                    let mut resolved: Vec<Value> = Vec::new();
+                    for path in &plan.default_groups {
+                        if let Some(&gid) = group_ids.get(path) {
+                            let id_str = Value::String(gid.to_string());
+                            if !resolved.contains(&id_str) {
+                                resolved.push(id_str);
+                            }
+                        }
+                    }
+                    if !resolved.is_empty() {
+                        doc[DEFAULT_GROUPS_DOC_FIELD] = Value::Array(resolved);
+                    }
+                }
+                kc.set_realm_document(org_id, &doc).await?;
             }
 
             Ok(Ok(summary))

@@ -39,13 +39,19 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::backchannel::GRANT_CIBA;
 use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
+use crate::device::GRANT_DEVICE_CODE;
+use crate::idp_mapper;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_auth_flows;
 use crate::keycloak_contents::partial::ResourceType;
-use crate::keycloak_contents::{NewScope, ScopeNames};
+use crate::keycloak_contents::{
+    NewOrganization, NewOrganizationDomain, NewOrganizationMember, NewScope, ScopeNames,
+};
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::kept_fields;
 use crate::keycloak_representation::scope;
@@ -56,7 +62,7 @@ use crate::keycloak_second_factors::{
     passkey_from_keycloak, recovery_codes_from_keycloak, ImportedPasskey, MAX_IMPORTED_PASSKEYS,
     RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
 };
-use crate::keycloak_storage::RealmMailServer;
+use crate::keycloak_storage::{RealmMailServer, MAX_DEFAULT_GROUPS};
 use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
@@ -73,10 +79,11 @@ use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
 use crate::saml::NewSamlIdentityProvider;
 use crate::saml::UpdateSamlServiceProvider;
+use crate::scim::precis::user_name_key;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
 };
-use crate::signing_key::{KeyEncryptionKey, SealedPrivateKey};
+use crate::signing_key::{seal_private_key, KeyEncryptionKey, SealedPrivateKey};
 use crate::slug::{is_valid_slug, SLUG_RULE};
 use crate::storage::StoredClientPolicy;
 use crate::totp_seed::TotpSeedKeeper;
@@ -266,6 +273,20 @@ pub fn generate_secret() -> String {
     crate::oauth_client::generate_client_secret()
 }
 
+/// Seal a plaintext client secret under `kek` with the exact AAD label used by
+/// the OAuth token endpoint authenticator (`oauth-client-secret:{client_id}`).
+pub fn seal_client_secret(
+    kek: &KeyEncryptionKey,
+    client_id: &str,
+    plaintext: &str,
+) -> Result<SealedPrivateKey, Error> {
+    seal_private_key(
+        kek,
+        &format!("oauth-client-secret:{client_id}"),
+        plaintext.as_bytes(),
+    )
+}
+
 // ── the export ───────────────────────────────────────────────────────────
 
 /// Keycloak's `RealmRepresentation`. Members no release up to the one this
@@ -292,7 +313,9 @@ pub struct RealmExport {
     pub otp_policy_period: Option<i64>,
     pub default_signature_algorithm: Option<String>,
     pub roles: RolesExport,
+    pub default_role: Option<Value>,
     pub groups: Vec<GroupExport>,
+    pub default_groups: Vec<String>,
     pub clients: Vec<ClientExport>,
     pub client_scopes: Vec<Value>,
     pub default_default_client_scopes: Option<Vec<String>>,
@@ -302,8 +325,11 @@ pub struct RealmExport {
     pub client_scope_mappings: BTreeMap<String, Vec<ScopeMapping>>,
     pub users: Vec<UserExport>,
     pub identity_providers: Vec<Value>,
+    pub identity_provider_mappers: Vec<Value>,
+    pub organizations: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
-    pub authentication_flows: Vec<FlowExport>,
+    pub authentication_flows: Vec<Value>,
+    pub authenticator_config: Vec<Value>,
     pub required_actions: Vec<RequiredActionExport>,
     pub components: BTreeMap<String, Vec<Value>>,
     /// Everything else, by its Keycloak name.
@@ -351,14 +377,6 @@ pub struct GroupExport {
     pub attributes: BTreeMap<String, Vec<String>>,
     pub realm_roles: Vec<String>,
     pub client_roles: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct FlowExport {
-    pub alias: String,
-    pub top_level: bool,
-    pub built_in: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -420,6 +438,7 @@ pub struct UserExport {
     pub federation_link: Option<String>,
     pub service_account_client_id: Option<String>,
     pub federated_identities: Vec<Value>,
+    pub client_consents: Vec<Value>,
     pub totp: bool,
 }
 
@@ -704,6 +723,30 @@ pub struct PlannedFederatedIdentity {
     pub user_name: Option<String>,
 }
 
+/// A pre-existing OAuth consent grant carried on an imported user
+/// (`UserRepresentation.clientConsents`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlannedConsent {
+    /// Keycloak `clientId` of the OIDC client.
+    pub client_id: String,
+    /// Granted scope names.
+    pub scopes: Vec<String>,
+}
+
+/// Composite roles attached to the realm's built-in `default-roles-{realm}`
+/// role (`RealmRepresentation.defaultRole.composites`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PlannedDefaultRoleComposites {
+    pub realm: Vec<String>,
+    pub client: BTreeMap<String, Vec<String>>,
+}
+
+impl PlannedDefaultRoleComposites {
+    pub fn is_empty(&self) -> bool {
+        self.realm.is_empty() && self.client.is_empty()
+    }
+}
+
 /// A user to create (or update on a re-run).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlannedUser {
@@ -737,6 +780,8 @@ pub struct PlannedUser {
     pub required_actions: Vec<RequiredAction>,
     /// Pre-linked upstream identity provider accounts.
     pub federated_identities: Vec<PlannedFederatedIdentity>,
+    /// Pre-granted OAuth client consents.
+    pub consents: Vec<PlannedConsent>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -784,8 +829,16 @@ pub struct ImportPlan {
     pub scopes: Option<Vec<NewScope>>,
     /// The configuration of its user profile, when it is not Keycloak's.
     pub user_profile: Option<Value>,
+    /// Realm document fields persisted by CLI import (themes, events config,
+    /// localizationTexts, webAuthnPolicy*, custom authenticationFlows and
+    /// bindings, realm attributes, etc.).
+    pub realm_document: Option<Value>,
     pub roles: Vec<PlannedRole>,
+    /// Extra composites attached to the realm's built-in `default-roles-{realm}`.
+    pub default_role_composites: PlannedDefaultRoleComposites,
     pub groups: Vec<PlannedGroup>,
+    /// Canonical group paths (e.g. `/employees`) registered as realm default groups.
+    pub default_groups: Vec<String>,
     /// The realm's client scopes, with the built-in ones the export's
     /// Keycloak did not have yet. Empty when the export names none.
     pub client_scopes: Vec<PlannedClientScope>,
@@ -802,6 +855,9 @@ pub struct ImportPlan {
     pub identity_providers: Vec<NewIdentityProvider>,
     pub saml_identity_providers: Vec<NewSamlIdentityProvider>,
     pub identity_provider_mappers: Vec<Value>,
+    /// Keycloak sub-organizations carried by a CLI import (Admin API imports
+    /// write them via `organizations::apply_imported` or this list).
+    pub organizations: Vec<NewOrganization>,
     pub findings: Vec<Finding>,
 }
 
@@ -921,14 +977,16 @@ pub fn plan_import(
     }
     let (organization_settings, global_settings) = plan_settings(export, &mut report);
     let roles = plan_roles(export, options, &mut report);
+    let default_role_composites = plan_default_role_composites(export, &mut report);
     let mut groups = Vec::new();
     for group in &export.groups {
         plan_group(group, None, &mut groups);
     }
+    let default_groups = plan_default_groups(export, &groups, &mut report);
     let client_scopes = plan_client_scopes(export, &mut report);
     let default_client_scopes = plan_default_scopes(export);
     let scope_mappings = plan_scope_mappings(export, options);
-    let clients = export
+    let clients: Vec<PlannedClient> = export
         .clients
         .iter()
         .filter_map(|client| plan_client(export, client, options, generate_secret, &mut report))
@@ -954,15 +1012,23 @@ pub fn plan_import(
     let directories = plan_directories(export, &mut report);
     let required_actions = plan_required_actions(export, &mut report);
     let actions = RealmActions::new(required_actions.clone());
+    let oidc_client_ids: BTreeSet<&str> = clients
+        .iter()
+        .map(|c| c.keycloak_client_id.as_str())
+        .collect();
     let users = plan_users(
         export,
         options,
         &groups,
         &directories,
         &actions,
+        &oidc_client_ids,
         &mut report,
     );
     let service_accounts = plan_service_accounts(export, &groups, &mut report);
+    let identity_provider_mappers = plan_identity_provider_mappers(export, &mut report);
+    let organizations = plan_organizations(export, &mut report);
+    let realm_document = plan_realm_document(export, &realm, &mut report);
     ImportPlan {
         realm,
         slug,
@@ -972,11 +1038,15 @@ pub fn plan_import(
         required_actions,
         scopes: None,
         user_profile: None,
+        realm_document,
         identity_providers: Vec::new(),
         saml_identity_providers: Vec::new(),
-        identity_provider_mappers: Vec::new(),
+        identity_provider_mappers,
+        organizations,
         roles,
+        default_role_composites,
         groups,
+        default_groups,
         client_scopes,
         default_client_scopes,
         scope_mappings,
@@ -1444,22 +1514,6 @@ fn plan_settings(
              hekatekey.toml) delivers",
         );
     }
-    let custom_flows: Vec<&str> = export
-        .authentication_flows
-        .iter()
-        .filter(|f| f.top_level && !f.built_in)
-        .map(|f| f.alias.as_str())
-        .collect();
-    if !custom_flows.is_empty() {
-        report.push(
-            Severity::Unmapped,
-            "realm.authenticationFlows",
-            format!(
-                "custom authentication flows are not imported: {}",
-                custom_flows.join(", ")
-            ),
-        );
-    }
     let federated = export.rest.get("federatedUsers").and_then(Value::as_array);
     if let Some(users) = federated.filter(|users| !users.is_empty()) {
         report.push(
@@ -1857,14 +1911,29 @@ fn plan_client(
             .as_deref()
             .unwrap_or("client-secret")
         {
-            "client-secret" => {
-                metadata.token_endpoint_auth_method = Some("client_secret_basic".to_string());
-                report.push(
-                    Severity::Info,
-                    subject.clone(),
-                    "client secret: registered for client_secret_basic (Keycloak also accepted \
-                     client_secret_post)",
-                );
+            "client-secret" | "client-secret-jwt" => {
+                let is_jwt =
+                    client.client_authenticator_type.as_deref() == Some("client-secret-jwt");
+                metadata.token_endpoint_auth_method = Some(if is_jwt {
+                    "client_secret_jwt".to_string()
+                } else {
+                    "client_secret_basic".to_string()
+                });
+                if is_jwt {
+                    if let Some(alg) = client
+                        .attribute("token.endpoint.auth.signing.alg")
+                        .filter(|a| !matches!(*a, "any" | "unsigned"))
+                    {
+                        metadata.token_endpoint_auth_signing_alg = Some(alg.to_string());
+                    }
+                } else {
+                    report.push(
+                        Severity::Info,
+                        subject.clone(),
+                        "client secret: registered for client_secret_basic (Keycloak also accepted \
+                         client_secret_post)",
+                    );
+                }
                 match client.secret.as_deref() {
                     Some(s) if !s.is_empty() && !is_masked(s) => secret = Some(s.to_string()),
                     _ => {
@@ -1881,6 +1950,12 @@ fn plan_client(
             }
             "client-jwt" => {
                 metadata.token_endpoint_auth_method = Some("private_key_jwt".to_string());
+                if let Some(alg) = client
+                    .attribute("token.endpoint.auth.signing.alg")
+                    .filter(|a| !matches!(*a, "any" | "unsigned"))
+                {
+                    metadata.token_endpoint_auth_signing_alg = Some(alg.to_string());
+                }
                 match client.attribute("jwks.url") {
                     Some(url) if client.attribute("use.jwks.url") != Some("false") => {
                         metadata.jwks_uri = Some(url.to_string())
@@ -2008,18 +2083,28 @@ fn plan_client(
         }
     }
     if client.attribute("oauth2.device.authorization.grant.enabled") == Some("true") {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            "device authorization grant: enable it for the client in Hekatekey after import",
-        );
+        grants.push(GRANT_DEVICE_CODE.to_string());
     }
     if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            "CIBA: register the client's backchannel settings in Hekatekey after import",
-        );
+        grants.push(GRANT_CIBA.to_string());
+        if let Some(mode) = client
+            .attribute("ciba.backchannel.token.delivery.mode")
+            .filter(|m| !matches!(*m, "any" | "unsigned"))
+        {
+            metadata.backchannel_token_delivery_mode = Some(mode.to_string());
+        }
+        if let Some(endpoint) = client.attribute("ciba.backchannel.client.notification.endpoint") {
+            metadata.backchannel_client_notification_endpoint = Some(endpoint.to_string());
+        }
+        if let Some(alg) = client
+            .attribute("ciba.backchannel.auth.request.signing.alg")
+            .filter(|a| !matches!(*a, "any" | "unsigned"))
+        {
+            metadata.backchannel_authentication_request_signing_alg = Some(alg.to_string());
+        }
+        if let Some(flag) = client.attribute("ciba.backchannel.user.code.parameter") {
+            metadata.backchannel_user_code_parameter = Some(flag == "true");
+        }
     }
     if grants.is_empty() {
         report.push(
@@ -2625,6 +2710,7 @@ fn plan_users(
     groups: &[PlannedGroup],
     directories: &[PlannedDirectory],
     actions: &RealmActions,
+    oidc_client_ids: &BTreeSet<&str>,
     report: &mut Report,
 ) -> Vec<PlannedUser> {
     let mut users: Vec<PlannedUser> = Vec::new();
@@ -2886,6 +2972,7 @@ fn plan_users(
             (Some(n), None) | (None, Some(n)) => Some(n.clone()),
             (None, None) => None,
         };
+        let consents = plan_user_consents(user, &subject, oidc_client_ids, report);
         users.push(PlannedUser {
             keycloak_id: user.id.clone(),
             username,
@@ -2907,9 +2994,534 @@ fn plan_users(
             directory: link,
             required_actions,
             federated_identities,
+            consents,
         });
     }
     users
+}
+
+fn plan_user_consents(
+    user: &UserExport,
+    subject: &str,
+    oidc_client_ids: &BTreeSet<&str>,
+    report: &mut Report,
+) -> Vec<PlannedConsent> {
+    let mut consents: Vec<PlannedConsent> = Vec::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for raw in &user.client_consents {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(client_id) = obj
+            .get("clientId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !oidc_client_ids.contains(client_id) {
+            report.push(
+                Severity::Unmapped,
+                subject,
+                format!("client consent for unknown or skipped client {client_id:?} not imported"),
+            );
+            continue;
+        }
+        let scopes: Vec<String> = obj
+            .get("grantedClientScopes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace) && s.len() <= 255)
+            .map(str::to_string)
+            .collect();
+        if scopes.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = seen.get(client_id) {
+            for s in scopes {
+                if !consents[idx].scopes.contains(&s) && consents[idx].scopes.len() < 64 {
+                    consents[idx].scopes.push(s);
+                }
+            }
+        } else if consents.len() < 128 {
+            seen.insert(client_id.to_string(), consents.len());
+            let mut deduped = Vec::new();
+            for s in scopes {
+                if !deduped.contains(&s) && deduped.len() < 64 {
+                    deduped.push(s);
+                }
+            }
+            consents.push(PlannedConsent {
+                client_id: client_id.to_string(),
+                scopes: deduped,
+            });
+        }
+    }
+    consents
+}
+
+fn plan_default_groups(
+    export: &RealmExport,
+    groups: &[PlannedGroup],
+    report: &mut Report,
+) -> Vec<String> {
+    let known: BTreeSet<&str> = groups.iter().map(|g| g.path.as_str()).collect();
+    let mut out = Vec::new();
+    for raw in &export.default_groups {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = format!("/{}", trimmed.trim_start_matches('/'));
+        if !known.contains(path.as_str()) {
+            report.push(
+                Severity::Unmapped,
+                "realm.defaultGroups",
+                format!("default group {path:?} is not in the export"),
+            );
+            continue;
+        }
+        if !out.contains(&path) && out.len() < MAX_DEFAULT_GROUPS {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn plan_default_role_composites(
+    export: &RealmExport,
+    report: &mut Report,
+) -> PlannedDefaultRoleComposites {
+    let mut out = PlannedDefaultRoleComposites::default();
+    let Some(default_role) = export.default_role.as_ref().and_then(Value::as_object) else {
+        return out;
+    };
+    let Some(composites) = default_role.get("composites").and_then(Value::as_object) else {
+        return out;
+    };
+    if let Some(realm_roles) = composites.get("realm").and_then(Value::as_array) {
+        for r in realm_roles.iter().filter_map(Value::as_str) {
+            let name = r.trim();
+            if name.is_empty() || is_built_in_realm_role(&export.realm, name) {
+                continue;
+            }
+            if !out.realm.iter().any(|existing| existing == name) {
+                out.realm.push(name.to_string());
+            }
+        }
+    }
+    if let Some(client_map) = composites.get("client").and_then(Value::as_object) {
+        for (cid, roles_val) in client_map {
+            if BUILT_IN_CLIENTS.contains(&cid.as_str()) && cid != REALM_MANAGEMENT {
+                continue;
+            }
+            let Some(arr) = roles_val.as_array() else {
+                continue;
+            };
+            let names: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !names.is_empty() {
+                if cid == REALM_MANAGEMENT {
+                    report.push(
+                        Severity::Unmapped,
+                        "realm.defaultRole",
+                        "realm-management roles in defaultRole composites are not imported automatically",
+                    );
+                    continue;
+                }
+                out.client.insert(cid.clone(), names);
+            }
+        }
+    }
+    out
+}
+
+fn plan_identity_provider_mappers(export: &RealmExport, report: &mut Report) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for raw in &export.identity_provider_mappers {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let alias = obj
+            .get("identityProviderAlias")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let kind = obj
+            .get("identityProviderMapper")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let subject = format!("identityProviderMapper:{alias}/{name}");
+        if name.is_empty() || name.len() > idp_mapper::MAX_NAME_LEN || alias.is_empty() {
+            report.push(
+                Severity::Skipped,
+                subject,
+                "identity provider mapper missing valid name or identityProviderAlias",
+            );
+            continue;
+        }
+        if !idp_mapper::is_known_kind(kind) {
+            report.push(
+                Severity::Skipped,
+                subject,
+                format!("identity provider mapper kind {kind:?} is not supported"),
+            );
+            continue;
+        }
+        let config = match idp_mapper::validate_config(obj.get("config")) {
+            Ok(cfg) => cfg,
+            Err(why) => {
+                report.push(Severity::Skipped, subject, why);
+                continue;
+            }
+        };
+        if !seen.insert((alias.to_ascii_lowercase(), name.to_ascii_lowercase())) {
+            continue;
+        }
+        if out.len() >= idp_mapper::MAX_MAPPERS {
+            report.push(
+                Severity::Skipped,
+                subject,
+                "maximum number of identity provider mappers exceeded",
+            );
+            break;
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .unwrap_or_else(Uuid::now_v7)
+            .to_string();
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "identityProviderAlias": alias,
+            "identityProviderMapper": kind,
+            "config": config,
+        }));
+    }
+    out
+}
+
+fn plan_organizations(export: &RealmExport, report: &mut Report) -> Vec<NewOrganization> {
+    let mut out = Vec::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for raw in &export.organizations {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if name.is_empty() || name.len() > 255 {
+            report.push(
+                Severity::Skipped,
+                "organization",
+                "organization missing valid name",
+            );
+            continue;
+        }
+        let alias = obj
+            .get("alias")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 255)
+            .unwrap_or(name);
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| uuid_of(Some(s)));
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 4000)
+            .map(str::to_string);
+        let redirect_url = obj
+            .get("redirectUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 4000
+                    && (s.starts_with("https://") || s.starts_with("http://localhost"))
+            })
+            .map(str::to_string);
+        let mut domains = Vec::new();
+        if let Some(raw_domains) = obj.get("domains").and_then(Value::as_array) {
+            for d in raw_domains.iter().take(100) {
+                let Some(dobj) = d.as_object() else {
+                    continue;
+                };
+                if let Some(dname) = dobj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 255)
+                {
+                    let verified = dobj
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    domains.push(NewOrganizationDomain {
+                        name: dname.to_ascii_lowercase(),
+                        verified,
+                    });
+                }
+            }
+        }
+        let mut attributes = BTreeMap::new();
+        if let Some(raw_attrs) = obj.get("attributes").and_then(Value::as_object) {
+            for (k, v) in raw_attrs.iter().take(100) {
+                let vals: Vec<String> = match v {
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(100)
+                        .map(str::to_string)
+                        .collect(),
+                    Value::String(s) => vec![s.clone()],
+                    _ => Vec::new(),
+                };
+                if !vals.is_empty() {
+                    attributes.insert(k.clone(), vals);
+                }
+            }
+        }
+        let mut members = Vec::new();
+        if let Some(raw_members) = obj.get("members").and_then(Value::as_array) {
+            for m in raw_members.iter().take(10_000) {
+                let Some(mobj) = m.as_object() else {
+                    continue;
+                };
+                let mid = mobj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| uuid_of(Some(s)));
+                let username = mobj
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if mid.is_some() || username.is_some() {
+                    members.push(NewOrganizationMember { id: mid, username });
+                }
+            }
+        }
+        let mut identity_providers = Vec::new();
+        if let Some(raw_idps) = obj.get("identityProviders").and_then(Value::as_array) {
+            for idp in raw_idps.iter().take(100) {
+                let alias_val = idp.as_str().or_else(|| {
+                    idp.as_object()
+                        .and_then(|o| o.get("alias").and_then(Value::as_str))
+                });
+                if let Some(a) = alias_val.map(str::trim).filter(|s| !s.is_empty()) {
+                    identity_providers.push(a.to_string());
+                }
+            }
+        }
+        if out.len() >= 1_000 {
+            break;
+        }
+        out.push(NewOrganization {
+            id,
+            name: name.to_string(),
+            alias: alias.to_string(),
+            enabled,
+            description,
+            redirect_url,
+            domains,
+            attributes,
+            members,
+            identity_providers,
+        });
+    }
+    out
+}
+
+/// Build the realm document fields persisted by CLI `import-keycloak` so
+/// `GET /admin/realms/{realm}`, `GET /events/config`, `/localization`, and
+/// custom `authenticationFlows` reflect the imported realm immediately.
+fn plan_realm_document(export: &RealmExport, realm: &str, report: &mut Report) -> Option<Value> {
+    const EXCLUDED: &[&str] = &[
+        "id",
+        "realm",
+        "displayName",
+        "enabled",
+        "notBefore",
+        "smtpServer",
+        "defaultSignatureAlgorithm",
+        "accessTokenLifespan",
+        "accessCodeLifespan",
+        "accessCodeLifespanLogin",
+        "actionTokenGeneratedByAdminLifespan",
+        "actionTokenGeneratedByUserLifespan",
+        "oauth2DeviceCodeLifespan",
+        "oauth2DevicePollingInterval",
+        "registrationAllowed",
+        "verifyEmail",
+        "loginWithEmailAllowed",
+        "registrationEmailAsUsername",
+        "resetPasswordAllowed",
+        "editUsernameAllowed",
+        "duplicateEmailsAllowed",
+        "passwordPolicy",
+        "browserSecurityHeaders",
+        "privateKey",
+        "codeSecret",
+    ];
+    let mut doc = Map::new();
+    for (key, value) in &export.rest {
+        let k = key.as_str();
+        if value.is_null()
+            || k.starts_with("_hk")
+            || EXCLUDED.contains(&k)
+            || keycloak_realm::REALM_COLLECTIONS.contains(&k)
+            || keycloak_realm::is_lifetime(k)
+            || brute_force::is_brute_force(k)
+            || languages::FIELDS.contains(&k)
+            || keycloak_auth_flows::FLOW_BINDING_DEFAULTS
+                .iter()
+                .any(|(b, _)| *b == k)
+        {
+            continue;
+        }
+        if k == "localizationTexts" {
+            if let Err(why) = keycloak_realm::validate_localization_texts_structure(value) {
+                report.push(Severity::Skipped, "realm.localizationTexts", why);
+                continue;
+            }
+        }
+        doc.insert(key.clone(), value.clone());
+    }
+
+    // Validate and normalize custom authentication flows, authenticator
+    // configs, and flow bindings.
+    let mut flow_body = Map::new();
+    if !export.authentication_flows.is_empty() {
+        flow_body.insert(
+            keycloak_auth_flows::FIELD.into(),
+            Value::Array(export.authentication_flows.clone()),
+        );
+    }
+    if !export.authenticator_config.is_empty() {
+        flow_body.insert(
+            keycloak_auth_flows::CONFIG_FIELD.into(),
+            Value::Array(export.authenticator_config.clone()),
+        );
+    }
+    for (binding, _) in keycloak_auth_flows::FLOW_BINDING_DEFAULTS {
+        if let Some(val) = export.rest.get(binding) {
+            flow_body.insert(binding.to_string(), val.clone());
+        }
+    }
+    if !flow_body.is_empty() {
+        match keycloak_auth_flows::plan_imported_flows(
+            realm,
+            &flow_body,
+            |_alias, flow| flow.get("builtIn").and_then(Value::as_bool) == Some(true),
+            |_alias, _cfg| false,
+        ) {
+            Ok(imported_flows) => {
+                let mut val = Value::Object(doc);
+                imported_flows.apply_to_document(&mut val);
+                doc = match val {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+            }
+            Err(errs) => {
+                for err in errs {
+                    report.push(Severity::Skipped, "realm.authenticationFlows", err);
+                }
+            }
+        }
+    }
+
+    (!doc.is_empty()).then_some(Value::Object(doc))
+}
+
+/// Render [`NewOrganization`] entries into the realm document's
+/// `_hkOrganizations` representation, resolving member usernames/UUIDs against
+/// `users_by_name` and `users_by_id`.
+pub fn render_imported_organizations(
+    organizations: &[NewOrganization],
+    users_by_id: &BTreeSet<Uuid>,
+    users_by_name: &BTreeMap<String, Uuid>,
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(organizations.len());
+    for org in organizations {
+        let id = org.id.unwrap_or_else(Uuid::now_v7).to_string();
+        let mut resolved_members: Vec<String> = Vec::with_capacity(org.members.len());
+        for member in &org.members {
+            let found = member
+                .id
+                .filter(|uid| users_by_id.contains(uid))
+                .or_else(|| {
+                    member
+                        .username
+                        .as_deref()
+                        .and_then(user_name_key)
+                        .and_then(|key| users_by_name.get(&key).copied())
+                });
+            if let Some(uid) = found {
+                let id_str = uid.to_string();
+                if !resolved_members.contains(&id_str) {
+                    resolved_members.push(id_str);
+                }
+            }
+        }
+        let domains: Vec<Value> = org
+            .domains
+            .iter()
+            .map(|d| json!({ "name": d.name, "verified": d.verified }))
+            .collect();
+        let mut attrs = Map::new();
+        for (k, v) in &org.attributes {
+            attrs.insert(k.clone(), json!(v));
+        }
+        let mut entry = json!({
+            "id": id,
+            "name": org.name,
+            "alias": org.alias,
+            "enabled": org.enabled,
+            "domains": domains,
+            "attributes": Value::Object(attrs),
+            "members": resolved_members,
+            "identityProviders": org.identity_providers,
+        });
+        if let Some(description) = &org.description {
+            entry["description"] = json!(description);
+        }
+        if let Some(redirect_url) = &org.redirect_url {
+            entry["redirectUrl"] = json!(redirect_url);
+        }
+        out.push(entry);
+    }
+    out
 }
 
 #[derive(Deserialize)]

@@ -144,6 +144,33 @@ fn consent_from(document: &Document) -> Result<ConsentGrant, Error> {
     })
 }
 
+pub(super) async fn grant_consent_in_tx(
+    tx: &mut Tx,
+    user_id: Uuid,
+    client_id: &str,
+    org_id: Uuid,
+    scopes: &[String],
+) -> Result<(), TxError> {
+    let id = consent_id(user_id, org_id, client_id);
+    let found = tx.find(CONSENTS, doc! { "_id": &id }).await?;
+    let current = found.as_ref().map(consent_from).transpose()?;
+    let at = now();
+    let (previous, granted_at) = match current {
+        Some(grant) => (grant.scopes, grant.granted_at),
+        None => (Vec::new(), at),
+    };
+    let document = doc! {
+        "_id": &id,
+        "user_id": uuid(user_id),
+        "client_id": client_id,
+        "org_id": uuid(org_id),
+        "scopes": union_scopes(&previous, scopes),
+        "granted_at": micros(granted_at),
+        "updated_at": micros(at),
+    };
+    tx.put(CONSENTS, &id, document).await
+}
+
 #[async_trait]
 impl ConsentStore for MongoAuthorizationStore {
     #[tracing::instrument(skip(self))]

@@ -28,24 +28,27 @@ use hekatekey_identity::admin::first_after;
 use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::client_scope;
+use hekatekey_identity::idp_mapper;
 use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, built_in_client_ids, realm_management_client_id, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_contents::ScopeNames;
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_import::{
-    AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, KeycloakImporter,
-    NewRealm, PlannedClient, PlannedClientScope, PlannedSamlClient, PlannedServiceAccount,
-    PlannedUser, Severity, TotpSeeds,
+    render_imported_organizations, seal_client_secret, AdminGrant, Finding, GeneratedSecret,
+    ImportPlan, ImportRun, ImportSummary, KeycloakImporter, NewRealm, PlannedClient,
+    PlannedClientScope, PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
 use hekatekey_identity::keycloak_second_factors::{mfa_to_store, tell_left_out};
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, RoleHolder, ScopeMappings, ServiceAccount,
+    DEFAULT_GROUPS_DOC_FIELD, ORGANIZATIONS_DOC_FIELD,
 };
 use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
-    GRANT_CLIENT_CREDENTIALS,
+    TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::oidc::OPENID_SCOPES;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -60,6 +63,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::authorization;
 use super::authorization_services;
 use super::broker;
 use super::directory;
@@ -412,6 +416,7 @@ async fn plan_import(
         links.complete(tx).await?;
     }
     write_role_composites(tx, org_id, plan, &clients, &roles).await?;
+    write_default_role_composites(tx, org_id, plan, &clients, &roles).await?;
     let group_ids = write_groups(tx, org_id, plan, &roles, &clients, &mut summary).await?;
 
     for directory in &plan.directories {
@@ -431,6 +436,8 @@ async fn plan_import(
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
     users.sort_by_cached_key(|user| write_order(user));
     let mut ended = Ended::default();
+    let mut written_users_by_id: BTreeSet<Uuid> = BTreeSet::new();
+    let mut written_users_by_name: BTreeMap<String, Uuid> = BTreeMap::new();
     {
         let mut ctx = UserWriteCtx {
             org_id,
@@ -444,9 +451,24 @@ async fn plan_import(
         };
         for user in users {
             tx.part();
-            write_user(tx, user, &mut ctx).await?;
+            if let Some(uid) = write_user(tx, user, &mut ctx).await? {
+                written_users_by_id.insert(uid);
+                if let Some(key) = user_name_key(&user.username) {
+                    written_users_by_name.insert(key, uid);
+                }
+            }
         }
     }
+    write_imported_realm_document_extras(
+        tx,
+        org_id,
+        plan,
+        run,
+        &group_ids,
+        &written_users_by_id,
+        &written_users_by_name,
+    )
+    .await?;
 
     for client in &plan.clients {
         tx.part();
@@ -1493,6 +1515,32 @@ async fn write_client(
         }
         None => {
             let issued = client.issued.as_ref();
+            let sealed_secret = match issued {
+                Some(i) => i.sealed.clone(),
+                None if metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt => {
+                    match (&run.kek, client.secret.as_deref()) {
+                        (Some(kek), Some(plaintext)) => {
+                            Some(seal_client_secret(kek, &client_id, plaintext)?)
+                        }
+                        _ => {
+                            finding(
+                                summary,
+                                if run.new_realm.is_some() || run.partial.is_some() {
+                                    Severity::Error
+                                } else {
+                                    Severity::Skipped
+                                },
+                                subject,
+                                "client_secret_jwt needs a sealed secret: pass \
+                                 --unseal-passphrase-file"
+                                    .to_string(),
+                            );
+                            return Ok(None);
+                        }
+                    }
+                }
+                None => None,
+            };
             oauth_client::create_client(
                 tx,
                 &NewOAuthClient {
@@ -1501,7 +1549,7 @@ async fn write_client(
                     metadata,
                     source: ClientSource::Admin,
                     secret_hash: issued.map(|i| &i.hash).or(secret_hash).cloned(),
-                    sealed_secret: issued.and_then(|i| i.sealed.clone()),
+                    sealed_secret,
                     secret_expires_at: issued.and_then(|i| i.expires_at),
                     registration_token_hash: None,
                     created_by,
@@ -2254,6 +2302,13 @@ async fn write_user(
         .await?;
     }
 
+    // OAuth consents granted before import.
+    for consent in &user.consents {
+        if let Some(cid) = ctx.clients.get(consent.client_id.as_str()) {
+            authorization::grant_consent_in_tx(tx, user_id, cid, org_id, &consent.scopes).await?;
+        }
+    }
+
     // Directory link (only for freshly created accounts).
     let Some(entry) = user.directory.as_ref().filter(|_| created) else {
         return Ok(Some(user_id));
@@ -2287,6 +2342,100 @@ async fn write_user(
         );
     }
     Ok(Some(user_id))
+}
+
+async fn write_default_role_composites(
+    tx: &mut Tx,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    clients: &BTreeMap<&str, String>,
+    roles: &RoleIds,
+) -> Result<(), TxError> {
+    if plan.default_role_composites.is_empty() {
+        return Ok(());
+    }
+    keycloak::seed_default_roles_in(tx, org_id).await?;
+    let parent_id = default_role_id(org_id);
+    for name in &plan.default_role_composites.realm {
+        if let Some(child_id) = roles.get(None, name) {
+            if child_id != parent_id {
+                keycloak::add_composite_in_tx(tx, org_id, parent_id, child_id).await?;
+            }
+        }
+    }
+    for (kc_cid, names) in &plan.default_role_composites.client {
+        let Some(cid) = clients.get(kc_cid.as_str()) else {
+            continue;
+        };
+        for name in names {
+            if let Some(child_id) = roles.get(Some(cid.as_str()), name) {
+                keycloak::add_composite_in_tx(tx, org_id, parent_id, child_id).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_imported_realm_document_extras(
+    tx: &mut Tx,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    run: &ImportRun,
+    group_ids: &BTreeMap<&str, Uuid>,
+    written_users_by_id: &BTreeSet<Uuid>,
+    written_users_by_name: &BTreeMap<String, Uuid>,
+) -> Result<(), TxError> {
+    let is_cli = run.new_realm.is_none() && run.partial.is_none();
+    let needs_cli_doc = is_cli
+        && (plan.realm_document.is_some()
+            || !plan.identity_provider_mappers.is_empty()
+            || !plan.organizations.is_empty());
+    if !needs_cli_doc && plan.default_groups.is_empty() {
+        return Ok(());
+    }
+    let existing = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await?;
+    let mut doc: Value = existing
+        .as_ref()
+        .and_then(|d| d.opt_json::<Value>("realm_document").ok().flatten())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+
+    if is_cli {
+        if let Some(Value::Object(extra)) = &plan.realm_document {
+            if let Some(obj) = doc.as_object_mut() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if !plan.identity_provider_mappers.is_empty() {
+            doc[idp_mapper::REALM_DOC_FIELD] = Value::Array(plan.identity_provider_mappers.clone());
+        }
+        if !plan.organizations.is_empty() {
+            let rendered = render_imported_organizations(
+                &plan.organizations,
+                written_users_by_id,
+                written_users_by_name,
+            );
+            doc[ORGANIZATIONS_DOC_FIELD] = Value::Array(rendered);
+        }
+    }
+    if !plan.default_groups.is_empty() {
+        let mut resolved: Vec<Value> = Vec::new();
+        for path in &plan.default_groups {
+            if let Some(&gid) = group_ids.get(path.as_str()) {
+                let id_str = Value::String(gid.to_string());
+                if !resolved.contains(&id_str) {
+                    resolved.push(id_str);
+                }
+            }
+        }
+        if !resolved.is_empty() {
+            doc[DEFAULT_GROUPS_DOC_FIELD] = Value::Array(resolved);
+        }
+    }
+    let encoded_doc = json(&doc)?;
+    keycloak::update_realm_settings(tx, org_id, doc! { "realm_document": encoded_doc }, None).await
 }
 
 fn scim_document(user: &PlannedUser) -> Map<String, Value> {

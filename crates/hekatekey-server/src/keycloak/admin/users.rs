@@ -29,7 +29,9 @@ use super::credentials;
 use super::federated_identity::{
     optional_string_field, resolve_provider, validate_external_value, ResolvedProvider,
 };
-use super::groups::{group_brief, group_paths};
+use super::groups::{
+    check_default_groups_grants, enroll_in_default_groups, group_brief, group_paths,
+};
 use super::required_actions;
 use super::roles::{check_default_role, group_grants};
 use super::service_accounts::{self, account, account_to_change, Account};
@@ -1097,6 +1099,7 @@ pub(super) async fn create(
     }
     service_accounts::check_username(&state, &realm, &username).await?;
     check_default_role(&state, &admin, &realm).await?;
+    check_default_groups_grants(&state, &admin, &realm).await?;
     let groups = groups_named(&state, &admin, &realm, &body).await?;
     let federated_links = parse_federated_identities(&state, &admin, &realm, &body).await?;
     let mut scim = json!({ "schemas": [USER_SCHEMA], "userName": username });
@@ -1206,6 +1209,7 @@ pub(super) async fn create(
             .add_group_member(realm.org_id, group, user_id)
             .await?;
     }
+    enroll_in_default_groups(&state, realm.org_id, user_id).await?;
     for link in federated_links {
         let linked = link
             .provider

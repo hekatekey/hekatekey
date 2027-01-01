@@ -2374,6 +2374,11 @@ pub async fn register_submit(
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    if let Err(e) =
+        crate::keycloak::admin::groups::enroll_in_default_groups(&state, org_id, user_id).await
+    {
+        tracing::error!(%org_id, %user_id, error = %e, "enrolling registered user in default groups");
+    }
     let evidence = match Evidence::of(&state, user_id).await {
         Ok(evidence) => evidence,
         Err(e) => return e.into_response(),

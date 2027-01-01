@@ -20,6 +20,16 @@ use crate::session::SessionRule;
 use crate::session_lifetimes::ClientLifetimes;
 use crate::signing_key::SealedPrivateKey;
 
+/// Realm document field holding the ordered list of default group UUID strings
+/// that newly created users are automatically enrolled into.
+pub const DEFAULT_GROUPS_DOC_FIELD: &str = "_hkDefaultGroups";
+
+/// Realm document field holding Keycloak sub-organizations inside a realm.
+pub const ORGANIZATIONS_DOC_FIELD: &str = "_hkOrganizations";
+
+/// Maximum number of default groups per realm.
+pub const MAX_DEFAULT_GROUPS: usize = 64;
+
 /// Which sessions of an organization to list or count, as of `now`.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionQuery<'a> {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::keycloak_import::{
     password_hash_from_keycloak, totp_secret_from_keycloak, uuid_of, CredentialExport,
-    PlannedFederatedIdentity,
+    PlannedConsent, PlannedFederatedIdentity,
 };
 use crate::keycloak_representation::user;
 use crate::keycloak_second_factors::{
@@ -31,7 +31,7 @@ struct Credentials {
     recovery_code_hashes: Option<Vec<String>>,
 }
 
-const KNOWN: [&str; 21] = [
+const KNOWN: [&str; 22] = [
     "id",
     "username",
     "email",
@@ -43,6 +43,7 @@ const KNOWN: [&str; 21] = [
     "credentials",
     "requiredActions",
     "federatedIdentities",
+    "clientConsents",
     "realmRoles",
     "clientRoles",
     "groups",
@@ -147,6 +148,7 @@ impl Reader<'_> {
             credentials.temporary_password,
         );
         let federated_identities = self.federated_identities(subject, body, federated_keys);
+        let consents = self.client_consents(subject, body);
         let user = PlannedUser {
             keycloak_id: id,
             username,
@@ -169,6 +171,7 @@ impl Reader<'_> {
             directory: None,
             required_actions,
             federated_identities,
+            consents,
         };
         self.contents.users.push(NewUser {
             user,
@@ -289,6 +292,100 @@ impl Reader<'_> {
             });
         }
         links
+    }
+
+    fn client_consents(&mut self, subject: &str, body: &Map<String, Value>) -> Vec<PlannedConsent> {
+        const MAX_CONSENTS_PER_USER: usize = 128;
+        const MAX_SCOPES_PER_CONSENT: usize = 64;
+
+        let mut consents = Vec::new();
+        let mut seen_clients = BTreeSet::new();
+        let items = self.list(body, "clientConsents");
+        if items.len() > MAX_CONSENTS_PER_USER {
+            self.refused.invalid(
+                subject,
+                &format!("clientConsents: at most {MAX_CONSENTS_PER_USER} consents per user"),
+            );
+            return Vec::new();
+        }
+        for item in items {
+            let client_id = string(item, "clientId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(client_id) = client_id else {
+                self.refused
+                    .invalid(subject, "clientConsents: clientId is required");
+                continue;
+            };
+            if !self.oidc_clients.contains(client_id) {
+                self.refused.invalid(
+                    subject,
+                    "clientConsents: no such OpenID Connect client in the realm",
+                );
+                continue;
+            }
+            if !seen_clients.insert(client_id.to_string()) {
+                self.refused.conflict(
+                    subject,
+                    "clientConsents: duplicate consent entry for the same client",
+                );
+                continue;
+            }
+            let raw_scopes = match item.get("grantedClientScopes") {
+                Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => arr,
+                None | Some(Value::Null) => {
+                    self.refused.invalid(
+                        subject,
+                        "clientConsents: grantedClientScopes must be a non-empty list of scope names",
+                    );
+                    continue;
+                }
+                Some(_) => {
+                    self.refused.invalid(
+                        subject,
+                        "clientConsents: grantedClientScopes must be a list of strings",
+                    );
+                    continue;
+                }
+            };
+            let mut scopes = Vec::new();
+            for val in raw_scopes {
+                let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    self.refused
+                        .invalid(subject, "clientConsents: empty scope name");
+                    continue;
+                };
+                if s.len() > 255 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    self.refused
+                        .invalid(subject, "clientConsents: invalid scope name");
+                    continue;
+                }
+                if !scopes.iter().any(|existing| existing == s) {
+                    if scopes.len() >= MAX_SCOPES_PER_CONSENT {
+                        self.refused.invalid(
+                            subject,
+                            &format!(
+                                "clientConsents: at most {MAX_SCOPES_PER_CONSENT} scopes per consent"
+                            ),
+                        );
+                        break;
+                    }
+                    scopes.push(s.to_string());
+                }
+            }
+            if scopes.is_empty() {
+                self.refused.invalid(
+                    subject,
+                    "clientConsents: grantedClientScopes must not be empty",
+                );
+                continue;
+            }
+            consents.push(PlannedConsent {
+                client_id: client_id.to_string(),
+                scopes,
+            });
+        }
+        consents
     }
 
     /// Keycloak's id, kept when it is a UUID.

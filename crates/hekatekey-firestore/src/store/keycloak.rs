@@ -360,6 +360,26 @@ fn mail_server_from(document: &Document) -> Result<Option<RealmMailServer>, Erro
 
 /// Apply a partial `$set` / `$unset` update to [`REALM_SETTINGS`] inside `tx`,
 /// inserting the document if absent without overwriting sibling fields.
+pub(super) async fn add_composite_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    parent: Uuid,
+    child: Uuid,
+) -> Result<(), TxError> {
+    let id = composite_id(parent, child);
+    tx.put(
+        KEYCLOAK_ROLE_COMPOSITES,
+        &id,
+        doc! {
+            "_id": &id,
+            "org_id": uuid(org_id),
+            "parent_id": uuid(parent),
+            "child_id": uuid(child),
+        },
+    )
+    .await
+}
+
 pub(super) async fn update_realm_settings(
     tx: &mut Tx,
     org_id: Uuid,
@@ -1431,7 +1451,7 @@ async fn insert_realm_role(
 }
 
 /// Give the realm its default role, unless it has it.
-async fn seed_default_roles_in(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+pub(super) async fn seed_default_roles_in(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
     let id = default_role_id(org_id);
     let own = doc! { "_id": uuid(id) };
     if tx.find(KEYCLOAK_ROLES, own).await?.is_some() {

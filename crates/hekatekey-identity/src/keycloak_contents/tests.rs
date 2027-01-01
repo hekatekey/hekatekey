@@ -53,19 +53,7 @@ fn what_every_realm_has_is_left_out() {
 #[test]
 fn a_changed_built_in_is_refused() {
     type Change = fn(&mut Map<String, Value>);
-    let changes: [(&str, Change); 7] = [
-        ("authenticationFlows: browser", |realm| {
-            realm["authenticationFlows"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|flow| flow["alias"] == "browser")
-                .unwrap()["authenticationExecutions"][0]["requirement"] = json!("DISABLED");
-        }),
-        ("authenticationFlows: mine", |realm| {
-            let flows = realm["authenticationFlows"].as_array_mut().unwrap();
-            flows.push(json!({ "alias": "mine", "builtIn": true }));
-        }),
+    let unsupported_changes: [(&str, Change); 4] = [
         ("requiredActions", |realm| {
             realm["requiredActions"][0]["defaultAction"] = json!(true);
         }),
@@ -79,11 +67,8 @@ fn a_changed_built_in_is_refused() {
             let kind = "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy";
             realm["components"][kind][0]["config"] = json!({ "max-clients": ["3"] });
         }),
-        ("defaultRole", |realm| {
-            realm["defaultRole"]["description"] = json!("changed");
-        }),
     ];
-    for (item, change) in changes {
+    for (item, change) in unsupported_changes {
         let mut realm = stock_realm();
         change(&mut realm);
         let refused = refused(Value::Object(realm));
@@ -91,17 +76,42 @@ fn a_changed_built_in_is_refused() {
         assert!(refused.unsupported[0].starts_with(item), "{refused:?}");
         assert!(refused.invalid.is_empty(), "{refused:?}");
     }
+    let invalid_flow_changes: [(&str, Change); 2] = [
+        ("authenticationFlows", |realm| {
+            realm["authenticationFlows"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|flow| flow["alias"] == "browser")
+                .unwrap()["authenticationExecutions"][0]["requirement"] = json!("DISABLED");
+        }),
+        ("authenticationFlows", |realm| {
+            let flows = realm["authenticationFlows"].as_array_mut().unwrap();
+            flows.push(json!({ "alias": "mine", "builtIn": true }));
+        }),
+    ];
+    for (item, change) in invalid_flow_changes {
+        let mut realm = stock_realm();
+        change(&mut realm);
+        let refused = refused(Value::Object(realm));
+        assert_eq!(refused.invalid.len(), 1, "{item}: {refused:?}");
+        assert!(refused.invalid[0].starts_with(item), "{refused:?}");
+    }
 }
 
 /// No collection of a realm goes by unseen.
 #[test]
 fn every_collection_is_read_or_refused() {
     let read = [
+        "authenticationFlows",
+        "authenticatorConfig",
         "clientScopes",
         "clients",
         "components",
         "defaultDefaultClientScopes",
+        "defaultGroups",
         "defaultOptionalClientScopes",
+        "defaultRole",
         "groups",
         "identityProviders",
         "identityProviderMappers",
@@ -182,7 +192,6 @@ fn each_unsupported_part_is_named_without_its_value() {
                 "firstBrokerLoginFlowAlias": "hidden" }] }),
             "a flow of its own",
         ),
-        (json!({ "defaultGroups": ["/hidden"] }), "defaultGroups"),
         (
             json!({ "clientPolicies": { "policies": [{ "name": "hidden" }] } }),
             "clientPolicies",
@@ -194,10 +203,6 @@ fn each_unsupported_part_is_named_without_its_value() {
         (
             user(json!({ "federationLink": "hidden" })),
             "federationLink",
-        ),
-        (
-            user(json!({ "clientConsents": [{ "clientId": "hidden" }] })),
-            "clientConsents",
         ),
         (
             user(json!({ "credentials": [{ "type": "hidden", "secretData": "hidden" }] })),
@@ -398,13 +403,6 @@ fn a_masked_secret_is_not_the_secret() {
 fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     for (field, value) in [
         ("sslRequired", json!("ALL")),
-        ("browserFlow", json!("hidden")),
-        ("registrationFlow", json!("hidden")),
-        ("directGrantFlow", json!("hidden")),
-        ("resetCredentialsFlow", json!("hidden")),
-        ("clientAuthenticationFlow", json!("hidden")),
-        ("dockerAuthenticationFlow", json!("hidden")),
-        ("firstBrokerLoginFlow", json!("hidden")),
         ("requiredCredentials", json!(["password", "hidden"])),
         ("otpPolicyType", json!("hotp")),
         ("otpPolicyAlgorithm", json!("HmacSHA512")),

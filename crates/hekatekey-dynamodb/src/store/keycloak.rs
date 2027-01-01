@@ -43,7 +43,7 @@ store! {
     DynamoKeycloakStore
 }
 
-fn realm_key(org_id: Uuid) -> Key {
+pub(crate) fn realm_key(org_id: Uuid) -> Key {
     Key::new(org_pk(org_id), "KC#REALM")
 }
 

@@ -132,6 +132,11 @@ impl Stock {
             .collect()
     }
 
+    /// Whether `item` is identical to one of Keycloak's stock entries in `field`.
+    pub(super) fn is_stock_item(&self, field: &str, item: &Value) -> bool {
+        self.items(&[field]).contains(&plain(item))
+    }
+
     /// Keycloak's own item called `name` of a list, if there is one.
     fn find(&self, pointer: &[&str], key: &str, name: &str) -> Option<&Value> {
         let mut items = self.items(pointer).iter();

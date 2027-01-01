@@ -163,6 +163,7 @@ pub mod install;
 pub mod invitation;
 pub mod jose;
 pub mod keycloak_admin_roles;
+pub mod keycloak_auth_flows;
 pub mod keycloak_client;
 pub mod keycloak_contents;
 pub mod keycloak_default_roles;

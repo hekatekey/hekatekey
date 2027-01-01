@@ -203,6 +203,12 @@ pub fn read_partial(
     let stay =
         |client: &String| !replaced_clients.contains(client) && !is_built_in_client(&stock, client);
     reader.clients = known.clients.keys().filter(|c| stay(c)).cloned().collect();
+    reader.oidc_clients = known
+        .clients
+        .iter()
+        .filter(|(c, k)| stay(c) && matches!(k.protocol, KnownProtocol::OpenId(_)))
+        .map(|(c, _)| c.clone())
+        .collect();
     let roles = known.roles.iter().filter(|((client, _), id)| {
         client.as_ref().is_none_or(stay) && !replaced.roles.contains(id)
     });

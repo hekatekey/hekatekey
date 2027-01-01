@@ -113,6 +113,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/default-default-client-scopes/{id}"
         | "/default-optional-client-scopes"
         | "/default-optional-client-scopes/{id}" => either(&[READ_CLIENTS], &[&[ManageRealm]]),
+        "/default-groups" | "/default-groups/{groupId}" => either(&[READ_REALM], &[&[ManageRealm]]),
         // Changing what tokens say takes the realm's administration too
         // (`ProtocolMappersResource.requireManageProtocolMappers`;
         // `Admin::check_token_settings`).

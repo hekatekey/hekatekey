@@ -561,6 +561,11 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/group-by-path/{{*path}}"),
             get(groups::by_path),
         )
+        .at(&format!("{r}/default-groups"), get(groups::default_groups))
+        .at(
+            &format!("{r}/default-groups/{{groupId}}"),
+            put(groups::add_default_group).delete(groups::remove_default_group),
+        )
         .at(
             &format!("{r}/groups/{{id}}/role-mappings"),
             get(roles::group_mappings),

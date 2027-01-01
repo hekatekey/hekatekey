@@ -1,15 +1,17 @@
 //! `/admin/realms/{realm}/groups`: the organization's groups and their
 //! hierarchy. Names are unique among siblings, as in Keycloak.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::group::Group;
 use hekatekey_identity::keycloak_representation::group;
+use hekatekey_identity::keycloak_storage::{DEFAULT_GROUPS_DOC_FIELD, MAX_DEFAULT_GROUPS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -529,11 +531,30 @@ pub(super) async fn delete(
         &realm,
         &group_subtree_grants(&state, realm.org_id, group.group_id).await?,
     )?;
+    // Collect subtree group IDs before deletion so we can prune any of them
+    // from `_hkDefaultGroups`.
+    let all = group_paths(&state, realm.org_id).await?;
+    let mut subtree: HashSet<Uuid> = HashSet::from([group.group_id]);
+    loop {
+        let before = subtree.len();
+        for (_, candidate) in &all {
+            if candidate
+                .parent_group_id
+                .is_some_and(|parent| subtree.contains(&parent))
+            {
+                subtree.insert(candidate.group_id);
+            }
+        }
+        if subtree.len() == before {
+            break;
+        }
+    }
     state
         .storage
         .groups
         .delete_group(realm.org_id, group.group_id)
         .await?;
+    prune_default_groups(&state, realm.org_id, &subtree).await?;
     let event = AuditEventType::ScimGroupDeleted;
     audit(&state, &admin, &context, &realm, event, group.group_id).await;
     Ok(StatusCode::NO_CONTENT)
@@ -579,4 +600,299 @@ pub(super) async fn members(
         q.first,
         q.max.or(Some(100)),
     ))))
+}
+
+// ── /default-groups ──────────────────────────────────────────────────────
+
+fn default_group_ids_of(doc: &Value) -> Vec<Uuid> {
+    doc.get(DEFAULT_GROUPS_DOC_FIELD)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| Uuid::parse_str(s).ok())
+        .collect()
+}
+
+fn write_default_group_ids(doc: &mut Value, ids: &[Uuid]) {
+    if !doc.is_object() {
+        *doc = json!({});
+    }
+    if let Some(obj) = doc.as_object_mut() {
+        if ids.is_empty() {
+            obj.remove(DEFAULT_GROUPS_DOC_FIELD);
+        } else {
+            obj.insert(
+                DEFAULT_GROUPS_DOC_FIELD.into(),
+                Value::Array(ids.iter().map(|id| Value::String(id.to_string())).collect()),
+            );
+        }
+    }
+}
+
+async fn prune_default_groups(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    removed: &HashSet<Uuid>,
+) -> KcResult<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let removed = removed.clone();
+    state
+        .keycloak()
+        .update_realm_document(org_id, &move |doc| {
+            let mut ids = default_group_ids_of(doc);
+            let before = ids.len();
+            ids.retain(|id| !removed.contains(id));
+            if ids.len() != before {
+                write_default_group_ids(doc, &ids);
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Live default groups for `org_id` as `(path, Group)` in stored order.
+async fn resolved_default_groups(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<Vec<(String, Group)>> {
+    let doc = state.keycloak().realm_document(org_id).await?;
+    let ids = default_group_ids_of(&doc);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = group_paths(state, org_id).await?;
+    let by_id: HashMap<Uuid, (String, Group)> = all
+        .into_iter()
+        .map(|(path, group)| (group.group_id, (path, group)))
+        .collect();
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(entry) = by_id.get(&id) {
+            out.push(entry.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Canonical paths of the realm's default groups (for `GET /admin/realms/{realm}`).
+pub(super) async fn default_group_paths(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<Vec<String>> {
+    Ok(resolved_default_groups(state, org_id)
+        .await?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// Validate `defaultGroups` paths and return their resolved group IDs without
+/// mutating storage (called before any mutation in `PUT /admin/realms/{realm}`).
+pub(super) async fn validate_default_group_paths(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    raw: &Value,
+) -> KcResult<Vec<Uuid>> {
+    let Some(arr) = raw.as_array() else {
+        return Err(KcError::bad_request(
+            "defaultGroups must be an array of group paths",
+        ));
+    };
+    let all = group_paths(state, realm.org_id).await?;
+    let by_path: HashMap<String, Group> = all.into_iter().collect();
+    let mut next_ids: Vec<Uuid> = Vec::new();
+    for item in arr {
+        let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(KcError::bad_request(
+                "defaultGroups must contain non-empty group path strings",
+            ));
+        };
+        let path = format!("/{}", text.trim_start_matches('/'));
+        let Some(group) = by_path.get(&path) else {
+            return Err(KcError::not_found(format!(
+                "Default group {path} not found."
+            )));
+        };
+        if !next_ids.contains(&group.group_id) {
+            if next_ids.len() >= MAX_DEFAULT_GROUPS {
+                return Err(KcError::bad_request(format!(
+                    "at most {MAX_DEFAULT_GROUPS} default groups per realm"
+                )));
+            }
+            let grants = group_grants(state, realm.org_id, group.group_id).await?;
+            if !grants.is_empty() {
+                admin.check_vouching()?;
+                admin.check_grants(realm, &grants)?;
+            }
+            next_ids.push(group.group_id);
+        }
+    }
+    Ok(next_ids)
+}
+
+/// Persist pre-validated default group IDs onto the realm document.
+pub(super) async fn store_default_group_ids(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    ids: Vec<Uuid>,
+) -> KcResult<()> {
+    state
+        .keycloak()
+        .update_realm_document(org_id, &move |doc| {
+            write_default_group_ids(doc, &ids);
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// Refuse to create a user when any default group they would automatically join
+/// grants `realm-management` roles the caller does not hold.
+pub(super) async fn check_default_groups_grants(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+) -> KcResult<()> {
+    if !admin.is_limited() {
+        return Ok(());
+    }
+    for (_, group) in resolved_default_groups(state, realm.org_id).await? {
+        let grants = group_grants(state, realm.org_id, group.group_id).await?;
+        admin.check_grants(realm, &grants)?;
+    }
+    Ok(())
+}
+
+/// Automatically enroll a newly created user into every configured default
+/// group of `org_id`. Safe to call even when Keycloak storage is disabled.
+pub(crate) async fn enroll_in_default_groups(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), Error> {
+    let Some(kc) = state.storage.keycloak.as_deref() else {
+        return Ok(());
+    };
+    let doc = kc.realm_document(org_id).await?;
+    let ids = default_group_ids_of(&doc);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for group_id in ids {
+        match state
+            .storage
+            .groups
+            .add_group_member(org_id, group_id, user_id)
+            .await
+        {
+            Ok(()) => {}
+            Err(err) if err.is_not_found() => {
+                // Group was deleted concurrently; skip stale entry cleanly.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// `GET /admin/realms/{realm}/default-groups`.
+pub(super) async fn default_groups(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let groups: Vec<Value> = resolved_default_groups(&state, realm.org_id)
+        .await?
+        .into_iter()
+        .map(|(path, group)| {
+            json!({
+                "id": group.group_id,
+                "name": group.name,
+                "path": path,
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(groups)))
+}
+
+/// `PUT /admin/realms/{realm}/default-groups/{groupId}`.
+pub(super) async fn add_default_group(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, group_id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let (_, group) = find(&state, &realm, &group_id).await?;
+    let grants = group_grants(&state, realm.org_id, group.group_id).await?;
+    if !grants.is_empty() {
+        admin.check_vouching()?;
+        admin.check_grants(&realm, &grants)?;
+    }
+    let target = group.group_id;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &move |doc| {
+            let mut ids = default_group_ids_of(doc);
+            if !ids.contains(&target) {
+                if ids.len() >= MAX_DEFAULT_GROUPS {
+                    return Err(Error::bad_request(format!(
+                        "at most {MAX_DEFAULT_GROUPS} default groups per realm"
+                    )));
+                }
+                ids.push(target);
+                write_default_group_ids(doc, &ids);
+            }
+            Ok(())
+        })
+        .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationUpdated,
+            None,
+            json!({ "changes": ["defaultGroups"], "addedGroupId": target }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /admin/realms/{realm}/default-groups/{groupId}` (idempotent).
+pub(super) async fn remove_default_group(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, group_id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let Ok(target) = Uuid::parse_str(&group_id) else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &move |doc| {
+            let mut ids = default_group_ids_of(doc);
+            let before = ids.len();
+            ids.retain(|&id| id != target);
+            if ids.len() != before {
+                write_default_group_ids(doc, &ids);
+            }
+            Ok(())
+        })
+        .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationUpdated,
+            None,
+            json!({ "changes": ["defaultGroups"], "removedGroupId": target }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
