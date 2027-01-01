@@ -294,3 +294,136 @@ session: account, organization and administration management.
 - **Asking for something specific**: send `authorization_details`
   (RFC 9396) of a type registered in the settings; the user sees it on the
   consent or approval page, and the token carries it.
+
+## Passwordless & Secondary MFA OTP (`v0.8.0`)
+
+When hexagonal OTP channels are configured in `hekatekey.toml` (`[otp]` with
+`email_enabled`, `[otp.whatsapp]`, `[otp.telegram]`, or `[otp.webhook]`) or via
+`HEKATEKEY_OTP_*` on AWS Lambda, both hosted pages and first-party Headless
+OIDC Interaction flows support one-time codes across `email`, `whatsapp`,
+`telegram`, and webhook-backed `sms` channels alongside TOTP and WebAuthn
+Passkeys:
+
+1. **Request a one-time code** during an active headless interaction:
+
+   ```http
+   POST /interaction/{id}/otp/send
+   Content-Type: application/json
+
+   {
+     "channel": "whatsapp",
+     "identifier": "+5511999998888",
+     "csrf": "<interaction-csrf>"
+   }
+   ```
+
+   Supported channels: `email` (via `[smtp]`), `whatsapp` (Official Meta
+   WhatsApp Cloud API `Authentication` template), `telegram` (Official Telegram
+   Gateway API or Bot API), and `sms` (delivered via `[otp.webhook]`).
+   Responses never reveal whether an account exists and enforce per-address and
+   per-recipient rate limits.
+
+2. **Verify the code** to complete passwordless sign-in or satisfy a secondary
+   MFA step (alongside TOTP `/mfa` and Passkeys):
+
+   ```http
+   POST /interaction/{id}/otp/verify
+   Content-Type: application/json
+
+   {
+     "channel": "whatsapp",
+     "code": "482913",
+     "csrf": "<interaction-csrf>"
+   }
+   ```
+
+   Codes are single-use, HMAC-SHA256 hashed at rest, and expire after 5 minutes
+   (300 s). Once the interaction state becomes `complete`, navigate the
+   browser to `redirectTo` as in standard headless sign-in.
+
+## Self-service phone verification (`scope=openid phone`)
+
+Authenticated users can attach and verify an E.164 phone number through
+self-service endpoints (or the Hosted Account Console at
+`/realms/{realm}/account`):
+
+```http
+POST /auth/profile/phone/send-code
+Content-Type: application/json
+
+{
+  "phoneNumber": "+5511999998888",
+  "channel": "whatsapp"
+}
+```
+
+```http
+POST /auth/profile/phone/verify-code
+Content-Type: application/json
+
+{
+  "code": "482913"
+}
+```
+
+Once verified, OIDC clients requesting `scope=openid phone` receive standard
+`phone_number` and `phone_number_verified: true` claims in ID tokens and
+UserInfo responses.
+
+## Deploying on AWS Lambda Web Functions
+
+HekateKey ships a native ARM64 AWS Lambda Web Functions binary
+(`crates/hekatekey-lambda`, runtime `provided.al2023`, zero OpenSSL, max
+`GLIBC_2.34`) and an AWS SAM / CloudFormation template in
+[deploy/aws-lambda/](../deploy/aws-lambda/README.md):
+
+```sh
+# 1. Cross-compile stripped ARM64 `bootstrap` binary (using Zig):
+./deploy/aws-lambda/build-arm64.sh
+
+# 2. Deploy Function URL (HTTPS-only, HSTS) + single-table DynamoDB via SAM:
+sam deploy --template-file deploy/aws-lambda/template.yaml --guided
+```
+
+Key serverless properties:
+- **Zero sidecar / zero API Gateway required:** `hekatekey-lambda` wraps
+  `hekatekey-server`'s Axum router directly over AWS Lambda Function URLs,
+  preserving multi-value `Set-Cookie` headers for OIDC/Keycloak browser flows
+  and extracting the AWS-verified client IP from `RequestContext` (Function
+  URL, API Gateway v1/v2, and ALB).
+- **Post-quantum root-key sealing:** set
+  `HEKATEKEY_ROOT_KEY_PROVIDER` to `hybrid-ml-kem-768` and provide
+  `HEKATEKEY_ML_KEM_SEED_HEX` (stored via AWS Secrets Manager / SSM
+  SecureString).
+- **Automatic HSTS & SSRF guard:** HTTPS responses emit
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains`, and
+  outbound requests always block IMDS (`169.254.169.254`, `fd00:ec2::254`),
+  ECS metadata, and `AWS_LAMBDA_RUNTIME_API`.
+
+## Deploying on Google Cloud Run + Firestore Native
+
+HekateKey's native Google Cloud Firestore adapter (`crates/hekatekey-firestore`)
+runs 100% over pure `rustls` + `aws-lc-rs` with zero OpenSSL dependencies and
+zero database passwords when deployed on Cloud Run:
+
+```toml
+# hekatekey.toml mounted as a Cloud Run secret volume
+database_url = "firestore://my-gcp-project/(default)?firestoreAuth=metadata"
+```
+
+```sh
+# Initialize once (or from a Cloud Run Job with mounted passphrase/seed):
+hekatekey init --config /etc/hekatekey/hekatekey.toml --seed /etc/hekatekey/seed.toml
+
+# Run on Cloud Run (bind $PORT, unseal via mounted Secret Manager files):
+hekatekey serve \
+  --config /etc/hekatekey/hekatekey.toml \
+  --bind "0.0.0.0:${PORT:-8080}" \
+  --unseal-passphrase-file /run/secrets/unseal-passphrase \
+  --unseal-ml-kem-seed-file /run/secrets/ml-kem-seed \
+  --log-format json
+```
+
+Grant the Cloud Run runtime service account `roles/datastore.user` on the
+Firestore database; HekateKey fetches and caches OAuth 2.0 access tokens
+directly from the GCE/Cloud Run metadata server.

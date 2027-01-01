@@ -172,54 +172,54 @@
         zh: '后量子 TLS、ML-DSA 签名与封装托管'
       },
       desc: {
-        en: 'Every TLS hop runs X25519MLKEM768 on aws-lc-rs, tokens sign with ML-DSA-65/87 (kty: "AKP") alongside ES256/RS256, and signing keys, TOTP seeds, and broker secrets stay encrypted with AES-256-GCM under the sealed root key.',
-        pt: 'Todo TLS roda X25519MLKEM768 em aws-lc-rs, tokens assinam em ML-DSA-65/87 (kty: "AKP") junto a ES256/RS256, e chaves/TOTP/segredos ficam cifrados em AES-256-GCM sob a chave raiz selada.',
-        es: 'Todo TLS usa X25519MLKEM768 en aws-lc-rs, tokens se firman con ML-DSA-65/87 junto a ES256/RS256, y claves/TOTP permanecen cifrados en AES-256-GCM bajo la clave raíz sellada.',
-        fr: 'TLS utilise X25519MLKEM768 sur aws-lc-rs, les jetons se signent en ML-DSA-65/87, et clés/TOTP restent chiffrés en AES-256-GCM sous la clé racine scellée.',
-        de: 'TLS nutzt X25519MLKEM768 auf aws-lc-rs, Tokens nutzen ML-DSA-65/87, und Schlüssel/TOTP ruhen mit AES-256-GCM verschlüsselt unter dem versiegelten Root-Key.',
-        ja: '全TLSでX25519MLKEM768、トークンでML-DSA-65/87、鍵・TOTPは封印されたルート鍵下のAES-256-GCMで保護。',
-        zh: '全链路 TLS 启用 X25519MLKEM768，令牌支持 ML-DSA-65/87，密钥、TOTP 与联合登录密钥在密封根密钥下以 AES-256-GCM 加密存储。'
+        en: 'Every TLS hop runs X25519MLKEM768 on pure rustls + aws-lc-rs (zero OpenSSL, --tls-pqc-only optional), tokens sign with ML-DSA-65/87 (kty: "AKP", tokens.pqcOnly strict mode), and root keys seal with Argon2id + hybrid ML-KEM-768 in CLI and AWS Lambda.',
+        pt: 'Todo TLS roda X25519MLKEM768 em rustls + aws-lc-rs puros (zero OpenSSL, --tls-pqc-only opcional), tokens assinam em ML-DSA-65/87 (modo estrito tokens.pqcOnly) e chaves raiz selam com Argon2id + ML-KEM-768 híbrido no CLI e AWS Lambda.',
+        es: 'Todo TLS usa X25519MLKEM768 en rustls + aws-lc-rs puros (cero OpenSSL, --tls-pqc-only), tokens firman en ML-DSA-65/87 (modo estricto tokens.pqcOnly) y la clave raíz usa ML-KEM-768 híbrido en CLI y AWS Lambda.',
+        fr: 'TLS utilise X25519MLKEM768 sur rustls + aws-lc-rs (zéro OpenSSL, --tls-pqc-only), les jetons signent en ML-DSA-65/87 (mode strict tokens.pqcOnly) et la clé racine utilise ML-KEM-768 hybride (CLI & Lambda).',
+        de: 'TLS nutzt X25519MLKEM768 auf purem rustls + aws-lc-rs (null OpenSSL, --tls-pqc-only), Tokens signieren mit ML-DSA-65/87 (tokens.pqcOnly) und Root-Keys nutzen ML-KEM-768 hybrid in CLI & Lambda.',
+        ja: '純粋rustls+aws-lc-rs（OpenSSLゼロ）でX25519MLKEM768（--tls-pqc-only対応）、ML-DSA-65/87（tokens.pqcOnly対応）、CLI・Lambda両対応のML-KEM-768ハイブリッドシールを提供。',
+        zh: '全链路基于纯 rustls + aws-lc-rs（零 OpenSSL），支持 X25519MLKEM768（--tls-pqc-only）、ML-DSA-65/87（tokens.pqcOnly 严格模式）及 CLI 与 Lambda 混合 ML-KEM-768 根密钥封装。'
       },
       file: 'crates/hekatekey-identity/src/pqc.rs',
-      code: '// Unified on constant-time aws-lc-rs (zero ring / rsa 0.9 / p256)\n// Transport:  TLS 1.3 X25519MLKEM768 (FIPS 203)\n// Tokens:     ML-DSA-65 / ML-DSA-87 (FIPS 204, kty: "AKP")\n// Root key:   Argon2id passphrase + AES-256-GCM'
+      code: '// Unified on pure rustls + aws-lc-rs (zero OpenSSL / ring / rsa 0.9 / p256)\n// Transport:  TLS 1.3 X25519MLKEM768 (FIPS 203, --tls-pqc-only)\n// Tokens:     ML-DSA-65 / ML-DSA-87 (FIPS 204, kty: "AKP", tokens.pqcOnly)\n// Root key:   Hybrid ML-KEM-768 + Argon2id + AES-256-GCM (CLI & Lambda)'
     },
     {
       id: 'console',
       num: '07',
-      label: 'Console & /metrics',
+      label: 'Console, OTP & Cloud',
       nodes: ['client', 'tls', 'server', 'postgres'],
       edges: ['e-client-tls', 'e-tls-server', 'e-server-pg'],
-      tag: 'Passkeys · OIDC · /console · /metrics',
+      tag: '41 Locales · Account · UMA 2.0 · OTP · Lambda',
       title: {
-        en: 'Complete Identity Server in One ~25 MB Binary',
-        pt: 'Servidor de Identidade Completo em ~25 MB',
-        es: 'Servidor de Identidad Completo en ~25 MB',
-        fr: 'Serveur d’Identité Complet dans ~25 Mo',
-        de: 'Kompletter Identitätsserver in ~25 MB',
-        ja: '約25MBの単一バイナリで完結する認証基盤',
-        zh: '约 25 MB 单二进制完整身份平台'
+        en: 'Complete Identity Server: 4 Backends, OTP & AWS Lambda',
+        pt: 'Servidor Completo: 4 Backends, OTP Hexagonal e AWS Lambda',
+        es: 'Servidor Completo: 4 Backends, OTP Hexagonal y AWS Lambda',
+        fr: 'Serveur Complet : 4 Backends, OTP Hexagonal & AWS Lambda',
+        de: 'Kompletter Server: 4 Backends, Hexagonal OTP & AWS Lambda',
+        ja: '4ストレージ・ヘキサゴナルOTP・AWS Lambda対応の完全基盤',
+        zh: '4 大存储后端、六边形 OTP 与原生 AWS Lambda'
       },
       desc: {
-        en: 'Ships WebAuthn Passkeys, Google/Entra/Okta OIDC brokering, SCIM 2.0, OIDF conformance tests, Zero-JS hosted auth pages, embedded /console, Prometheus /metrics, and Helm chart with zero runtime env vars.',
-        pt: 'Inclui Passkeys WebAuthn, brokering OIDC (Google/Entra/Okta), SCIM 2.0, testes de conformidade OIDF, páginas Zero-JS, /console embutido, Prometheus /metrics e Helm chart sem env vars em runtime.',
-        es: 'Incluye Passkeys WebAuthn, brokering OIDC, SCIM 2.0, pruebas de conformidad OIDF, páginas Zero-JS, /console, Prometheus /metrics y Helm sin variables de entorno.',
-        fr: 'Inclut Passkeys WebAuthn, brokering OIDC, SCIM 2.0, tests de conformité OIDF, pages Zero-JS, /console, Prometheus /metrics et Helm sans env vars.',
-        de: 'Enthält WebAuthn Passkeys, OIDC-Brokering, SCIM 2.0, OIDF-Konformitätstests, Zero-JS-Seiten, /console, Prometheus /metrics und Helm ohne Env-Vars.',
-        ja: 'WebAuthn Passkeys、OIDC連携、SCIM 2.0、OIDF準拠テスト、Zero-JS画面、/console、Prometheus /metrics、Helmを環境変数ゼロで同梱。',
-        zh: '内置 WebAuthn Passkeys、OIDC 联合登录、SCIM 2.0、OIDF 一致性测试、零 JS 页面、/console、Prometheus /metrics 与 Helm，零运行时环境变量。'
+        en: 'Runs over PostgreSQL, MongoDB, DynamoDB (native ARM64 AWS Lambda Function URLs), or Firestore Native — with 41-locale Zero-JS auth UI, Account Console, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), /console, /metrics, and hekatekey mcp.',
+        pt: 'Roda sobre PostgreSQL, MongoDB, DynamoDB (AWS Lambda Function URLs ARM64 nativo) ou Firestore Native — com UI Zero-JS em 41 idiomas, Account Console, UMA 2.0, OTP Hexagonal (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), /console, /metrics e hekatekey mcp.',
+        es: 'Corre sobre PostgreSQL, MongoDB, DynamoDB (AWS Lambda ARM64) o Firestore Native — con UI Zero-JS en 41 idiomas, Account Console, UMA 2.0, OTP Hexagonal (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), /console, /metrics y hekatekey mcp.',
+        fr: 'Tourne sur PostgreSQL, MongoDB, DynamoDB (AWS Lambda ARM64) ou Firestore Native — avec UI Zero-JS en 41 langues, Account Console, UMA 2.0, OTP Hexagonal (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), /console, /metrics et hekatekey mcp.',
+        de: 'Läuft über PostgreSQL, MongoDB, DynamoDB (AWS Lambda ARM64) oder Firestore Native — mit 41-Sprachen-UI, Account Console, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), /console, /metrics und hekatekey mcp.',
+        ja: 'PostgreSQL・MongoDB・DynamoDB（ARM64 AWS Lambda）・Firestore Native対応。41言語Zero-JS UI、Account Console、UMA 2.0、ヘキサゴナルOTP（SMTP・Meta WhatsApp・Telegram）、/console、/metrics、hekatekey mcpを同梱。',
+        zh: '支持 PostgreSQL、MongoDB、DynamoDB（原生 ARM64 AWS Lambda）与 Firestore Native，内置 41 语言零 JS 界面、Account Console、UMA 2.0、六边形 OTP（SMTP、Meta WhatsApp、Telegram）、/console、/metrics 与 hekatekey mcp。'
       },
       file: 'crates/hekatekey-server/src/metrics.rs',
-      code: 'GET /console           -> Agents, Sponsors, Kill Switch, PQC Keys\nGET /metrics           -> Native Prometheus OpenMetrics\nPOST /auth/passkeys/*  -> WebAuthn / FIDO2 on aws-lc-rs\nGET /oauth/broker/*    -> Google / Entra ID / Okta OIDC SSO'
+      code: 'GET /console                 -> Agents, Sponsors, Kill Switch, PQC Keys\nGET /realms/{r}/account      -> Zero-JS Account Console + SVG TOTP QR\nPOST /interaction/{id}/otp/* -> Email SMTP · Meta WhatsApp · Telegram\nGET /realms/{r}/.well-known/uma2-configuration -> Full UMA 2.0'
     }
   ];
 
   var NODES = [
     { id: 'client',   x: 16,  y: 36,  w: 206, h: 76, title: 'AI Agents & Humans', sub: 'MCP · Sub-Agents · Passkeys' },
-    { id: 'tls',      x: 300, y: 36,  w: 206, h: 76, title: 'TLS 1.3 PQC Edge',   sub: 'X25519MLKEM768 · mTLS' },
-    { id: 'server',   x: 300, y: 174, w: 206, h: 82, title: 'hekatekey-server',    sub: 'Agents · CIBA/RAR · /console' },
-    { id: 'identity', x: 16,  y: 316, w: 206, h: 82, title: 'hekatekey-identity',  sub: 'RFC 8693 · Ceilings · ML-DSA' },
-    { id: 'postgres', x: 300, y: 316, w: 206, h: 82, title: 'hekatekey-postgres',  sub: 'Sponsors · Sealed Keys' },
-    { id: 'resource', x: 16,  y: 174, w: 206, h: 82, title: 'MCP Servers & APIs', sub: 'Rust & TS SDKs · Offline' }
+    { id: 'tls',      x: 300, y: 36,  w: 206, h: 76, title: 'TLS 1.3 PQC Edge',   sub: 'X25519MLKEM768 · PQC-Only' },
+    { id: 'server',   x: 300, y: 174, w: 206, h: 82, title: 'hekatekey-server',   sub: 'UMA 2.0 · OTP · /console' },
+    { id: 'identity', x: 16,  y: 316, w: 206, h: 82, title: 'hekatekey-identity', sub: 'RFC 8693 · ML-DSA · ML-KEM' },
+    { id: 'postgres', x: 300, y: 316, w: 206, h: 82, title: '4 Storage Backends', sub: 'PG · Mongo · Dynamo · Firestore' },
+    { id: 'resource', x: 16,  y: 174, w: 206, h: 82, title: 'MCP Servers & APIs', sub: 'Rust SDK · Offline ML-DSA' }
   ];
 
   var EDGES = [
@@ -227,7 +227,7 @@
     { id: 'e-tls-server',      d: 'M 403 112 L 403 174', label: 'private_key', lx: 438, ly: 146 },
     { id: 'e-server-identity', d: 'M 320 256 L 196 316', label: 'RFC 8693',    lx: 244, ly: 279 },
     { id: 'e-identity-pg',     d: 'M 222 357 L 300 357', label: 'Sponsor',     lx: 261, ly: 347 },
-    { id: 'e-server-pg',       d: 'M 403 256 L 403 316', label: 'Sealed PG',   lx: 440, ly: 290 },
+    { id: 'e-server-pg',       d: 'M 403 256 L 403 316', label: '4 Backends',  lx: 440, ly: 290 },
     { id: 'e-client-resource', d: 'M 119 112 L 119 174', label: 'DPoP + act',  lx: 76,  ly: 146 },
     { id: 'e-resource-server', d: 'M 222 215 L 300 215', label: 'JWKS / SSF',  lx: 261, ly: 205 }
   ];

@@ -1,29 +1,32 @@
 # Configuration
 
-Hekatekey reads **no environment variables**. Everything it needs at runtime
-lives in the database, in the `hekatekey_settings` table, and is changed
-through the platform-operator API. The only inputs from outside the
-database are:
+HekateKey's standalone `hekatekey` CLI reads **no environment variables** at
+runtime (the serverless `hekatekey-lambda` binary reads `HEKATEKEY_*`
+environment variables instead; see [AWS Lambda Web Functions](#aws-lambda-web-functions-hekatekey-lambda)).
+Everything else the server needs lives in the database (`hekatekey_settings`)
+and is changed through the platform-operator API. The only inputs from outside
+the database are:
 
 | Input | How | Notes |
 |---|---|---|
-| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend: `postgres://` (`postgresql://`), `mongodb://` (`mongodb+srv://`), or Firestore Enterprise with MongoDB compatibility via `mongodb://` on a `*.firestore.goog` host, the `firestore://` alias, or `firestoreCompatibility=true`. |
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend: `postgres://` (`postgresql://`), `mongodb://` (`mongodb+srv://`), `dynamodb://` (Amazon DynamoDB single-table adapter), or `firestore://` (Google Cloud Firestore Native `firestore://<project>/<database>`, plus Firestore Enterprise with MongoDB compatibility via `*.firestore.goog`). |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
+| Hexagonal OTP delivery | `[otp]` in `hekatekey.toml` | Optional passwordless, MFA, and phone-verification OTP channels: Email (via `[smtp]`), Official Meta WhatsApp Cloud API (`[otp.whatsapp]`), Official Telegram Gateway / Bot API (`[otp.telegram]`), and HMAC-SHA256 Signed Webhook (`[otp.webhook]`). |
 | Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. On `SIGINT`/`SIGTERM`, the server drains connections (up to 20 seconds on both HTTP and TLS listeners) and background workers under a single 30-second shutdown budget (below the Helm chart's 45-second `terminationGracePeriodSeconds`), aborting any worker still running at the deadline with a warning naming it. |
 | Metrics listener | `hekatekey serve --metrics-bind <addr:port>` or `telemetry.metrics_bind` in `hekatekey.toml` | Optional dedicated plain-HTTP listener serving only `GET /metrics`. Off by default; never served on `--bind`. The flag wins over the file, and the address must differ from `--bind`. |
-| TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
-| Unseal passphrase | `--unseal-passphrase-file <path>`, or `POST /admin/unseal` | See [Sealing](#sealing). |
-| Initial data | `hekatekey init --seed <file>` or interactive prompts | Only at initialization. |
+| TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>] [--tls-pqc-only]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in HekateKey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`; `--tls-pqc-only` restricts TLS 1.3 key exchange strictly to `X25519MLKEM768` (rejecting classical-only handshakes). Without these flags HekateKey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
+| Unseal passphrase & ML-KEM-768 seed | `--unseal-passphrase-file <path>` (plus optional `--unseal-ml-kem-seed-file <path>`), or `POST /admin/unseal` | See [Sealing](#sealing). Supplying `--unseal-ml-kem-seed-file` enables FIPS 203 hybrid ML-KEM-768 + Argon2id root-key sealing. |
+| Initial data | `hekatekey init --seed <file>` or interactive prompts | Only at initialization. Add `--create-table` for DynamoDB. |
 | Logging | `--log-level`, `--log-format text\|json` | Defaults `info`, `text`. |
 
 ## The configuration file
 
 `hekatekey.toml` (in the working directory, or `--config <path>`) holds only
-what cannot live in the database: how to reach PostgreSQL, the optional
-SMTP relay, how connections to other servers are made, and optional
-telemetry. Any other key is refused, and so is an unknown key inside a
-section.
+what cannot live in the database: how to reach the storage backend, the optional
+SMTP relay, optional `[otp]` delivery channels, how connections to other servers
+are made, and optional telemetry. Any other key is refused, and so is an unknown
+key inside a section.
 
 ```toml
 database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
@@ -36,6 +39,29 @@ tls = "starttls"                       # "starttls" | "tls" | "none"
 username = "smtp-user"
 password_file = "smtp-password"        # relative to this file
 timeout_seconds = 30                   # default; for a whole send, not only for connecting
+
+[otp]                                  # optional; hexagonal OTP delivery (v0.8.0)
+email_enabled = true                   # sends OTP codes via [smtp] when configured
+
+[otp.whatsapp]                         # Official Meta WhatsApp Cloud API (direct HTTPS, zero intermediaries)
+phone_number_id = "123456789012345"    # WhatsApp Business Phone Number ID from Meta Developer Portal
+access_token_file = "wa-token"         # permanent System User token (relative to this file)
+template_name = "hekatekey_auth_code"  # approved Meta Authentication template
+template_language = "en_US"            # e.g. "en_US", "pt_BR"
+include_button_param = true            # optional; default true (passes code to URL/copy-code button param)
+api_version = "v22.0"                  # Meta Graph API version
+timeout_seconds = 10                   # default
+
+[otp.telegram]                         # Official Telegram Gateway API (phone OTP) or Bot API (chat_id)
+mode = "gateway"                       # "gateway" (https://gatewayapi.telegram.org) | "bot" (https://api.telegram.org)
+token_file = "telegram-token"          # Telegram Gateway API token or BotFather token
+timeout_seconds = 10                   # default
+
+[otp.webhook]                          # optional; generic HMAC-SHA256 signed HTTPS webhook
+url = "https://notify.example.com/otp"
+signing_secret_file = "otp-webhook-secret"  # used for X-Hekatekey-Signature: sha256=<hex>
+channels = ["sms"]                     # channels routed to this webhook ("sms", "whatsapp", "telegram", "email")
+timeout_seconds = 10                   # default
 
 [telemetry]                            # optional
 otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
@@ -50,9 +76,77 @@ proxy_mappings = ['.*\.corp\.example;NO_PROXY', '.*;http://proxy.corp.example:31
 allow_plaintext_ldap = false           # default
 ```
 
+### Setting up Official Meta WhatsApp Cloud API (`[otp.whatsapp]`)
+
+HekateKey calls Meta's official Graph API
+(`https://graph.facebook.com/{api_version}/{phone_number_id}/messages`) directly
+over `rustls` + `aws-lc-rs` with zero third-party aggregators:
+
+1. In the Meta Developer Portal, attach a WhatsApp Business Account and create a
+   permanent **System User** access token with the `whatsapp_business_messaging`
+   permission. Store the token in a `0600` file referenced by
+   `access_token_file`.
+2. In WhatsApp Manager, create an **Authentication** category template (for
+   example `hekatekey_auth_code`) with a one-time passcode body placeholder
+   (`{{1}}`) and optional copy-code button, and wait for Meta approval.
+3. Configure `phone_number_id`, `access_token_file`, `template_name`, and
+   `template_language` under `[otp.whatsapp]` (or via `HEKATEKEY_OTP_WHATSAPP_*`
+   on AWS Lambda). HekateKey validates phone numbers in E.164 format and never
+   logs OTP codes or tokens.
+
+### Setting up Official Telegram Gateway API & Bot API (`[otp.telegram]`)
+
+- **Gateway mode (`mode = "gateway"`):** Uses Telegram's official
+  [Gateway API](https://core.telegram.org/gateway) (`POST /sendVerificationMessage`)
+  to deliver OTP codes directly to a user's verified E.164 phone number inside
+  Telegram without SMS carrier charges.
+- **Bot mode (`mode = "bot"`):** Uses Telegram's official Bot API
+  (`POST /bot<token>/sendMessage`) when users have linked a Telegram `chat_id`.
+
+### Signed OTP Webhook (`[otp.webhook]`)
+
+When `[otp.webhook]` is configured, HekateKey sends a JSON `POST` payload
+(`{"channel", "recipient", "code", "purpose", "ttlSeconds", "locale", "realm"}`)
+signed with `X-Hekatekey-Timestamp` and `X-Hekatekey-Signature: sha256=<hmac-hex>`
+computed over `<timestamp>.<raw-body>` using `signing_secret_file` (or `signing_secret_env` / `signing_secret`), subject to the
+outbound SSRF guard.
+
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
 
-### MongoDB and Firestore database URLs
+### Amazon DynamoDB URLs (`dynamodb://`)
+
+HekateKey ships a full single-table Amazon DynamoDB adapter
+(`crates/hekatekey-dynamodb`, see [dynamodb-design.md](dynamodb-design.md)) usable
+both from the `hekatekey` CLI and from `hekatekey-lambda`:
+
+```toml
+# AWS DynamoDB (uses standard AWS SDK credential chain — IAM role / EC2 / ECS / Lambda):
+database_url = "dynamodb://hekatekey-prod?region=us-east-1"
+
+# Local development against DynamoDB Local:
+# database_url = "dynamodb://hekatekey_dev?region=us-east-1&endpoint_url=http%3A%2F%2F127.0.0.1%3A8000"
+```
+
+Pass `--create-table` to `hekatekey init` (or `HEKATEKEY_CREATE_TABLE=true` in
+`hekatekey-lambda`) to create the single table, its GSIs, and TTL attribute
+automatically on first boot.
+
+### Google Cloud Firestore Native URLs (`firestore://`)
+
+HekateKey ships a native Google Cloud Firestore adapter
+(`crates/hekatekey-firestore`) built 100% on pure `rustls` + `aws-lc-rs` (zero
+OpenSSL) with Application Default Credentials (`adc`) or GCE/Cloud Run metadata
+server authentication (`metadata`):
+
+```toml
+# Google Cloud Firestore Native (default database "(default)"):
+database_url = "firestore://my-gcp-project/(default)"
+
+# Named Firestore Native database with explicit auth mode:
+# database_url = "firestore://my-gcp-project/hekatekey-prod?firestoreAuth=metadata"
+```
+
+### MongoDB and Firestore Enterprise database URLs
 
 Both MongoDB and Firestore Enterprise (with MongoDB compatibility enabled)
 share the `hekatekey-mongodb` storage backend (`docs/mongodb-design.md`).
@@ -539,7 +633,8 @@ starts again. Sessions go on.
 | `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global, **organization** (`sessions`) | A refresh token unused this long expires. |
 | `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global, **organization** (`sessions`) | Hard limit of a refresh-token family; never past the session it came from. |
 | `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`signingAlgorithm`) | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS (the organization's active key is listed first). On an organization, setting `signingAlgorithm` also sets its default for signed responses unless `responseSigningAlgorithm` is set; through the Keycloak Admin API it is exposed as the realm's `defaultSignatureAlgorithm`. |
-| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
+| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; HekateKey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
+| `tokens.pqcOnly` | boolean | `false` | global | **Strict PQC-Only mode.** When `true`, discovery advertises only `ML-DSA-65` and `ML-DSA-87` for token and response signing, client registrations requesting classical algorithms (`ES256`/`PS256`/`RS256`) are refused (`400`), and `tokens.signingAlgorithm` / `tokens.responseSigningAlgorithm` must be post-quantum. Combine with `hekatekey serve --tls-pqc-only` to also require `X25519MLKEM768` on TLS 1.3 connections. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
 | `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
 | `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, the SAML ones included, besides platform operators; neither through an identity provider's sign-in. |
@@ -1128,10 +1223,45 @@ The passphrase cannot be recovered. Losing it means issuing no more tokens
 from the existing signing keys; re-initializing is the only way back.
 
 The seal goes through a `KeyProvider` trait (`hekatekey_identity::seal`).
-The `hekatekey` binary uses the Argon2id passphrase provider
-(`PassphraseKeyProvider`). The post-quantum hybrid ML-KEM-768 + Argon2id
-provider (`HybridMlKem768KeyProvider`, FIPS 203) is available to programs
-that use the library; the binary has no option for it yet.
+Both the `hekatekey` CLI and `hekatekey-lambda` support:
+
+- **`PassphraseKeyProvider`** (default): Argon2id + AES-256-GCM.
+- **`HybridMlKem768KeyProvider` (FIPS 203)**: combines an `ML-KEM-768` shared
+  secret (from a 64-byte seed) with the Argon2id passphrase key using
+  domain-separated SHA-256 before wrapping the root key in AES-256-GCM. Enable
+  it via `--unseal-ml-kem-seed-file <path>` (or `unseal_ml_kem_seed_file` in
+  `seed.toml`) in the CLI, or `HEKATEKEY_ROOT_KEY_PROVIDER` set to `hybrid-ml-kem-768` +
+  `HEKATEKEY_ML_KEM_SEED_HEX` in `hekatekey-lambda`.
+
+## AWS Lambda Web Functions (`hekatekey-lambda`)
+
+Because AWS Lambda functions do not accept CLI flags or local config files,
+`crates/hekatekey-lambda` reads its bootstrap configuration from `HEKATEKEY_*`
+environment variables (all secret values are held in `Zeroizing` buffers and
+never logged). See [deploy/aws-lambda/README.md](../deploy/aws-lambda/README.md)
+and [deploy/aws-lambda/template.yaml](../deploy/aws-lambda/template.yaml) for
+the ready-to-deploy ARM64 SAM/CloudFormation template.
+
+| Environment variable | Required | Default / Values | Notes |
+|---|---|---|---|
+| `HEKATEKEY_DATABASE_URL` | yes | `dynamodb://<table>?region=<r>` | Storage URL (DynamoDB recommended for scale-to-zero Lambda). |
+| `HEKATEKEY_ROOT_KEY_PASSPHRASE` | yes | secret | Passphrase used to seal/unseal the root key. Store via AWS Secrets Manager / SSM SecureString. |
+| `HEKATEKEY_ROOT_KEY_PROVIDER` | no | `passphrase` \| `hybrid-ml-kem-768` | Selects Argon2id or FIPS 203 hybrid ML-KEM-768 + Argon2id root-key sealing. |
+| `HEKATEKEY_ML_KEM_SEED_HEX` (or `HEKATEKEY_ML_KEM_SEED`) | when hybrid | 64-byte hex or base64 seed | Required when `HEKATEKEY_ROOT_KEY_PROVIDER` is `hybrid-ml-kem-768`. |
+| `HEKATEKEY_ISSUER` / `HEKATEKEY_PUBLIC_URL` | with `AUTO_INIT` | `https://<fn-url>` | Public HTTPS Function URL or custom domain; emits `Strict-Transport-Security: max-age=31536000; includeSubDomains`. |
+| `HEKATEKEY_AUTO_INIT` | no | `false` | When `true`, performs idempotent first-boot initialization on an empty DynamoDB table. |
+| `HEKATEKEY_CREATE_TABLE` | no | `false` | When `true`, creates the DynamoDB table and GSIs if absent. |
+| `HEKATEKEY_BOOTSTRAP_ADMIN_EMAIL` / `HEKATEKEY_BOOTSTRAP_ADMIN_PASSWORD` / `HEKATEKEY_BOOTSTRAP_ORG_NAME` | with `AUTO_INIT` | — | Initial platform operator & organization (used only when uninitialized). |
+| `HEKATEKEY_SIGNING_ALGORITHM` | no | `ML-DSA-65` | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `PS256`, or `RS256`. |
+| `HEKATEKEY_SECURE_COOKIES` | no | `true` on `https://` | Overrides `secureCookies` setting. |
+| `HEKATEKEY_TRUSTED_PROXIES` | no | empty | Comma-separated CIDRs/IPs. Lambda Function URLs, API Gateway, and ALB verified client IPs are extracted automatically from `RequestContext`. |
+| `HEKATEKEY_ALLOWED_PRIVATE_HOSTS` | no | empty | Comma-separated outbound allowlist (IMDS `169.254.169.254`, `fd00:ec2::254`, ECS metadata, and `AWS_LAMBDA_RUNTIME_API` are always blocked). |
+| `HEKATEKEY_LOG_LEVEL` | no | `info` | Structured JSON tracing filter for CloudWatch Logs. |
+| `HEKATEKEY_SMTP_HOST`, `HEKATEKEY_SMTP_PORT`, `HEKATEKEY_SMTP_FROM`, `HEKATEKEY_SMTP_TLS`, `HEKATEKEY_SMTP_USERNAME`, `HEKATEKEY_SMTP_PASSWORD` | no | — | Outbound SMTP relay for email invitations, password resets, and Email OTP. |
+| `HEKATEKEY_OTP_EMAIL_ENABLED` | no | `false` | Enable Email OTP channel over `HEKATEKEY_SMTP_*`. |
+| `HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID`, `HEKATEKEY_OTP_WHATSAPP_ACCESS_TOKEN`, `HEKATEKEY_OTP_WHATSAPP_TEMPLATE_NAME`, `HEKATEKEY_OTP_WHATSAPP_TEMPLATE_LANGUAGE`, `HEKATEKEY_OTP_WHATSAPP_API_VERSION` | no | `v22.0` | Official Meta WhatsApp Cloud API OTP delivery. |
+| `HEKATEKEY_OTP_TELEGRAM_MODE`, `HEKATEKEY_OTP_TELEGRAM_TOKEN` | no | `gateway` | Official Telegram Gateway API (`gateway`) or Bot API (`bot`) OTP delivery. |
+| `HEKATEKEY_OTP_WEBHOOK_URL`, `HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET`, `HEKATEKEY_OTP_WEBHOOK_CHANNELS` | no | — | Generic HMAC-SHA256 signed OTP delivery webhook (`CHANNELS` is comma-separated, e.g. `sms`). |
 
 ## Per-API-key token settings
 
@@ -1145,7 +1275,7 @@ Owners and admins set, per API key, with
 
 ## Not configurable yet
 
-- A KMS or Vault key provider, or the hybrid ML-KEM-768 one.
+- A cloud KMS or Vault key provider.
 - Rotating the root key or changing the unseal passphrase.
 - Per-organization MFA enforcement.
 - Encrypted request objects, ID tokens or UserInfo responses (JWE).

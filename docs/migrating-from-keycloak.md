@@ -27,6 +27,25 @@ slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
 `0-9`, `-`, `_` and `.`, starting with a letter, a digit or `_`; so not a name
 with a space or an accent). The case is kept, and is part of the URL.
 
+## Verified Official Keycloak Clients (`v0.7.0`)
+
+Before migrating, you can run the reproducible interoperability suites under
+`interop/` against HekateKey (tested locally and live on AWS Lambda Function
+URLs + DynamoDB):
+
+| Official Client / Tool | Suite | Result |
+| --- | --- | --- |
+| Official Keycloak 26.8.4 `kcadm.sh` CLI | `interop/keycloak-admin/kcadm_check.sh` | **42/42 passed** (password grant, `set-password` login verification, `client_credentials` + pre-grant `403`) |
+| Official Java `org.keycloak:keycloak-admin-client:26.0.13` | `interop/keycloak-admin/java-admin-client/` | **32/32 passed** (**11/11** strict Jackson `FAIL_ON_UNKNOWN_PROPERTIES=true`, incl. `/authentication/flows` & `/executions`) |
+| Official Java `org.keycloak:keycloak-authz-client:26.0.13` & `org.keycloak:keycloak-policy-enforcer:26.0.13` | `interop/keycloak-authz/java-authz-client/` | **9/9 passed** (`AuthzClient` PAT/Resource/Permission/RPT + `PolicyEnforcer` `ENFORCING`/`PERMISSIVE`/`DISABLED` & UMA `401` challenge) |
+| Official `keycloak-connect@26.1.1` Express `enforcer()` | `interop/keycloak-authz/authz_clients_check.mjs` | **17/17 passed** (RS256 JWKS verification + `ML-DSA-65` RPT) |
+| Official `keycloak/keycloak` Terraform Provider | `interop/keycloak-admin/terraform/` | **22/22** `apply` → **0** drift `plan` → **22/22** `destroy` |
+| `python-keycloak` (`KeycloakAdmin`) | `interop/keycloak-admin/python_keycloak_check.py` | **88/88 passed** |
+| `@keycloak/keycloak-admin-client` (npm) | `interop/keycloak-admin/admin-client.mjs` | **78/78 passed** |
+
+See [keycloak-parity.md](keycloak-parity.md) for the live feature-by-feature
+matrix (currently **33 Open P0** rows remaining across 1,119 tracked items).
+
 ## Options
 
 | Option | Effect |
@@ -58,7 +77,7 @@ errors, nothing was written), `1` any other failure.
 | `bruteForceProtected` and its settings, `permanentLockout` | The organization's `bruteForce`, the same rule. Not protected in Keycloak: the deployment's `lockout` stays on, and the report says so. |
 | `passwordPolicy` | The organization's `passwordPolicy`, for the next password set. Rules without effect are reported. |
 | `browserSecurityHeaders` | The organization's [`securityHeaders`](configuration.md#pages-of-an-organization). |
-| `internationalizationEnabled`, `supportedLocales`, `defaultLocale` | The organization's [`languages`](configuration.md#pages-of-an-organization). Pages exist in English and Portuguese; the report names the others. |
+| `internationalizationEnabled`, `supportedLocales`, `defaultLocale` | The organization's [`languages`](configuration.md#pages-of-an-organization). Hosted sign-in pages ship in **41 languages** (with automatic `dir="rtl"` for `ar` and `fa`), plus localized multi-violation `passwordPolicy` feedback. |
 | `directAccessGrantsEnabled` | The client's `password` grant, on the realm's token endpoint. |
 | `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
 | `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
@@ -70,7 +89,11 @@ errors, nothing was written), `1` any other failure.
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
 | `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one takes realm-admin, and changing its endpoints, keys or client id, or linking by email, an owner or admin. |
-| `authorizationServicesEnabled`, `authorizationSettings` | A resource server with its resources, scopes, policies and permissions, or none of them: see below. An administrator reads, edits and evaluates them; the `uma-ticket` grant and the Protection API do not exist yet, so no token carries what they decide. |
+| `authorizationServicesEnabled`, `authorizationSettings` | Full UMA 2.0 resource server with resources, scopes, policies, permissions, Protection API (`/authz/protection/resource_set`, `/permission`, `/uma-policy`), discovery (`/.well-known/uma2-configuration`), and `urn:ietf:params:oauth:grant-type:uma-ticket` (`claim_token`, `pct`, re-evaluated `rpt` upgrade, `submit_request`, Bearer grant, `response_mode=decision|permissions`). Verified against official `keycloak-connect@26.1.1`, `org.keycloak:keycloak-authz-client:26.0.13`, and `org.keycloak:keycloak-policy-enforcer:26.0.13`. |
+| Account Console (`/realms/{realm}/account`) | Built-in zero-JS Hosted Account Console Web UI under strict `script-src 'none'` CSP: Personal Info, Signing In (password, pure-Rust ISO/IEC 18004 SVG TOTP QR codes, Passkeys), Device Activity, Linked Accounts, and JSON content endpoint. |
+| Authentication Flows (`/authentication/flows/*`) | Full Admin REST API CRUD for built-in and custom flows (`copy`, executions, priorities, requirements, subflows, configs), matching Keycloak's strict Jackson DTO shapes (`AuthenticationFlowRepresentation`, `AuthenticationExecutionExportRepresentation`, `AuthenticationExecutionInfoRepresentation`). |
+| Identity Providers, Mappers & First Broker Login | OIDC and SAML 2.0 providers with 15 IdP mappers, SAML session-note & attribute mappers, multi-certificate SAML rollover, First Broker Login (`idp-review-profile`/`idp-confirm-link`), and all built-in Keycloak social presets plus Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, and Instagram. |
+| Organizations & Email-Domain Routing | Keycloak 26 Organizations API (`/admin/realms/{realm}/organizations`) with verified domain matching, identity-first `autoRedirect`, and post-IdP `requiresUserMembership` enforcement. |
 | SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
 | User attributes `saml.persistent.name.id.for.*` | The persistent NameID the user already has at a service provider. |
 | Active RS256 key of a realm with SAML clients | The key that realm signs SAML with, with its certificate, given `--unseal-passphrase-file`. Every other realm keeps the deployment's key. |
@@ -110,14 +133,14 @@ platform operator and a realm that does not exist yet. It differs from
   request is refused with the first 50 items that are not: `400` for what is
   wrong, `409` for what exists already (an account with the same email or id
   too), `501` for what is not supported. Nothing is left behind.
-- Not supported yet: mappers of identity providers and accounts linked to them,
-  provider settings that keep people out and have no equivalent (encrypted
-  assertions, sign-in flows of their own), required actions and temporary
-  passwords, Authorization Services, client policies, authentication flows
-  other than Keycloak's own or bound in place of them, `sslRequired: all`,
-  a one-time code or passkey policy stricter than the one in force, `notBefore`
-  of a client, default groups, organizations, user federation, consents,
-  credentials other than a password and one TOTP device.
+- Not supported yet in single-shot HTTP realm creation: provider settings that
+  keep people out and have no equivalent (encrypted SAML assertions), required
+  actions and temporary passwords, client policies, `sslRequired: all`, a
+  one-time code or passkey policy stricter than the one in force, `notBefore` of
+  a client, default groups, user federation, consents, and credentials other
+  than a password and one TOTP device. (Identity provider mappers, SAML mappers,
+  Authorization Services, organizations, and custom authentication flows can be
+  managed directly through their dedicated Admin REST API endpoints.)
 - A protocol mapper is one its own endpoint would take: a type without effect
   here, or one that writes a claim the server relies on, refuses the request.
 - Identity providers of both protocols are created with their secret sealed. A
@@ -129,8 +152,8 @@ platform operator and a realm that does not exist yet. It differs from
 - What was left out is in the audit event `organization_created` (`leftOut`)
   and in the log, by name and without the names of users: the answer has no
   place for it. The same event names who was given a role that administers the
-  realm (`adminGrants`). `resetPasswordAllowed: false` is one of what is left
-  out: users can ask for a new password.
+  realm (`adminGrants`). `resetPasswordAllowed`, `registrationAllowed`, and
+  `editUsernameAllowed` are enforced natively across hosted pages and APIs.
 - The realm gets its own signing keys: keys in the export are not taken.
 - Seeds of TOTP devices are stored sealed. A server that is sealed creates no
   realm and answers `503`.
