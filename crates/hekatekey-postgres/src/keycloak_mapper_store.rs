@@ -322,9 +322,13 @@ pub async fn token_configuration(
          ), links AS ( \
              SELECT l.scope_id, l.optional FROM hekatekey_keycloak_client_scope_links l \
              JOIN own USING (client_id) \
+             JOIN hekatekey_keycloak_client_scopes cs ON cs.scope_id = l.scope_id \
+             WHERE coalesce(cs.representation ->> 'protocol', 'openid-connect') = 'openid-connect' \
              UNION \
-             SELECT scope_id, optional FROM hekatekey_keycloak_realm_default_scopes \
-             WHERE org_id = $1 AND NOT EXISTS (SELECT 1 FROM own) \
+             SELECT d.scope_id, d.optional FROM hekatekey_keycloak_realm_default_scopes d \
+             JOIN hekatekey_keycloak_client_scopes cs ON cs.scope_id = d.scope_id \
+             WHERE d.org_id = $1 AND NOT EXISTS (SELECT 1 FROM own) \
+               AND coalesce(cs.representation ->> 'protocol', 'openid-connect') = 'openid-connect' \
              UNION \
              SELECT s.scope_id, FALSE FROM hekatekey_keycloak_client_scopes s \
              JOIN hekatekey_oauth_clients c ON c.client_id = $2 \

@@ -483,8 +483,52 @@ async fn assertion(
     };
     let (profile, groups);
     let mut mapped_attributes: Vec<SamlAttribute> = Vec::new();
-    let has_role_list_mapper = settings
-        .protocol_mappers
+    let mut effective_mappers = settings.protocol_mappers.clone();
+    if let Some(kc) = state.storage.keycloak.as_deref() {
+        let mut wanted_scopes = settings.default_client_scopes.clone();
+        if settings.attributes == AssertionAttributes::Roles
+            && !wanted_scopes
+                .iter()
+                .any(|name| name == hekatekey_identity::saml::keycloak::ROLE_LIST_SCOPE)
+        {
+            wanted_scopes.push(hekatekey_identity::saml::keycloak::ROLE_LIST_SCOPE.to_string());
+        }
+        if !wanted_scopes.is_empty() {
+            if let Ok(all_scopes) = kc.client_scopes(org_id).await {
+                for scope in all_scopes {
+                    if hekatekey_identity::keycloak_representation::scope::protocol_of(&scope)
+                        != hekatekey_identity::saml::keycloak::PROTOCOL
+                        || !wanted_scopes.contains(&scope.name)
+                    {
+                        continue;
+                    }
+                    if let Ok(scope_mappers) = kc
+                        .protocol_mappers(
+                            org_id,
+                            &hekatekey_identity::keycloak_storage::MapperContainer::Scope(
+                                scope.scope_id,
+                            ),
+                        )
+                        .await
+                    {
+                        for mapper in scope_mappers {
+                            if let Some(saml_mapper) =
+                                hekatekey_identity::saml::keycloak::from_protocol_mapper(&mapper)
+                            {
+                                if !effective_mappers
+                                    .iter()
+                                    .any(|existing| existing.name == saml_mapper.name)
+                                {
+                                    effective_mappers.push(saml_mapper);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let has_role_list_mapper = effective_mappers
         .iter()
         .any(|m| m.protocol_mapper == "saml-role-list-mapper");
     match settings.attributes {
@@ -492,7 +536,7 @@ async fn assertion(
         AssertionAttributes::Roles => {
             if !has_role_list_mapper {
                 mapped_attributes
-                    .extend(self::roles(state, org_id, user_id, &settings.protocol_mappers).await?);
+                    .extend(self::roles(state, org_id, user_id, &effective_mappers).await?);
             }
         }
         AssertionAttributes::Profile => {
@@ -519,7 +563,7 @@ async fn assertion(
             params.groups = &groups;
         }
     }
-    if !settings.protocol_mappers.is_empty() {
+    if !effective_mappers.is_empty() {
         let note_ctx = SessionNoteContext {
             session_id,
             session_index: &session_index,
@@ -531,8 +575,7 @@ async fn assertion(
             idp_entity_id: &sign_in.idp_entity_id,
         };
         let extra =
-            mapped_saml_attributes(state, org_id, &user, &note_ctx, &settings.protocol_mappers)
-                .await?;
+            mapped_saml_attributes(state, org_id, &user, &note_ctx, &effective_mappers).await?;
         mapped_attributes.extend(extra);
     }
     if !mapped_attributes.is_empty() {

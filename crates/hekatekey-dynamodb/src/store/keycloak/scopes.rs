@@ -147,7 +147,16 @@ fn validate_mappers(mappers: &[ProtocolMapper]) -> Result<(), Error> {
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
     for mapper in mappers {
-        validate(mapper).map_err(Error::bad_request)?;
+        if mapper.protocol == hekatekey_identity::saml::keycloak::PROTOCOL {
+            if mapper.name.trim().is_empty()
+                || !hekatekey_identity::saml::keycloak::SUPPORTED_SAML_MAPPERS
+                    .contains(&mapper.protocol_mapper.as_str())
+            {
+                return Err(Error::bad_request("invalid SAML protocol mapper"));
+            }
+        } else {
+            validate(mapper).map_err(Error::bad_request)?;
+        }
         if !names.insert(&mapper.name) || !ids.insert(mapper.id) {
             return Err(Error::bad_request(
                 "protocol mapper names and ids must be unique in a container",
@@ -459,6 +468,16 @@ impl DynamoKeycloakStore {
             };
             if !client.flag("client_scopes_initialized")? {
                 let defaults = self.realm_default_scopes(org_id).await?;
+                let oidc_ids: HashSet<Uuid> = self
+                    .client_scopes(org_id)
+                    .await?
+                    .into_iter()
+                    .filter(|s| {
+                        hekatekey_identity::keycloak_representation::scope::protocol_of(s)
+                            == hekatekey_identity::protocol_mapper::OPENID_CONNECT
+                    })
+                    .map(|s| s.scope_id)
+                    .collect();
                 let mut tx = Tx::new();
                 let initialize =
                     Expr::new("SET v = v + :one, client_scopes_initialized = :initialized")
@@ -471,11 +490,13 @@ impl DynamoKeycloakStore {
                     Some(Expr::at_revision(client.revision()?)),
                 );
                 for (scope_id, optional) in defaults {
-                    tx.put(
-                        &self.table,
-                        client_link_item(org_id, client_id, scope_id, optional),
-                        Some(Expr::absent()),
-                    );
+                    if oidc_ids.contains(&scope_id) {
+                        tx.put(
+                            &self.table,
+                            client_link_item(org_id, client_id, scope_id, optional),
+                            Some(Expr::absent()),
+                        );
+                    }
                 }
                 match self.table.commit(tx).await {
                     Ok(()) => {}
@@ -641,6 +662,20 @@ impl DynamoKeycloakStore {
             Ok(()) | Err(crate::TxError::Condition(_)) => Ok(()),
             Err(e) => Err(e.unexpected("remove Keycloak client scope link")),
         }
+    }
+
+    pub(crate) async fn mark_client_scopes_seeded(&self, org_id: Uuid) -> Result<(), Error> {
+        let mut tx = Tx::new();
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        tx.put(
+            &self.table,
+            Item::new(seeded_key(org_id), "keycloak_scopes_seeded").with("done", true),
+            None,
+        );
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("mark Keycloak client scopes seeded"))
     }
 
     pub async fn seed_client_scopes(
@@ -1192,6 +1227,11 @@ impl DynamoKeycloakStore {
                 continue;
             };
             let scope = scope_from(&item)?;
+            if hekatekey_identity::keycloak_representation::scope::protocol_of(&scope)
+                != hekatekey_identity::protocol_mapper::OPENID_CONNECT
+            {
+                continue;
+            }
             let mut representation = scope.representation;
             let attributes = match representation["attributes"].take() {
                 serde_json::Value::Object(attributes) => attributes,
@@ -1426,7 +1466,20 @@ impl DynamoKeycloakStore {
                 }
             }
         }
-        let client_names = self.keycloak_client_ids(org_id).await?;
+        let mut client_names = self.keycloak_client_ids(org_id).await?;
+        let has_saml_role = all.iter().any(|r| {
+            expanded.contains(&r.role_id)
+                && r.client_id
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("saml:"))
+        });
+        if has_saml_role {
+            for item in query_org(&self.table, org_id, "SAMLSP#").await? {
+                let sp_id = item.uuid("client_id")?;
+                let entity_id = item.str("entity_id")?.to_string();
+                client_names.insert(format!("saml:{sp_id}"), entity_id);
+            }
+        }
         let mut realm: Vec<String> = mappings
             .membership
             .iter()

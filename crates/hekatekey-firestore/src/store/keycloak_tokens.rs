@@ -465,8 +465,33 @@ pub(super) async fn first_links(
     let defaults = tx
         .list(REALM_DEFAULT_SCOPES, doc! { "org_id": uuid(org_id) })
         .await?;
+    let default_ids: Vec<Uuid> = defaults
+        .iter()
+        .map(|d| d.uuid("scope_id"))
+        .collect::<Result<_, _>>()?;
+    let mut oidc_ids = HashSet::new();
+    for part in default_ids.chunks(IN) {
+        let own = doc! {
+            "_id": { "$in": uuids(part.iter().copied()) },
+            "org_id": uuid(org_id),
+        };
+        for scope in tx.list(CLIENT_SCOPES, own).await? {
+            let repr: Value = scope.json("representation")?;
+            if repr
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or(hekatekey_identity::protocol_mapper::OPENID_CONNECT)
+                == hekatekey_identity::protocol_mapper::OPENID_CONNECT
+            {
+                oidc_ids.insert(scope.uuid("_id")?);
+            }
+        }
+    }
     for default in &defaults {
-        links.insert(default.uuid("scope_id")?, default.flag("optional")?);
+        let scope_id = default.uuid("scope_id")?;
+        if oidc_ids.contains(&scope_id) {
+            links.insert(scope_id, default.flag("optional")?);
+        }
     }
     Ok(links)
 }
@@ -579,6 +604,14 @@ async fn configuration_in(
         for scope in tx.list(CLIENT_SCOPES, own).await? {
             let scope_id = scope.uuid("_id")?;
             let mut representation: Value = scope.json("representation")?;
+            if representation
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or(hekatekey_identity::protocol_mapper::OPENID_CONNECT)
+                != hekatekey_identity::protocol_mapper::OPENID_CONNECT
+            {
+                continue;
+            }
             let attributes = match representation["attributes"].take() {
                 Value::Object(attributes) => attributes,
                 _ => Map::new(),

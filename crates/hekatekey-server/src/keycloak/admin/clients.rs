@@ -524,9 +524,24 @@ async fn make(
     }
     let protocol_mappers = mapper::given(&body)?;
     admin.check_mappers(&[], protocol_mappers.as_deref().unwrap_or_default())?;
-    let client_scopes = given_scopes(&body, &scopes::all(&state, &realm).await?)?;
+    let all_scopes = scopes::all(&state, &realm).await?;
+    let client_scopes = given_scopes(&body, &all_scopes)?;
     if let Some(wanted) = &client_scopes {
-        let defaults = state.keycloak().realm_default_scopes(realm.org_id).await?;
+        let oidc_ids: std::collections::HashSet<Uuid> = all_scopes
+            .iter()
+            .filter(|s| {
+                hekatekey_identity::keycloak_representation::scope::protocol_of(s)
+                    == hekatekey_identity::protocol_mapper::OPENID_CONNECT
+            })
+            .map(|s| s.scope_id)
+            .collect();
+        let defaults: Vec<(Uuid, bool)> = state
+            .keycloak()
+            .realm_default_scopes(realm.org_id)
+            .await?
+            .into_iter()
+            .filter(|(id, _)| oidc_ids.contains(id))
+            .collect();
         admin.check_token_settings(!same_links(&defaults, wanted))?;
     }
     admin.check_token_settings(flag(&body, "fullScopeAllowed") == Some(false))?;

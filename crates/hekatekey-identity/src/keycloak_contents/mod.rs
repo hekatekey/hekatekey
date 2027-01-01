@@ -584,14 +584,13 @@ impl Reader<'_> {
     fn scope(&mut self, body: &Map<String, Value>) {
         let name = string(body, "name").unwrap_or_default().to_string();
         let subject = format!("clientScopes {name}");
-        // Those of a SAML client are its own mappers here: Keycloak's own are
-        // left out, and any other is refused.
-        if string(body, "protocol").is_some_and(|p| p != OPENID_CONNECT) {
+        let protocol = string(body, "protocol").unwrap_or(OPENID_CONNECT);
+        if protocol != OPENID_CONNECT && protocol != saml_client::PROTOCOL {
             match self.stock.scope(&name, &Value::Object(body.clone())) {
                 Some(true) => self.left_out(format!("clientScopes.{name}")),
                 _ => self
                     .refused
-                    .unsupported(&subject, "client scopes of openid-connect only"),
+                    .unsupported(&subject, "client scopes of openid-connect or saml only"),
             }
             return;
         }
@@ -609,7 +608,11 @@ impl Reader<'_> {
         if self.stock.scope(&name, &Value::Object(body.clone())) == Some(true) {
             if let Some(Value::Array(mappers)) = body.get_mut("protocolMappers") {
                 mappers.retain(|given| {
-                    let read = ProtocolMapper::parse(given).is_ok();
+                    let read = if protocol == saml_client::PROTOCOL {
+                        saml_client::parse_mapper(given, None).is_ok()
+                    } else {
+                        ProtocolMapper::parse(given).is_ok()
+                    };
                     if !read {
                         let mapper = given["name"].as_str().unwrap_or_default();
                         self.left_out(format!("clientScopes.{name}.protocolMappers.{mapper}"));

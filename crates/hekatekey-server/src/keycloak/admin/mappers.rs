@@ -11,9 +11,11 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_representation::{client::client_uuid, mapper};
+use hekatekey_identity::keycloak_representation::{
+    client::client_uuid, mapper, scope as scope_repr,
+};
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
-use hekatekey_identity::protocol_mapper::{too_many, ProtocolMapper};
+use hekatekey_identity::protocol_mapper::{too_many, ProtocolMapper, OPENID_CONNECT};
 use hekatekey_identity::saml::keycloak as saml_rules;
 use hekatekey_identity::saml::models::{
     SamlProtocolMapper, SamlServiceProvider, UpdateSamlServiceProvider,
@@ -46,6 +48,8 @@ pub(super) struct Target {
     pub container: MapperContainer,
     /// Its path under the realm.
     path: String,
+    /// The container's protocol (`"openid-connect"` or `"saml"`).
+    protocol: String,
 }
 
 pub(super) async fn target(
@@ -58,7 +62,7 @@ pub(super) async fn target(
 ) -> KcResult<Target> {
     let realm = admin.realm(state, realm).await?;
     admin.check_token_settings(change)?;
-    let (container, path) = match on {
+    let (container, path, protocol) = match on {
         On::Client => {
             let client = if change {
                 client_to_change(state, admin, &realm, id).await?
@@ -66,18 +70,24 @@ pub(super) async fn target(
                 client_by_uuid(state, &realm, id).await?
             };
             let path = format!("clients/{}", client_uuid(&client.client_id));
-            (MapperContainer::Client(client.client_id), path)
+            (
+                MapperContainer::Client(client.client_id),
+                path,
+                OPENID_CONNECT.to_string(),
+            )
         }
         On::Scope => {
             let scope = scopes::find(state, &realm, id).await?;
             let path = format!("client-scopes/{}", scope.scope_id);
-            (MapperContainer::Scope(scope.scope_id), path)
+            let protocol = scope_repr::protocol_of(&scope).to_string();
+            (MapperContainer::Scope(scope.scope_id), path, protocol)
         }
     };
     Ok(Target {
         realm,
         container,
         path,
+        protocol,
     })
 }
 
@@ -278,7 +288,13 @@ async fn create(
     let target = mapper_target(&state, &admin, on, true, &realm, &id).await?;
     let mapper_id = match &target {
         MapperTarget::Oidc(t) => {
-            let mapper = ProtocolMapper::parse(&body).map_err(KcError::bad_request)?;
+            let mapper = if t.protocol == saml_rules::PROTOCOL {
+                saml_rules::to_protocol_mapper(
+                    saml_rules::parse_mapper(&body, None).map_err(KcError::bad_request)?,
+                )
+            } else {
+                ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
+            };
             let added = state
                 .keycloak()
                 .add_protocol_mappers(t.realm.org_id, &t.container, std::slice::from_ref(&mapper))
@@ -332,9 +348,18 @@ async fn create_all(
     let target = mapper_target(&state, &admin, on, true, &realm, &id).await?;
     match &target {
         MapperTarget::Oidc(t) => {
+            let parsed: Vec<ProtocolMapper> = if t.protocol == saml_rules::PROTOCOL {
+                saml_rules::parse_mappers(&body)
+                    .map_err(KcError::bad_request)?
+                    .into_iter()
+                    .map(saml_rules::to_protocol_mapper)
+                    .collect()
+            } else {
+                mapper::parse_all(&body)?
+            };
             let added = state
                 .keycloak()
-                .add_protocol_mappers(t.realm.org_id, &t.container, &mapper::parse_all(&body)?)
+                .add_protocol_mappers(t.realm.org_id, &t.container, &parsed)
                 .await?;
             written(added)?;
         }
@@ -425,9 +450,16 @@ async fn update(
                 .into_iter()
                 .find(|m| m.id == wanted_id)
                 .ok_or_else(model_not_found)?;
-            let wanted = ProtocolMapper {
-                id: current.id,
-                ..ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
+            let wanted = if t.protocol == saml_rules::PROTOCOL {
+                saml_rules::to_protocol_mapper(
+                    saml_rules::parse_mapper(&body, Some(current.id))
+                        .map_err(KcError::bad_request)?,
+                )
+            } else {
+                ProtocolMapper {
+                    id: current.id,
+                    ..ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
+                }
             };
             let updated = state
                 .keycloak()

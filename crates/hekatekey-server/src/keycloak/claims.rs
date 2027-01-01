@@ -173,7 +173,7 @@ pub(crate) async fn requested_scopes(
             || configuration
                 .scopes
                 .iter()
-                .any(|s| s.name == name && !s.api))
+                .any(|s| !s.api && s.matches_requested(name)))
     });
     Ok(Some(match unknown {
         Some(name) => Err(name.clone()),
@@ -383,11 +383,19 @@ pub(crate) async fn enrich_access_token(
         claims.extra.insert(EXCHANGED.into(), json!(true));
     }
     // The one it is exchanged from may have been of a client with other
-    // roles, or of a time the user had more.
+    // roles, or of a time the user had more. Preserve dynamic `<name>:<param>`
+    // scope strings instead of collapsing to the bare scope name.
     let issued = context.issued.map(|names| -> Vec<String> {
-        let scopes = source.configuration.named(&names);
-        let scopes = scopes.filter(|scope| scope.is_for(&held));
-        scopes.map(|scope| scope.name.clone()).collect()
+        names
+            .into_iter()
+            .filter(|name| {
+                source
+                    .configuration
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.matches_requested(name) && scope.is_for(&held))
+            })
+            .collect()
     });
     let scopes = Scopes {
         issued: issued.as_deref(),
@@ -422,8 +430,8 @@ pub(crate) async fn enrich_access_token(
     let said = names(&claims.scope);
     let unsaid: Vec<String> = applied
         .iter()
+        .filter(|scope| !said.iter().any(|name| scope.matches_requested(name)))
         .map(|scope| scope.name.clone())
-        .filter(|name| !said.contains(name))
         .collect();
     if !unsaid.is_empty() {
         claims.extra.insert(APPLIED_SCOPES.into(), json!(unsaid));
@@ -523,7 +531,13 @@ pub(crate) fn known_scopes(
     scopes: &[String],
 ) -> Vec<String> {
     let of_client = |name: &str| {
-        source.is_some_and(|source| source.configuration.scopes.iter().any(|s| s.name == name))
+        source.is_some_and(|source| {
+            source
+                .configuration
+                .scopes
+                .iter()
+                .any(|s| s.matches_requested(name))
+        })
     };
     let known = |name: &str| OPENID_SCOPES.contains(&name) || api.allows(name) || of_client(name);
     scopes.iter().filter(|name| known(name)).cloned().collect()
@@ -600,12 +614,18 @@ impl ClientScopes {
             });
         };
         let configuration = configuration(&realm, &token.client_id).await?;
+        let token_names = names(&token.scope);
+        let said: Vec<String> = token_names
+            .into_iter()
+            .filter(|name| {
+                configuration
+                    .scopes
+                    .iter()
+                    .any(|scope| !scope.api && scope.matches_requested(name))
+            })
+            .collect();
         Ok(Self {
-            said: configuration
-                .named(&names(&token.scope))
-                .filter(|scope| !scope.api)
-                .map(|scope| scope.name.clone())
-                .collect(),
+            said,
             unsaid: unsaid_scopes(token),
             roles: Some(said_roles(&token.extra)),
             role: token.role,
@@ -645,10 +665,22 @@ impl ClientScopes {
         let (said, unsaid): (Vec<&TokenScope>, Vec<&TokenScope>) = applied
             .into_iter()
             .partition(|scope| scope.in_token_scope() && !scope.api);
-        let names = |scopes: Vec<&TokenScope>| scopes.iter().map(|s| s.name.clone()).collect();
+        let mut said_names = Vec::new();
+        for scope in said {
+            if scope.is_dynamic() {
+                for req in scopes {
+                    if scope.matches_requested(req) && !said_names.contains(req) {
+                        said_names.push(req.clone());
+                    }
+                }
+            } else {
+                said_names.push(scope.name.clone());
+            }
+        }
+        let unsaid_names: Vec<String> = unsaid.iter().map(|s| s.name.clone()).collect();
         Ok(Self {
-            said: names(said),
-            unsaid: names(unsaid),
+            said: said_names,
+            unsaid: unsaid_names,
             roles: Some(said_roles(&mapped.claims)),
             role,
         })

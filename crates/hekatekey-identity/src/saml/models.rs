@@ -353,6 +353,12 @@ pub struct SamlClientSettings {
     /// SAML protocol mappers configured on this client.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub protocol_mappers: Vec<SamlProtocolMapper>,
+    /// Additional SAML default client scope names linked to this client.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub default_client_scopes: Vec<String>,
+    /// SAML optional client scope names linked to this client.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub optional_client_scopes: Vec<String>,
 }
 
 impl Default for SamlClientSettings {
@@ -379,6 +385,8 @@ impl Default for SamlClientSettings {
             idp_initiated_url_name: None,
             idp_initiated_relay_state: None,
             protocol_mappers: Vec::new(),
+            default_client_scopes: Vec::new(),
+            optional_client_scopes: Vec::new(),
         }
     }
 }

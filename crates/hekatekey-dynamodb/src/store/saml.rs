@@ -77,7 +77,7 @@ fn org_saml_idp_key(org_id: Uuid, id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("SAMLIDP#{id}"))
 }
 
-fn saml_sp_key(org_id: Uuid, id: Uuid) -> Key {
+pub(crate) fn saml_sp_key(org_id: Uuid, id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("SAMLSP#{id}"))
 }
 
@@ -667,7 +667,14 @@ impl SamlServiceProviderStore for DynamoSamlStore {
             );
         }
         match self.table.commit(tx).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let kc = super::keycloak::DynamoKeycloakStore::new(self.table.clone());
+                let saml_client_id = format!("saml:{client_id}");
+                for role in kc.roles(org_id, Some(&saml_client_id)).await? {
+                    kc.delete_role(org_id, role.role_id).await?;
+                }
+                Ok(true)
+            }
             Err(crate::TxError::Condition(_)) => Ok(false),
             Err(e) => Err(e.unexpected("delete SAML service provider")),
         }
@@ -1248,6 +1255,27 @@ impl SamlNameIdStore for DynamoSamlStore {
         entity_id: &str,
         candidate: &str,
     ) -> Result<String, Error> {
+        let kc = super::keycloak::DynamoKeycloakStore::new(self.table.clone());
+        if let Some(attrs) = kc
+            .user_attributes(org_id, &[user_id])
+            .await?
+            .get(&user_id)
+            .and_then(serde_json::Value::as_object)
+        {
+            let first_non_empty = |key: &str| {
+                attrs
+                    .get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|values| values.first())
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+            };
+            let own = hekatekey_identity::saml::name_id::persistent_attribute(entity_id);
+            let wildcard = hekatekey_identity::saml::name_id::persistent_attribute("*");
+            if let Some(existing) = first_non_empty(&own).or_else(|| first_non_empty(&wildcard)) {
+                return Ok(existing.to_string());
+            }
+        }
         let key = name_id_key(org_id, user_id, entity_id);
         let item = Item::new(key.clone(), "saml_name_id").with("name_id", candidate);
         if self.table.put(item, Some(Expr::absent())).await? {

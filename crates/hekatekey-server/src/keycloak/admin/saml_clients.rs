@@ -16,11 +16,12 @@ use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
+use hekatekey_identity::keycloak_representation::scope as scope_repr;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
 use hekatekey_identity::saml::keycloak::{self as rules, SIGNING_CERTIFICATE};
 use hekatekey_identity::saml::keys::generate_saml_signing_key;
 use hekatekey_identity::saml::models::{
-    NewSamlServiceProvider, SamlServiceProvider, UpdateSamlServiceProvider,
+    AssertionAttributes, NewSamlServiceProvider, SamlServiceProvider, UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use serde_json::{json, Map, Value};
@@ -152,6 +153,45 @@ async fn audited(
     .await;
 }
 
+/// Validate that every custom scope named in `default_client_scopes` or
+/// `optional_client_scopes` exists in `realm` and has protocol `"saml"`.
+async fn check_saml_scopes(
+    state: &HekatekeyState,
+    realm: &Realm,
+    wanted: &UpdateSamlServiceProvider,
+) -> KcResult<()> {
+    if wanted.settings.default_client_scopes.is_empty()
+        && wanted.settings.optional_client_scopes.is_empty()
+    {
+        return Ok(());
+    }
+    let all = super::scopes::all(state, realm).await?;
+    for (field, names) in [
+        (
+            "defaultClientScopes",
+            &wanted.settings.default_client_scopes,
+        ),
+        (
+            "optionalClientScopes",
+            &wanted.settings.optional_client_scopes,
+        ),
+    ] {
+        for name in names {
+            let found = all.iter().find(|s| s.name == *name).ok_or_else(|| {
+                KcError::bad_request(format!("{field}: the realm has no client scope {name:?}"))
+            })?;
+            let protocol = scope_repr::protocol_of(found);
+            if protocol != rules::PROTOCOL {
+                return Err(KcError::bad_request(format!(
+                    "{field}: client scope {name:?} has protocol {protocol:?}, expected {:?}",
+                    rules::PROTOCOL
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create a client; returns its representation id.
 pub(super) async fn create(
     state: &HekatekeyState,
@@ -161,7 +201,13 @@ pub(super) async fn create(
     body: &Map<String, Value>,
 ) -> KcResult<Uuid> {
     let wanted = wanted(body, None)?;
-    admin.check_token_settings(!wanted.settings.protocol_mappers.is_empty())?;
+    admin.check_token_settings(
+        !wanted.settings.protocol_mappers.is_empty()
+            || !wanted.settings.default_client_scopes.is_empty()
+            || !wanted.settings.optional_client_scopes.is_empty()
+            || wanted.settings.attributes != AssertionAttributes::Roles,
+    )?;
+    check_saml_scopes(state, realm, &wanted).await?;
     check_free(state, realm, &wanted, None).await?;
     let sp = state
         .saml
@@ -199,7 +245,17 @@ pub(super) async fn update(
         ));
     }
     let wanted = wanted(body, Some(sp))?;
-    admin.check_token_settings(wanted.settings.protocol_mappers != sp.settings.protocol_mappers)?;
+    admin.check_token_settings(
+        wanted.settings.protocol_mappers != sp.settings.protocol_mappers
+            || wanted.settings.default_client_scopes != sp.settings.default_client_scopes
+            || wanted.settings.optional_client_scopes != sp.settings.optional_client_scopes
+            || wanted.settings.attributes != sp.settings.attributes,
+    )?;
+    if wanted.settings.default_client_scopes != sp.settings.default_client_scopes
+        || wanted.settings.optional_client_scopes != sp.settings.optional_client_scopes
+    {
+        check_saml_scopes(state, realm, &wanted).await?;
+    }
     check_free(state, realm, &wanted, Some(sp.id)).await?;
     save(state, admin, context, realm, sp, &wanted).await
 }

@@ -353,9 +353,23 @@ impl DynamoKeycloakStore {
 
     pub async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
         if let Some(client_id) = &role.client_id {
-            let client = self.table.get(client_key(client_id)).await?;
-            if client.is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id)) {
-                return Err(Error::not_found("Client", client_id.clone()));
+            if let Some(sp_id) = client_id
+                .strip_prefix("saml:")
+                .and_then(|rest| Uuid::parse_str(rest).ok())
+            {
+                let sp = self
+                    .table
+                    .get(super::saml::saml_sp_key(org_id, sp_id))
+                    .await?;
+                if sp.is_none() {
+                    return Err(Error::not_found("Client", client_id.clone()));
+                }
+            } else {
+                let client = self.table.get(client_key(client_id)).await?;
+                if client.is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id))
+                {
+                    return Err(Error::not_found("Client", client_id.clone()));
+                }
             }
         }
         let owner = role.role_id.to_string();
