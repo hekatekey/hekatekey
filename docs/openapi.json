@@ -4952,7 +4952,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Send a one-time verification code via SMS, WhatsApp, or Telegram to prove\nownership of a phone number before marking `phoneNumberVerified = true` on\nthe caller's OIDC profile.",
+        "summary": "Send a one-time verification code via SMS, WhatsApp, or Telegram to prove\nownership of a phone number before marking `phoneNumberVerified = true` on\nthe caller's OIDC profile. Requires a direct (non-federated,\nnon-impersonated) session and re-authentication (`currentPassword` for\npassword accounts, or authentication within 5 minutes for passwordless\naccounts).",
         "operationId": "send_phone_verification_code",
         "requestBody": {
           "content": {
@@ -4966,7 +4966,7 @@
         },
         "responses": {
           "200": {
-            "description": "Verification code sent",
+            "description": "Verification code sent (or non-enumerating dummy response if number is already claimed)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4986,7 +4986,7 @@
             }
           },
           "401": {
-            "description": "Not signed in",
+            "description": "Not signed in or invalid currentPassword",
             "content": {
               "application/json": {
                 "schema": {
@@ -4995,8 +4995,8 @@
               }
             }
           },
-          "409": {
-            "description": "Phone number is already verified on another account",
+          "403": {
+            "description": "Federated/impersonated session, disabled account, or stale passwordless session",
             "content": {
               "application/json": {
                 "schema": {
@@ -16063,7 +16063,7 @@
       },
       "PhoneVerifySendRequest": {
         "type": "object",
-        "description": "Request body for `POST /auth/profile/phone/send-code`.",
+        "description": "Request body for `POST /auth/profile/phone/send-code`.\n\nDeliberately implements a redacted `Debug` because it may carry\n`current_password`.",
         "required": [
           "channel",
           "phoneNumber"
@@ -16072,6 +16072,13 @@
           "channel": {
             "type": "string",
             "description": "Delivery channel: `\"sms\"`, `\"whatsapp\"`, or `\"telegram\"`."
+          },
+          "currentPassword": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Account's current password (required when the account has a local\npassword; passwordless accounts instead require a fresh direct session\nauthenticated within the last 5 minutes)."
           },
           "phoneNumber": {
             "type": "string",

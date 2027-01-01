@@ -10,6 +10,8 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ldap::config::EditMode;
+use hekatekey_identity::lockout::FailedFactor;
+use hekatekey_identity::mailer::EmailMessage;
 use hekatekey_identity::oidc::{is_e164, Address, UserProfile};
 use hekatekey_identity::otp_channel::{
     generate_otp_code, normalize_e164, redact_phone, OtpChannel, OtpDelivery, OtpPurpose,
@@ -44,13 +46,125 @@ const PHONE_VERIFY_ATTEMPTS_POLICY: RateLimitPolicy = RateLimitPolicy {
 };
 
 /// Request body for `POST /auth/profile/phone/send-code`.
-#[derive(Serialize, Deserialize, ToSchema, Clone, Debug)]
+///
+/// Deliberately implements a redacted `Debug` because it may carry
+/// `current_password`.
+#[derive(Serialize, Deserialize, ToSchema, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PhoneVerifySendRequest {
     /// Delivery channel: `"sms"`, `"whatsapp"`, or `"telegram"`.
     pub channel: String,
     /// Phone number in E.164 format (e.g. `"+5511999991234"`).
     pub phone_number: String,
+    /// Account's current password (required when the account has a local
+    /// password; passwordless accounts instead require a fresh direct session
+    /// authenticated within the last 5 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<String>,
+}
+
+impl std::fmt::Debug for PhoneVerifySendRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneVerifySendRequest")
+            .field("channel", &self.channel)
+            .field("phone_number", &redact_phone(&self.phone_number))
+            .field(
+                "current_password",
+                &self.current_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Maximum age of a direct session for passwordless accounts initiating
+/// self-service phone verification.
+const PHONE_VERIFY_REAUTH_WINDOW: Duration = Duration::minutes(5);
+
+async fn require_direct_non_impersonated_session(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    crate::auth::federated::require_direct_sign_in(state, user).await?;
+    if let Some(auth) = state
+        .provider
+        .oidc
+        .session_authentication(user.session_id)
+        .await
+        .map_err(|e| internal_error("reading session authentication", e))?
+    {
+        if auth.amr.iter().any(|m| m == "imp") {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "impersonated sessions cannot verify a phone number",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn require_phone_verify_reauth(
+    state: &HekatekeyState,
+    client: &ClientContext,
+    user: &CurrentUser,
+    current_password: Option<&str>,
+) -> Result<(), ApiError> {
+    let has_local_password = match state.credentials.get_password_hash(user.user_id).await {
+        Ok(_) => true,
+        Err(e) if e.is_not_found() => false,
+        Err(e) => return Err(internal_error("checking account credentials", e)),
+    };
+    if has_local_password {
+        let Some(typed) = current_password.filter(|p| !p.is_empty()) else {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "currentPassword is required to verify a phone number",
+            ));
+        };
+        let _turn = crate::ldap::password::turn(state, user.user_id).await?;
+        if login_hardening::is_account_locked(state, user.user_id, Some(user.org_id)).await? {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts; try again later",
+            ));
+        }
+        let account = state
+            .orgs
+            .get_user(user.user_id)
+            .await
+            .map_err(|e| internal_error("loading the user", e))?;
+        let passed = crate::ldap::password::verify(state, account, typed).await?;
+        if !passed {
+            login_hardening::record_credential_failure(
+                state,
+                user.user_id,
+                Some(user.org_id),
+                FailedFactor::Password,
+                client,
+            )
+            .await;
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "current password is incorrect",
+            ));
+        }
+        return Ok(());
+    }
+
+    // Passwordless account: require a fresh direct session (auth_time within 5 minutes).
+    let fresh = state
+        .provider
+        .oidc
+        .session_authentication(user.session_id)
+        .await
+        .map_err(|e| internal_error("reading session authentication", e))?
+        .is_some_and(|auth| Utc::now() - auth.auth_time <= PHONE_VERIFY_REAUTH_WINDOW);
+    if !fresh {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "reauthentication_required: sign in again before verifying a phone number",
+        ));
+    }
+    Ok(())
 }
 
 /// Response body for `POST /auth/profile/phone/send-code`.
@@ -427,14 +541,17 @@ pub async fn put_profile(
 
 /// Send a one-time verification code via SMS, WhatsApp, or Telegram to prove
 /// ownership of a phone number before marking `phoneNumberVerified = true` on
-/// the caller's OIDC profile.
+/// the caller's OIDC profile. Requires a direct (non-federated,
+/// non-impersonated) session and re-authentication (`currentPassword` for
+/// password accounts, or authentication within 5 minutes for passwordless
+/// accounts).
 #[utoipa::path(post, path = "/auth/profile/phone/send-code", tag = "auth",
     request_body = PhoneVerifySendRequest,
     responses(
-        (status = 200, description = "Verification code sent", body = PhoneVerifySendResponse),
+        (status = 200, description = "Verification code sent (or non-enumerating dummy response if number is already claimed)", body = PhoneVerifySendResponse),
         (status = 400, description = "Unsupported channel or invalid E.164 phone number", body = ErrorResponse),
-        (status = 401, description = "Not signed in", body = ErrorResponse),
-        (status = 409, description = "Phone number is already verified on another account", body = ErrorResponse),
+        (status = 401, description = "Not signed in or invalid currentPassword", body = ErrorResponse),
+        (status = 403, description = "Federated/impersonated session, disabled account, or stale passwordless session", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded", body = ErrorResponse)
     ))]
 pub async fn send_phone_verification_code(
@@ -449,6 +566,7 @@ pub async fn send_phone_verification_code(
             "this account is disabled",
         ));
     }
+    require_direct_non_impersonated_session(&state, &user).await?;
     let channel: OtpChannel = input.channel.parse().map_err(|e: hekatekey_core::Error| {
         ApiError::new(StatusCode::BAD_REQUEST, e.to_string())
     })?;
@@ -481,6 +599,7 @@ pub async fn send_phone_verification_code(
             "rate limit exceeded; try again shortly",
         ));
     }
+    require_phone_verify_reauth(&state, &client, &user, input.current_password.as_deref()).await?;
     if let Err(over) = login_hardening::count_request(
         &state,
         "phone_verify_user",
@@ -505,20 +624,13 @@ pub async fn send_phone_verification_code(
         return Err(ApiError::new(over.status, over.message));
     }
 
-    if let Some(existing_uid) = state
+    let claimed_by_other = state
         .provider
         .oidc
         .user_by_verified_phone(&phone)
         .await
         .map_err(|e| internal_error("checking verified phone uniqueness", e))?
-    {
-        if existing_uid != user.user_id {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "this phone number is already verified on another account",
-            ));
-        }
-    }
+        .is_some_and(|existing_uid| existing_uid != user.user_id);
 
     let hmac_key = state.otp_hmac_key()?;
     let settings = state.global_settings().await?;
@@ -526,12 +638,23 @@ pub async fn send_phone_verification_code(
     let ttl_i64 = i64::try_from(DEFAULT_OTP_TTL_SECS).unwrap_or(300);
     let expires = now + Duration::seconds(ttl_i64);
     let jti = Uuid::new_v4().to_string();
-    let code = generate_otp_code();
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
     let salt_hex = encode_hex(&salt);
-    let mac = phone_verify_mac(&hmac_key, &jti, &salt_hex, channel, &phone, &code);
-    let mac_hex = encode_hex(&mac);
+
+    // Anti-enumeration: if another account already owns this verified phone
+    // number, mint an unusable dummy verification token and send NO OTP code
+    // while returning the exact same `200 OK` response shape. Uniqueness is
+    // still strictly enforced on `verify-code` (409 Conflict).
+    let (code, mac_hex) = if claimed_by_other {
+        let mut dummy_mac = [0u8; 32];
+        OsRng.fill_bytes(&mut dummy_mac);
+        (None, encode_hex(&dummy_mac))
+    } else {
+        let code = generate_otp_code();
+        let mac = phone_verify_mac(&hmac_key, &jti, &salt_hex, channel, &phone, &code);
+        (Some(code), encode_hex(&mac))
+    };
 
     let claims = json!({
         "sub": user.user_id,
@@ -554,39 +677,41 @@ pub async fn send_phone_verification_code(
         .await
         .map_err(|e| internal_error("signing phone verification token", e))?;
 
-    let realm_name = crate::keycloak::current()
-        .map(|r| r.name)
-        .unwrap_or_else(|| crate::ui::render::DEFAULT_NAME.to_string());
-    let delivery = OtpDelivery {
-        channel,
-        recipient: phone.clone(),
-        code,
-        ttl_seconds: DEFAULT_OTP_TTL_SECS,
-        purpose: OtpPurpose::VerifyPhone,
-        locale: None,
-        realm_name,
-    };
-    state
-        .otp_sender
-        .send(&delivery)
-        .await
-        .map_err(|e| internal_error("delivering phone verification OTP", e))?;
-
     let redacted = redact_phone(&phone);
-    record_action(
-        &state,
-        &client,
-        &user,
-        AuditEventType::MfaChallengeIssued,
-        None,
-        Some(user.user_id),
-        json!({
-            "purpose": "verify_phone",
-            "channel": channel.as_str(),
-            "recipient": redacted,
-        }),
-    )
-    .await;
+    if let Some(code) = code {
+        let realm_name = crate::keycloak::current()
+            .map(|r| r.name)
+            .unwrap_or_else(|| crate::ui::render::DEFAULT_NAME.to_string());
+        let delivery = OtpDelivery {
+            channel,
+            recipient: phone,
+            code,
+            ttl_seconds: DEFAULT_OTP_TTL_SECS,
+            purpose: OtpPurpose::VerifyPhone,
+            locale: None,
+            realm_name,
+        };
+        state
+            .otp_sender
+            .send(&delivery)
+            .await
+            .map_err(|e| internal_error("delivering phone verification OTP", e))?;
+
+        record_action(
+            &state,
+            &client,
+            &user,
+            AuditEventType::MfaChallengeIssued,
+            None,
+            Some(user.user_id),
+            json!({
+                "purpose": "verify_phone",
+                "channel": channel.as_str(),
+                "recipient": redacted,
+            }),
+        )
+        .await;
+    }
 
     Ok(Json(PhoneVerifySendResponse {
         verification_token,
@@ -620,6 +745,7 @@ pub async fn verify_phone_verification_code(
             "this account is disabled",
         ));
     }
+    require_direct_non_impersonated_session(&state, &user).await?;
     if let Some(over) =
         login_hardening::enforce_rate_limit(&state, "phone_verify_confirm", &client).await
     {
@@ -763,6 +889,11 @@ pub async fn verify_phone_verification_code(
         .await
         .map_err(|e| internal_error("loading the profile", e))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such user"))?;
+    let notify_email = profile
+        .email
+        .clone()
+        .filter(|e| !e.is_empty() && profile.email_verified == Some(true));
+    let previous_phone = profile.phone_number.clone();
     profile.phone_number = Some(phone.clone());
     profile.phone_number_verified = Some(true);
     state
@@ -775,6 +906,7 @@ pub async fn verify_phone_verification_code(
             other => internal_error("saving verified phone number", other),
         })?;
 
+    let redacted = redact_phone(&phone);
     record_action(
         &state,
         &client,
@@ -785,10 +917,35 @@ pub async fn verify_phone_verification_code(
         json!({
             "action": "phone_verified",
             "channel": channel.as_str(),
-            "phone": redact_phone(&phone),
+            "phone": redacted,
         }),
     )
     .await;
+
+    // Best-effort security alert to the user's verified email when a new
+    // verified phone number is attached.
+    if previous_phone.as_deref() != Some(phone.as_str()) {
+        if let Some(to) = notify_email {
+            let mailer = state.mailer(&settings);
+            if mailer.delivers() {
+                let message = EmailMessage {
+                    to,
+                    subject: "A verified phone number was added to your account".to_string(),
+                    text_body: format!(
+                        "The phone number {redacted} was verified on your account via {}. \
+                         If you did not make this change, sign in immediately and secure your account.",
+                        channel.as_str()
+                    ),
+                    html_body: None,
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = mailer.send(&message).await {
+                        tracing::warn!(error = %err, "sending phone verification security alert failed");
+                    }
+                });
+            }
+        }
+    }
 
     Ok(Json(load(&state, user.user_id).await?))
 }

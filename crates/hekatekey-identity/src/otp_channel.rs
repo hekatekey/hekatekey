@@ -247,6 +247,12 @@ impl OtpChallenge {
         Ok((challenge, code))
     }
 
+    /// Whether this challenge can still accept a verification attempt at `now`
+    /// (not yet consumed, not expired, and below `max_attempts`).
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        !self.consumed && now < self.expires_at && self.attempts < self.max_attempts
+    }
+
     /// Verify `submitted` in constant time using `hmac_key`, enforcing
     /// single-use consumption, expiration, and `max_attempts` burn.
     pub fn verify_and_consume(
@@ -793,11 +799,25 @@ mod tests {
             burn.verify_and_consume(key, bad, now + Duration::seconds(2)),
             OtpVerifyOutcome::Exhausted
         );
+        assert!(!burn.is_active(now + Duration::seconds(2)));
         // Even the real code is refused once exhausted.
         assert_eq!(
             burn.verify_and_consume(key, &burn_code, now + Duration::seconds(3)),
             OtpVerifyOutcome::Exhausted
         );
+
+        let (exp_ch, _) = OtpChallenge::issue(
+            key,
+            OtpChannel::Email,
+            OtpPurpose::Login,
+            "exp@example.test",
+            None,
+            60,
+            now,
+        )
+        .unwrap();
+        assert!(exp_ch.is_active(now));
+        assert!(!exp_ch.is_active(now + Duration::seconds(60)));
 
         // Length-prefixed framing prevents NUL-byte cross-field collisions.
         let mac_a = compute_otp_mac(

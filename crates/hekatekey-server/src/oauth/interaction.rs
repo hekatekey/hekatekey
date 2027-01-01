@@ -64,6 +64,11 @@ pub struct Authenticated {
     /// The account as it was then. Without it the sign-in is not finished.
     #[serde(default)]
     pub evidence: Option<Evidence>,
+    /// When the primary factor was a passwordless OTP sign-in, the channel
+    /// used (so a subsequent step-up transition excludes the entire factor
+    /// class from secondary MFA).
+    #[serde(default)]
+    pub primary_otp_channel: Option<OtpChannel>,
 }
 
 /// A primary factor that checked out, waiting for the second factor.

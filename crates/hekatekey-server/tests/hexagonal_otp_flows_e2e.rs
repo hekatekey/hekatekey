@@ -29,6 +29,7 @@
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use axum::extract::State as AxumState;
@@ -36,8 +37,11 @@ use axum::http::{HeaderMap as AxumHeaderMap, StatusCode as AxumStatusCode, Uri a
 use axum::routing::post as axum_post;
 use axum::{Json as AxumJson, Router as AxumRouter};
 use hekatekey_core::Error;
+use hekatekey_identity::ldap::component::Component;
+use hekatekey_identity::ldap::store::{Link, StoredComponent};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::otp_channel::{OtpChannel, OtpDelivery, OtpPurpose, OtpSender};
+use hekatekey_identity::scim::store::UserWrite;
 use hekatekey_server::otp_adapters::meta_whatsapp::{
     MetaWhatsAppConfig, MetaWhatsAppOtpAdapter, DEFAULT_META_GRAPH_API_VERSION,
     DEFAULT_META_WHATSAPP_TIMEOUT,
@@ -55,6 +59,7 @@ use hekatekey_server::testing::scim::send;
 use hekatekey_server::testing::{self, Stored};
 use scraper::Selector;
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -74,6 +79,7 @@ struct CapturedOtp {
 struct RecordingOtpSender {
     channels: Vec<OtpChannel>,
     deliveries: Mutex<Vec<CapturedOtp>>,
+    notify: Notify,
 }
 
 impl RecordingOtpSender {
@@ -81,6 +87,7 @@ impl RecordingOtpSender {
         Arc::new(Self {
             channels,
             deliveries: Mutex::new(Vec::new()),
+            notify: Notify::new(),
         })
     }
 
@@ -91,6 +98,19 @@ impl RecordingOtpSender {
             OtpChannel::WhatsApp,
             OtpChannel::Telegram,
         ])
+    }
+
+    async fn wait_last(&self) -> CapturedOtp {
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(5);
+        loop {
+            let notified = self.notify.notified();
+            if let Some(item) = self.deliveries.lock().unwrap().pop() {
+                return item;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("timed out waiting for async OTP delivery");
+        }
     }
 
     fn take_last(&self) -> Option<CapturedOtp> {
@@ -118,6 +138,7 @@ impl OtpSender for RecordingOtpSender {
             code: delivery.code.clone(),
             purpose: delivery.purpose,
         });
+        self.notify.notify_waiters();
         Ok(())
     }
 
@@ -126,14 +147,37 @@ impl OtpSender for RecordingOtpSender {
     }
 }
 
+struct FailingOtpSender;
+
+#[async_trait]
+impl OtpSender for FailingOtpSender {
+    async fn send(&self, _delivery: &OtpDelivery) -> Result<(), Error> {
+        Err(Error::Internal("upstream OTP gateway returned 500".into()))
+    }
+
+    fn supports(&self, _channel: OtpChannel) -> bool {
+        true
+    }
+}
+
 #[derive(Default)]
 struct MockWireCapture {
     requests: Mutex<Vec<(String, String, Value)>>,
+    notify: Notify,
 }
 
 impl MockWireCapture {
-    fn last_request(&self) -> Option<(String, String, Value)> {
-        self.requests.lock().unwrap().last().cloned()
+    async fn wait_last(&self) -> (String, String, Value) {
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(5);
+        loop {
+            let notified = self.notify.notified();
+            if let Some(item) = self.requests.lock().unwrap().pop() {
+                return item;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("timed out waiting for mock upstream OTP wire request");
+        }
     }
 }
 
@@ -156,6 +200,7 @@ async fn start_mock_meta_whatsapp() -> (String, Arc<MockWireCapture>) {
                         .lock()
                         .unwrap()
                         .push((uri.path().to_string(), auth, body));
+                    cap.notify.notify_waiters();
                     (
                         AxumStatusCode::OK,
                         AxumJson(json!({ "messages": [{ "id": "wamid.e2e001" }] })),
@@ -191,6 +236,7 @@ async fn start_mock_telegram_gateway() -> (String, Arc<MockWireCapture>) {
                         .lock()
                         .unwrap()
                         .push((uri.path().to_string(), auth, body));
+                    cap.notify.notify_waiters();
                     (
                         AxumStatusCode::OK,
                         AxumJson(json!({ "ok": true, "result": { "request_id": "tg_e2e_001" } })),
@@ -470,9 +516,7 @@ async fn headless_passwordless_email_meta_whatsapp_and_telegram_gateway_e2e() {
     assert_eq!(send_res["channel"], "email");
     assert_ne!(send_res["recipient"], "alice-otp@example.test");
 
-    let sent_email = email_sms_recorder
-        .take_last()
-        .expect("email OTP should have been sent");
+    let sent_email = email_sms_recorder.wait_last().await;
     assert_eq!(sent_email.channel, OtpChannel::Email);
     assert_eq!(sent_email.recipient, "alice-otp@example.test");
     assert_eq!(sent_email.purpose, OtpPurpose::Login);
@@ -548,9 +592,7 @@ async fn headless_passwordless_email_meta_whatsapp_and_telegram_gateway_e2e() {
     assert_eq!(wa_json["channel"], "whatsapp");
 
     // Verify official Meta Graph API wire request.
-    let (meta_path, meta_auth, meta_body) = meta_cap
-        .last_request()
-        .expect("Meta WhatsApp mock should have received POST");
+    let (meta_path, meta_auth, meta_body) = meta_cap.wait_last().await;
     assert_eq!(meta_path, "/v22.0/123456789012345/messages");
     assert_eq!(meta_auth, "Bearer EAA_e2e_meta_secret_token");
     assert_eq!(meta_body["messaging_product"], "whatsapp");
@@ -637,9 +679,7 @@ async fn headless_passwordless_email_meta_whatsapp_and_telegram_gateway_e2e() {
         .await
         .unwrap();
     assert_eq!(tg_send.status(), 200);
-    let (tg_path, tg_auth, tg_body) = tg_cap
-        .last_request()
-        .expect("Telegram Gateway mock should have received POST");
+    let (tg_path, tg_auth, tg_body) = tg_cap.wait_last().await;
     assert_eq!(tg_path, "/sendVerificationMessage");
     assert_eq!(tg_auth, "Bearer tg_e2e_gateway_secret_token");
     assert_eq!(tg_body["phone_number"], phone);
@@ -826,7 +866,7 @@ async fn anti_enumeration_brute_force_rate_limit_and_mfa_non_bypass_e2e() {
             .await
             .unwrap();
         assert_eq!(send_r.status(), 200);
-        let real_code = recorder.take_last().unwrap().code;
+        let real_code = recorder.wait_last().await.code;
         let wrong_code = if real_code == "000000" {
             "111111"
         } else {
@@ -855,6 +895,22 @@ async fn anti_enumeration_brute_force_rate_limit_and_mfa_non_bypass_e2e() {
             sixth.status(),
             400,
             "burned challenge must reject real code"
+        );
+
+        // Burned challenge must NOT remain reported as `otpPending` (prevents stuck verify UI).
+        let after_burn_desc: Value = browser
+            .http
+            .get(app.url(&format!("/interaction/{id}")))
+            .header("origin", HEADLESS_ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            after_burn_desc.get("otpPending").is_none(),
+            "exhausted challenge must not appear as otpPending: {after_burn_desc}"
         );
     }
 
@@ -941,7 +997,7 @@ async fn anti_enumeration_brute_force_rate_limit_and_mfa_non_bypass_e2e() {
             .await
             .unwrap();
         assert_eq!(send_r.status(), 200);
-        let otp_code = recorder.take_last().unwrap().code;
+        let otp_code = recorder.wait_last().await.code;
 
         let after_otp: Value = browser
             .http
@@ -1082,7 +1138,7 @@ async fn anti_enumeration_brute_force_rate_limit_and_mfa_non_bypass_e2e() {
             .await
             .unwrap();
         assert_eq!(send_r.status(), 200);
-        let otp_code = recorder.take_last().unwrap().code;
+        let otp_code = recorder.wait_last().await.code;
 
         let after_otp: Value = browser
             .http
@@ -1184,7 +1240,7 @@ async fn hosted_otp_login_and_secondary_otp_mfa_e2e() {
         assert_eq!(after_send.status, 200);
         assert!(after_send.has("form[action$='/oauth/login/otp/verify']"));
 
-        let code_sent = recorder.take_last().expect("hosted Telegram OTP delivered");
+        let code_sent = recorder.wait_last().await;
         assert_eq!(code_sent.channel, OtpChannel::Telegram);
         assert_eq!(code_sent.recipient, phone);
 
@@ -1209,11 +1265,10 @@ async fn hosted_otp_login_and_secondary_otp_mfa_e2e() {
         assert!(claims["amr"].as_array().unwrap().iter().any(|v| v == "otp"));
     }
 
-    // 2. Enroll TOTP on Bob so password login enters `Step::SecondFactor`,
-    //    then complete 2FA via **Telegram OTP** (Headless) and **Email OTP** (Hosted)!
-    let _totp_secret = enroll_totp(&app, &bob.api).await;
-
-    // 2a. Headless Secondary MFA via Telegram OTP -> LoA 2 (`amr: ["pwd", "otp", "mfa"]`).
+    // 2. Secondary MFA via OTP on LoA 2 step-up (for a user WITHOUT TOTP/passkeys
+    //    enrolled — enrolled TOTP/passkeys can never be downgraded to OTP!).
+    // 2a. Headless Secondary MFA via Telegram OTP (with default `resetPasswordAllowed: true`,
+    //     so `"email"` is excluded and only phone channels are offered!) -> LoA 2.
     {
         let (hl_cid, hl_secret) = register(&app, &bob, web_client(REDIRECT_URI)).await;
         set_policy(
@@ -1229,7 +1284,13 @@ async fn hosted_otp_login_and_secondary_otp_mfa_e2e() {
         .await;
 
         recorder.clear();
-        let (id, browser, auth) = start_headless_interaction(&app, &hl_cid, "openid").await;
+        let (id, browser, auth) = start_headless_interaction_with(
+            &app,
+            Authorize::new(&hl_cid, REDIRECT_URI)
+                .set("scope", "openid")
+                .set("acr_values", "urn:hekatekey:acr:2fa"),
+        )
+        .await;
         let desc: Value = browser
             .http
             .get(app.url(&format!("/oauth/interactions/{id}")))
@@ -1257,14 +1318,18 @@ async fn hosted_otp_login_and_secondary_otp_mfa_e2e() {
             .json()
             .await
             .unwrap();
-        assert_eq!(after_pw["step"], "mfa");
+        assert_eq!(after_pw["step"], "mfa", "{after_pw}");
         let mfa_methods = after_pw["mfaMethods"].as_array().unwrap();
-        for expected in ["totp", "email", "sms", "whatsapp", "telegram"] {
+        for expected in ["sms", "whatsapp", "telegram"] {
             assert!(
                 mfa_methods.iter().any(|m| m == expected),
                 "expected {expected} in mfaMethods: {after_pw}"
             );
         }
+        assert!(
+            !mfa_methods.iter().any(|m| m == "email"),
+            "email OTP must not be offered as 2FA when resetPasswordAllowed=true: {after_pw}"
+        );
 
         let send_mfa: Value = browser
             .http
@@ -1317,13 +1382,23 @@ async fn hosted_otp_login_and_secondary_otp_mfa_e2e() {
         assert!(amr.iter().any(|v| v == "mfa"), "{claims}");
     }
 
-    // 2b. Hosted Secondary MFA via Email OTP -> LoA 2.
+    // 2b. Hosted Secondary MFA via Email OTP -> LoA 2 once `resetPasswordAllowed`
+    //     is explicitly disabled on the organization.
     {
+        let disable_reset = send(
+            bob.api
+                .put(app.url(&format!("/admin/organizations/{}/settings", bob.org)))
+                .json(&json!({ "resetPasswordAllowed": false })),
+        )
+        .await;
+        assert_eq!(disable_reset.status, 200, "{}", disable_reset.text);
+
         recorder.clear();
         let browser = Browser::new(&app);
         let auth = Authorize::new(&hosted_cid, REDIRECT_URI)
             .set("scope", "openid")
-            .set("prompt", "login");
+            .set("prompt", "login")
+            .set("acr_values", "urn:hekatekey:acr:2fa");
         let login_page = browser.open(&auth.url(&app.base)).await.page();
         let mfa_page = browser
             .login(&login_page, "bob-hosted@example.test", PASSWORD)
@@ -1332,6 +1407,7 @@ async fn hosted_otp_login_and_secondary_otp_mfa_e2e() {
         assert_eq!(mfa_page.status, 200);
         assert!(mfa_page.has("form[action$='/oauth/mfa/otp/send']"));
         assert!(mfa_page.has("#mfa-otp-send-telegram"));
+        assert!(mfa_page.has("#mfa-otp-send-email"));
 
         let after_send = submit_form(
             &browser,
@@ -1430,7 +1506,7 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
             .api
             .post(app.url("/auth/profile/phone/send-code"))
             .header("sec-fetch-site", "same-origin")
-            .json(&json!({ "channel": "whatsapp", "phoneNumber": phone })),
+            .json(&json!({ "channel": "whatsapp", "phoneNumber": phone, "currentPassword": PASSWORD })),
     )
     .await;
     assert_eq!(send1.status, 200, "{}", send1.text);
@@ -1473,7 +1549,7 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
             .api
             .post(app.url("/auth/profile/phone/send-code"))
             .header("sec-fetch-site", "same-origin")
-            .json(&json!({ "channel": "telegram", "phoneNumber": phone })),
+            .json(&json!({ "channel": "telegram", "phoneNumber": phone, "currentPassword": PASSWORD })),
     )
     .await;
     assert_eq!(send2.status, 200, "{}", send2.text);
@@ -1518,15 +1594,82 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
     .await;
     assert_eq!(replay.status, 400, "{}", replay.text);
 
-    // 6. Duplicate guard: Dave requesting verification for Carol's verified phone gets 409 Conflict.
+    // 6. Anti-enumeration duplicate guard: Dave requesting verification for Carol's
+    //    already-verified phone receives a non-enumerating 200 OK with ZERO OTP sent
+    //    (cannot enumerate claimed phone numbers!), and any verify attempt fails!
+    //    AND if two accounts initiate before either verifies, the second `verify-code`
+    //    hits 409 Conflict!
+    recorder.clear();
     let dup = send(
         dave.api
             .post(app.url("/auth/profile/phone/send-code"))
             .header("sec-fetch-site", "same-origin")
-            .json(&json!({ "channel": "telegram", "phoneNumber": phone })),
+            .json(&json!({ "channel": "telegram", "phoneNumber": phone, "currentPassword": PASSWORD })),
     )
     .await;
-    assert_eq!(dup.status, 409, "{}", dup.text);
+    assert_eq!(
+        dup.status, 200,
+        "claimed phone send-code must not enumerate via 409: {}",
+        dup.text
+    );
+    assert_eq!(
+        recorder.count(),
+        0,
+        "claimed phone send-code must not deliver an OTP to another user's phone"
+    );
+    let dummy_token = dup.body["verificationToken"].as_str().unwrap();
+    let dummy_verify = send(
+        dave.api
+            .post(app.url("/auth/profile/phone/verify-code"))
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({ "verificationToken": dummy_token, "code": "000000" })),
+    )
+    .await;
+    assert_eq!(dummy_verify.status, 400, "{}", dummy_verify.text);
+
+    // Race case: both Carol and Dave start verification on an unclaimed number `+5511977770000`,
+    // Carol verifies first -> Dave's `verify-code` with his valid code gets 409 Conflict!
+    {
+        let race_phone = "+5511977770000";
+        recorder.clear();
+        let dave_start = send(
+            dave.api
+                .post(app.url("/auth/profile/phone/send-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({ "channel": "sms", "phoneNumber": race_phone, "currentPassword": PASSWORD })),
+        )
+        .await;
+        assert_eq!(dave_start.status, 200, "{}", dave_start.text);
+        let dave_tok = dave_start.body["verificationToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dave_code = recorder.take_last().unwrap().code;
+
+        // Admin verifies `race_phone` on a third user before Dave submits his code.
+        let frank = signup(&app, "frank-race@example.test", "PhoneOrg3").await;
+        let claim_frank = send(
+            carol
+                .api
+                .put(app.url(&format!("/admin/users/{}/profile", frank.user_id)))
+                .json(&json!({ "phoneNumber": race_phone, "phoneNumberVerified": true })),
+        )
+        .await;
+        assert_eq!(claim_frank.status, 200, "{}", claim_frank.text);
+
+        let dave_conflict = send(
+            dave.api
+                .post(app.url("/auth/profile/phone/verify-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({ "verificationToken": dave_tok, "code": dave_code })),
+        )
+        .await;
+        assert_eq!(
+            dave_conflict.status, 409,
+            "verify-code must enforce 409 Conflict when phone was claimed: {}",
+            dave_conflict.text
+        );
+    }
 
     // 7. Immediately after self-service verification, Carol can log in passwordlessly via Telegram
     //    and receives `phone_number` + `phone_number_verified: true` in ID token!
@@ -1573,7 +1716,7 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
         .await
         .unwrap();
     assert_eq!(send_login.status(), 200);
-    let login_otp = recorder.take_last().unwrap().code;
+    let login_otp = recorder.wait_last().await.code;
     let done: Value = browser
         .http
         .post(app.url(&format!("/interaction/{id}/otp/verify")))
@@ -1669,7 +1812,7 @@ async fn concurrent_otp_verify_enforces_single_use_and_attempt_cap_e2e() {
             .await
             .unwrap();
         assert_eq!(send_r.status(), 200);
-        let valid_code = recorder.take_last().unwrap().code;
+        let valid_code = recorder.wait_last().await.code;
 
         let url = app.url(&format!("/interaction/{id}/otp/verify"));
         let make_req = || {
@@ -1731,7 +1874,7 @@ async fn concurrent_otp_verify_enforces_single_use_and_attempt_cap_e2e() {
             .await
             .unwrap();
         assert_eq!(send_r.status(), 200);
-        let valid_code = recorder.take_last().unwrap().code;
+        let valid_code = recorder.wait_last().await.code;
         let wrong_code = if valid_code == "000000" {
             "111111"
         } else {
@@ -1777,12 +1920,14 @@ async fn concurrent_otp_verify_enforces_single_use_and_attempt_cap_e2e() {
     //    valid token + code -> EXACTLY ONE succeeds (200) and all 3 racers fail (400)!
     {
         recorder.clear();
+        let eve_phone = signup(&app, "eve-phone-race@example.test", "RacePhoneOrg").await;
         let phone = "+5511955554444";
         let send_r = send(
-            eve.api
+            eve_phone
+                .api
                 .post(app.url("/auth/profile/phone/send-code"))
                 .header("sec-fetch-site", "same-origin")
-                .json(&json!({ "channel": "telegram", "phoneNumber": phone })),
+                .json(&json!({ "channel": "telegram", "phoneNumber": phone, "currentPassword": PASSWORD })),
         )
         .await;
         assert_eq!(send_r.status, 200, "{}", send_r.text);
@@ -1794,7 +1939,8 @@ async fn concurrent_otp_verify_enforces_single_use_and_attempt_cap_e2e() {
 
         let url = app.url("/auth/profile/phone/verify-code");
         let make_verify = || {
-            eve.api
+            eve_phone
+                .api
                 .post(&url)
                 .header("sec-fetch-site", "same-origin")
                 .json(&json!({ "verificationToken": token, "code": code }))
@@ -1816,6 +1962,648 @@ async fn concurrent_otp_verify_enforces_single_use_and_attempt_cap_e2e() {
             3,
             "concurrent duplicate phone verifies must return 400: {statuses:?}"
         );
+    }
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn security_hardening_policy_guards_e2e() {
+    let Some(db) = testing::database("hex_otp_sec_guards").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let recorder = RecordingOtpSender::all_channels();
+    let app = testing::spawn_with_routes(
+        &db,
+        json!({}),
+        |s| s.with_otp_sender(recorder.clone()),
+        Default::default(),
+    )
+    .await;
+
+    let admin = signup(&app, "sec-admin@example.test", "GuardOrg").await;
+    make_operator(&app, &admin).await;
+    let admin_org = Uuid::parse_str(&admin.org).unwrap();
+
+    let (client_id, _) = register(&app, &admin, web_client(REDIRECT_URI)).await;
+    set_policy(
+        &app,
+        &admin,
+        &client_id,
+        json!({
+            "firstParty": true,
+            "allOrganizations": true,
+            "headlessLoginUri": HEADLESS_LOGIN_URI,
+            "headlessOrigins": [HEADLESS_ORIGIN]
+        }),
+    )
+    .await;
+
+    // ── MÉDIO 1: Phone verification requires `currentPassword` for password accounts ──
+    {
+        let alice = signup(&app, "reauth-alice@example.test", "ReauthOrg").await;
+        let phone = "+5511944441111";
+
+        let missing_pw = send(
+            alice
+                .api
+                .post(app.url("/auth/profile/phone/send-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({ "channel": "whatsapp", "phoneNumber": phone })),
+        )
+        .await;
+        assert_eq!(missing_pw.status, 401, "{}", missing_pw.text);
+
+        let wrong_pw = send(
+            alice
+                .api
+                .post(app.url("/auth/profile/phone/send-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({
+                    "channel": "whatsapp",
+                    "phoneNumber": phone,
+                    "currentPassword": "wrong-password-123"
+                })),
+        )
+        .await;
+        assert_eq!(wrong_pw.status, 401, "{}", wrong_pw.text);
+
+        let ok_pw = send(
+            alice
+                .api
+                .post(app.url("/auth/profile/phone/send-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({
+                    "channel": "whatsapp",
+                    "phoneNumber": phone,
+                    "currentPassword": PASSWORD
+                })),
+        )
+        .await;
+        assert_eq!(ok_pw.status, 200, "{}", ok_pw.text);
+        let token = ok_pw.body["verificationToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let code = recorder.take_last().unwrap().code;
+
+        // ── ALTO 1A: Federated (`fed`) and impersonated (`imp`) sessions are refused 403
+        //    on BOTH `/auth/profile/phone/send-code` and `/auth/profile/phone/verify-code` ──
+        let alice_uid = Uuid::parse_str(&alice.user_id).unwrap();
+        let sessions = db
+            .storage()
+            .sessions
+            .list_active_sessions_for_user(alice_uid)
+            .await
+            .unwrap();
+        let sid = sessions[0].session_id;
+
+        for blocked_amr in ["fed", "imp"] {
+            db.storage()
+                .oidc
+                .set_session_authentication(sid, chrono::Utc::now(), &[blocked_amr.to_string()])
+                .await
+                .unwrap();
+
+            let blocked_send = send(
+                alice
+                    .api
+                    .post(app.url("/auth/profile/phone/send-code"))
+                    .header("sec-fetch-site", "same-origin")
+                    .json(&json!({
+                        "channel": "whatsapp",
+                        "phoneNumber": phone,
+                        "currentPassword": PASSWORD
+                    })),
+            )
+            .await;
+            assert_eq!(
+                blocked_send.status, 403,
+                "amr={blocked_amr} must be refused on send-code: {}",
+                blocked_send.text
+            );
+
+            let blocked_verify = send(
+                alice
+                    .api
+                    .post(app.url("/auth/profile/phone/verify-code"))
+                    .header("sec-fetch-site", "same-origin")
+                    .json(&json!({ "verificationToken": token, "code": code })),
+            )
+            .await;
+            assert_eq!(
+                blocked_verify.status, 403,
+                "amr={blocked_amr} must be refused on verify-code: {}",
+                blocked_verify.text
+            );
+        }
+    }
+
+    // ── ALTO 1B: LDAP-directory-managed users are refused OTP login (anti-enumerating) ──
+    {
+        let storage = db.storage();
+        let dirs = storage.directories.as_ref().expect("directory store");
+        let comp_id = Uuid::now_v7().to_string();
+        let stored_comp = StoredComponent {
+            component: Component {
+                id: comp_id.clone(),
+                name: "corp-ldap".into(),
+                provider_id: "ldap".into(),
+                provider_type: hekatekey_identity::ldap::component::STORAGE_PROVIDER.into(),
+                parent_id: None,
+                sub_type: None,
+                config: std::collections::BTreeMap::new(),
+            },
+            secret: None,
+            revision: Uuid::now_v7(),
+        };
+        assert!(dirs
+            .create_components(admin_org, &[stored_comp])
+            .await
+            .unwrap());
+
+        let dir_uid = Uuid::now_v7();
+        let now = chrono::Utc::now();
+        let link = Link {
+            org_id: admin_org,
+            component_id: comp_id,
+            external_id: "ldap-ext-1".into(),
+            user_id: dir_uid,
+            dn: "uid=diruser,ou=people,dc=example,dc=test".into(),
+            suspended: false,
+            gone_since: None,
+            groups: Vec::new(),
+            roles: Vec::new(),
+            checked_at: now,
+            refreshed_at: now,
+            sign_out_due: false,
+        };
+        let mut doc = serde_json::Map::new();
+        doc.insert(
+            "schemas".into(),
+            json!(["urn:ietf:params:scim:schemas:core:2.0:User"]),
+        );
+        doc.insert("userName".into(), json!("diruser@example.test"));
+        doc.insert("active".into(), json!(true));
+        let write = UserWrite {
+            user_name: "diruser@example.test".into(),
+            user_name_key: "diruser@example.test".into(),
+            document: doc,
+            domain: "example.test".into(),
+            external_id: Some("ldap-ext-1".into()),
+            role: None,
+            active: Some(true),
+            password_hash: None,
+            keep_passwords: 0,
+            account_email: hekatekey_identity::scim::store::AccountEmail::Require(Some(
+                "diruser@example.test".into(),
+            )),
+            account_display_name: Some("Dir User".into()),
+            allow_existing_account: false,
+            acting_as: hekatekey_identity::role::Role::Admin,
+            required_actions: Vec::new(),
+        };
+        dirs.import_user(&link, &write).await.unwrap();
+        storage
+            .oidc
+            .set_email_verified(dir_uid, true)
+            .await
+            .unwrap();
+
+        recorder.clear();
+        let (id, browser, _) = start_headless_interaction(&app, &client_id, "openid").await;
+        let desc: Value = browser
+            .http
+            .get(app.url(&format!("/interaction/{id}")))
+            .header("origin", HEADLESS_ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let csrf = desc["csrf"].as_str().unwrap().to_string();
+
+        let send_r = browser
+            .http
+            .post(app.url(&format!("/interaction/{id}/otp/send")))
+            .header("origin", HEADLESS_ORIGIN)
+            .json(&json!({
+                "csrf": csrf,
+                "channel": "email",
+                "identifier": "diruser@example.test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_r.status(), 200);
+        // Give any spawned task a moment to ensure zero deliveries were made.
+        tokio::time::sleep(StdDuration::from_millis(80)).await;
+        assert_eq!(
+            recorder.count(),
+            0,
+            "directory-managed user must never receive a passwordless OTP"
+        );
+    }
+
+    // ── ALTO 2A: Enrolled TOTP MUST NOT be downgraded to OTP (email/sms/whatsapp/telegram) ──
+    {
+        let totp_user = signup(&app, "nodowngrade@example.test", "NoDowngradeOrg").await;
+        let uid = Uuid::parse_str(&totp_user.user_id).unwrap();
+        db.storage()
+            .oidc
+            .set_email_verified(uid, true)
+            .await
+            .unwrap();
+        let set_phone = send(
+            admin
+                .api
+                .put(app.url(&format!("/admin/users/{}/profile", totp_user.user_id)))
+                .json(&json!({ "phoneNumber": "+5511933332222", "phoneNumberVerified": true })),
+        )
+        .await;
+        assert_eq!(set_phone.status, 200);
+        let _secret = enroll_totp(&app, &totp_user.api).await;
+
+        let (id, browser, _) = start_headless_interaction(&app, &client_id, "openid").await;
+        let desc: Value = browser
+            .http
+            .get(app.url(&format!("/interaction/{id}")))
+            .header("origin", HEADLESS_ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let csrf = desc["csrf"].as_str().unwrap().to_string();
+
+        let after_pw: Value = browser
+            .http
+            .post(app.url(&format!("/interaction/{id}/login")))
+            .header("origin", HEADLESS_ORIGIN)
+            .json(&json!({
+                "csrf": csrf,
+                "email": "nodowngrade@example.test",
+                "password": PASSWORD
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_pw["step"], "mfa");
+        assert_eq!(
+            after_pw["mfaMethods"],
+            json!(["totp"]),
+            "enrolled TOTP must never expose OTP channels as fallback: {after_pw}"
+        );
+
+        for ch in ["email", "sms", "whatsapp", "telegram"] {
+            let downgrade = browser
+                .http
+                .post(app.url(&format!("/interaction/{id}/mfa/otp/send")))
+                .header("origin", HEADLESS_ORIGIN)
+                .json(&json!({ "csrf": csrf, "channel": ch }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                downgrade.status(),
+                400,
+                "MFA OTP send for `{ch}` must be rejected when TOTP is enrolled"
+            );
+        }
+    }
+
+    // ── ALTO 2B + ALTO 3: Email 2FA blocked when resetPasswordAllowed=true;
+    //    SMS primary login excludes ALL Phone-class channels (sms/whatsapp/telegram) across step-up! ──
+    {
+        let fclass_user = signup(&app, "fclass@example.test", "FactorClassOrg").await;
+        let uid = Uuid::parse_str(&fclass_user.user_id).unwrap();
+        let phone = "+5511922221111";
+        db.storage()
+            .oidc
+            .set_email_verified(uid, true)
+            .await
+            .unwrap();
+        let set_phone = send(
+            admin
+                .api
+                .put(app.url(&format!("/admin/users/{}/profile", fclass_user.user_id)))
+                .json(&json!({ "phoneNumber": phone, "phoneNumberVerified": true })),
+        )
+        .await;
+        assert_eq!(set_phone.status, 200);
+
+        // ALTO 2B: With default `resetPasswordAllowed=true`, password login -> LoA 2 step-up
+        // refuses `email` OTP as 2FA!
+        {
+            let (id, browser, _) = start_headless_interaction_with(
+                &app,
+                Authorize::new(&client_id, REDIRECT_URI)
+                    .set("scope", "openid")
+                    .set("acr_values", "urn:hekatekey:acr:2fa"),
+            )
+            .await;
+            let desc: Value = browser
+                .http
+                .get(app.url(&format!("/interaction/{id}")))
+                .header("origin", HEADLESS_ORIGIN)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let csrf = desc["csrf"].as_str().unwrap().to_string();
+            let after_pw: Value = browser
+                .http
+                .post(app.url(&format!("/interaction/{id}/login")))
+                .header("origin", HEADLESS_ORIGIN)
+                .json(&json!({
+                    "csrf": csrf,
+                    "email": "fclass@example.test",
+                    "password": PASSWORD
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(after_pw["step"], "mfa");
+            let email_mfa = browser
+                .http
+                .post(app.url(&format!("/interaction/{id}/mfa/otp/send")))
+                .header("origin", HEADLESS_ORIGIN)
+                .json(&json!({ "csrf": csrf, "channel": "email" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                email_mfa.status(),
+                400,
+                "email OTP must be refused as 2FA while resetPasswordAllowed=true"
+            );
+        }
+
+        // ALTO 3: Disable `resetPasswordAllowed` on FactorClassOrg, log in via SMS OTP
+        // requesting LoA 2 step-up -> ALL Phone-class channels (sms/whatsapp/telegram)
+        // MUST be excluded, while `email` (Email class) succeeds!
+        let disable_reset = send(
+            admin
+                .api
+                .put(app.url(&format!(
+                    "/admin/organizations/{}/settings",
+                    fclass_user.org
+                )))
+                .json(&json!({ "resetPasswordAllowed": false })),
+        )
+        .await;
+        assert_eq!(disable_reset.status, 200, "{}", disable_reset.text);
+
+        recorder.clear();
+        let (id, browser, _) = start_headless_interaction_with(
+            &app,
+            Authorize::new(&client_id, REDIRECT_URI)
+                .set("scope", "openid")
+                .set("acr_values", "urn:hekatekey:acr:2fa"),
+        )
+        .await;
+        let desc: Value = browser
+            .http
+            .get(app.url(&format!("/interaction/{id}")))
+            .header("origin", HEADLESS_ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let csrf = desc["csrf"].as_str().unwrap().to_string();
+
+        let sms_send = browser
+            .http
+            .post(app.url(&format!("/interaction/{id}/otp/send")))
+            .header("origin", HEADLESS_ORIGIN)
+            .json(&json!({ "csrf": csrf, "channel": "sms", "identifier": phone }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sms_send.status(), 200);
+        let sms_code = recorder.wait_last().await.code;
+
+        let after_sms: Value = browser
+            .http
+            .post(app.url(&format!("/interaction/{id}/otp/verify")))
+            .header("origin", HEADLESS_ORIGIN)
+            .json(&json!({ "csrf": csrf, "code": sms_code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_sms["step"], "mfa", "{after_sms}");
+        assert_eq!(
+            after_sms["mfaMethods"],
+            json!(["email"]),
+            "SMS primary must exclude ALL Phone-class channels (sms/whatsapp/telegram): {after_sms}"
+        );
+
+        for phone_ch in ["sms", "whatsapp", "telegram"] {
+            let same_class = browser
+                .http
+                .post(app.url(&format!("/interaction/{id}/mfa/otp/send")))
+                .header("origin", HEADLESS_ORIGIN)
+                .json(&json!({ "csrf": csrf, "channel": phone_ch }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                same_class.status(),
+                400,
+                "same Phone factor class `{phone_ch}` must be rejected after SMS primary"
+            );
+        }
+
+        let email_2fa = browser
+            .http
+            .post(app.url(&format!("/interaction/{id}/mfa/otp/send")))
+            .header("origin", HEADLESS_ORIGIN)
+            .json(&json!({ "csrf": csrf, "channel": "email" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(email_2fa.status(), 200);
+    }
+
+    // ── ALTO 4: Passkey-only realm (`webauthn-authenticator-passwordless=REQUIRED`)
+    //    hides hosted OTP link and refuses OTP send & verify (hosted & headless)! ──
+    {
+        let pk_user = signup(&app, "pk-only-admin@example.test", "PasskeyOnlyOrg").await;
+        let pk_org = Uuid::parse_str(&pk_user.org).unwrap();
+        db.storage()
+            .oidc
+            .set_organization_slug(pk_org, Some("pkonly"))
+            .await
+            .unwrap();
+
+        // Mark `webauthn-authenticator-passwordless = REQUIRED` in the realm's browser flow.
+        let set_pk_only = send(
+            admin
+                .api
+                .put(app.url("/admin/realms/pkonly/authentication/flows/browser/executions"))
+                .json(&json!({
+                    "providerId": "webauthn-authenticator-passwordless",
+                    "requirement": "REQUIRED"
+                })),
+        )
+        .await;
+        assert_eq!(set_pk_only.status, 204, "{}", set_pk_only.text);
+
+        let (pk_hosted_cid, _) = register(&app, &pk_user, web_client(REDIRECT_URI)).await;
+        let (pk_hl_cid, _) = register(&app, &pk_user, web_client(REDIRECT_URI)).await;
+        set_policy(
+            &app,
+            &admin,
+            &pk_hl_cid,
+            json!({
+                "firstParty": true,
+                "headlessLoginUri": HEADLESS_LOGIN_URI,
+                "headlessOrigins": [HEADLESS_ORIGIN]
+            }),
+        )
+        .await;
+
+        // Hosted `/login` hides the OTP link AND direct `GET /oauth/login/otp` redirects back.
+        let browser = Browser::new(&app);
+        let auth = Authorize::new(&pk_hosted_cid, REDIRECT_URI).set("scope", "openid");
+        let login_page = browser.open(&auth.url(&app.base)).await.page();
+        assert_eq!(login_page.status, 200);
+        assert!(
+            !login_page.has("a[href*='/oauth/login/otp']"),
+            "passkey-only realm must hide OTP login link on /login"
+        );
+        let interaction_id = login_page
+            .attr("input[name=interaction]", "value")
+            .or_else(|| {
+                url::Url::parse(&login_page.url).ok().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "interaction")
+                        .map(|(_, v)| v.into_owned())
+                })
+            })
+            .expect("interaction id in passkey-only login URL");
+        let direct_otp_get = browser
+            .get(&format!("/oauth/login/otp?interaction={interaction_id}"))
+            .await;
+        assert_eq!(direct_otp_get.status, 303);
+
+        // Headless `GET /interaction/{id}` returns `otpChannels: []` and `POST /otp/send` returns 400!
+        let (hl_id, hl_browser, _) = start_headless_interaction(&app, &pk_hl_cid, "openid").await;
+        let hl_desc: Value = hl_browser
+            .http
+            .get(app.url(&format!("/interaction/{hl_id}")))
+            .header("origin", HEADLESS_ORIGIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            hl_desc["otpChannels"],
+            json!([]),
+            "passkey-only realm must advertise zero otpChannels: {hl_desc}"
+        );
+        let hl_csrf = hl_desc["csrf"].as_str().unwrap().to_string();
+        let hl_send = hl_browser
+            .http
+            .post(app.url(&format!("/interaction/{hl_id}/otp/send")))
+            .header("origin", HEADLESS_ORIGIN)
+            .json(&json!({
+                "csrf": hl_csrf,
+                "channel": "email",
+                "identifier": "pk-only-admin@example.test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            hl_send.status(),
+            400,
+            "passkey-only realm must refuse OTP send"
+        );
+    }
+
+    // ── MÉDIO 2: Failing upstream OTP gateway MUST NOT leak account existence ──
+    {
+        let fail_app = testing::spawn_with_routes(
+            &db,
+            json!({}),
+            |s| s.with_otp_sender(Arc::new(FailingOtpSender)),
+            Default::default(),
+        )
+        .await;
+        let fail_admin = signup(&fail_app, "fail-existing@example.test", "FailOrg").await;
+        make_operator(&fail_app, &fail_admin).await;
+        let fail_uid = Uuid::parse_str(&fail_admin.user_id).unwrap();
+        db.storage()
+            .oidc
+            .set_email_verified(fail_uid, true)
+            .await
+            .unwrap();
+        let (fcid, _) = register(&fail_app, &fail_admin, web_client(REDIRECT_URI)).await;
+        set_policy(
+            &fail_app,
+            &fail_admin,
+            &fcid,
+            json!({
+                "firstParty": true,
+                "headlessLoginUri": HEADLESS_LOGIN_URI,
+                "headlessOrigins": [HEADLESS_ORIGIN]
+            }),
+        )
+        .await;
+
+        let mut responses = Vec::new();
+        for email in [
+            "fail-existing@example.test",
+            "fail-nonexistent@example.test",
+        ] {
+            let (id, browser, _) = start_headless_interaction(&fail_app, &fcid, "openid").await;
+            let desc: Value = browser
+                .http
+                .get(fail_app.url(&format!("/interaction/{id}")))
+                .header("origin", HEADLESS_ORIGIN)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let csrf = desc["csrf"].as_str().unwrap().to_string();
+            let res = browser
+                .http
+                .post(fail_app.url(&format!("/interaction/{id}/otp/send")))
+                .header("origin", HEADLESS_ORIGIN)
+                .json(&json!({ "csrf": csrf, "channel": "email", "identifier": email }))
+                .send()
+                .await
+                .unwrap();
+            let status = res.status().as_u16();
+            let body: Value = res.json().await.unwrap();
+            responses.push((status, body));
+        }
+        assert_eq!(responses[0].0, 200, "{:?}", responses[0]);
+        assert_eq!(responses[1].0, 200, "{:?}", responses[1]);
+        assert_eq!(responses[0].1["step"], "otp_verify");
+        assert_eq!(responses[1].1["step"], "otp_verify");
+        assert_eq!(responses[0].1["channel"], responses[1].1["channel"]);
     }
 
     db.cleanup().await;

@@ -186,6 +186,7 @@ pub(crate) async fn login(
             amr: signed_in_by(amr_for(None), federated_org),
             federated_org,
             evidence: Some(evidence),
+            primary_otp_channel: None,
         });
     }
     interaction::save(state, interaction).await?;
@@ -689,8 +690,9 @@ pub async fn login_page(
         }
         None => false,
     };
-    let otp_login_url = (!state.otp_sender.enabled_channels().is_empty())
-        .then(|| format!("{base}/oauth/login/otp?interaction={}", interaction.id));
+    let otp_login_url = (login_methods.password_enabled
+        && !state.otp_sender.enabled_channels().is_empty())
+    .then(|| format!("{base}/oauth/login/otp?interaction={}", interaction.id));
     let change_user_url = format!("{base}/login?interaction={}&restart_user=1", interaction.id);
     render_step_page(
         &state,
@@ -761,6 +763,22 @@ pub async fn otp_login_page(
     if enabled_channels.is_empty() {
         return back_to(&state, &mut interaction, "/login", "otp.error.channel").await;
     }
+    let realm_org = match authorize::client_of(&state, &interaction.state.request).await {
+        Ok(client) => match super::resources::client_policy(&state, &client).await {
+            Ok(policy) => crate::keycloak::current()
+                .map(|r| r.org_id)
+                .or_else(|| client.org_id.filter(|_| !policy.all_organizations)),
+            Err(e) => return e.into_response(),
+        },
+        Err(e) => return e.into_response(),
+    };
+    match super::otp::otp_login_allowed(&state, realm_org).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return back_to(&state, &mut interaction, "/login", "otp.error.channel").await;
+        }
+        Err(e) => return e.into_response(),
+    }
     let locale = locale_of(&headers, &interaction);
     let strings = i18n::strings(locale, &[]);
     let channel_label = |ch| {
@@ -795,7 +813,7 @@ pub async fn otp_login_page(
                 .state
                 .otp_challenge
                 .as_ref()
-                .filter(|c| c.purpose == OtpPurpose::Login && !c.consumed)
+                .filter(|c| c.purpose == OtpPurpose::Login && c.is_active(Utc::now()))
                 .map(|c| {
                     let label = strings
                         .get(super::otp::channel_label_key(c.channel))
@@ -1209,6 +1227,7 @@ async fn login_passkey(
             amr: amr_for_passkey(verified.user_verified),
             federated_org: None,
             evidence: Some(evidence),
+            primary_otp_channel: None,
         });
     }
     interaction::save(state, interaction).await?;
@@ -1750,6 +1769,7 @@ pub async fn register_submit(
         amr: amr_for(None),
         federated_org: None,
         evidence: Some(evidence),
+        primary_otp_channel: None,
     });
     if let Err(e) = interaction::save(&state, &interaction).await {
         return e.into_response();
@@ -1843,26 +1863,40 @@ pub async fn mfa_page(
     };
     let locale = locale_of(&headers, &interaction);
     let strings = i18n::strings(locale, &[]);
-    let otp_mfa_channels: Vec<Value> =
-        match super::otp::eligible_mfa_otp_channels(&state, user_id, pending.primary_otp_channel)
-            .await
-        {
-            Ok(list) => list
-                .into_iter()
-                .map(|(ch, recipient)| {
-                    let label = strings
-                        .get(super::otp::channel_label_key(ch))
-                        .cloned()
-                        .unwrap_or_else(|| ch.as_str().to_string());
-                    json!({
-                        "channel": ch.as_str(),
-                        "label": label,
-                        "recipient": super::otp::redacted_recipient(ch, &recipient),
-                    })
+    let mfa_org = state
+        .hardening
+        .challenges
+        .find_open_challenge(&pending.challenge_hash, Utc::now())
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.org_id)
+        .or(interaction.state.organization_id);
+    let otp_mfa_channels: Vec<Value> = match super::otp::eligible_mfa_otp_channels(
+        &state,
+        mfa_org,
+        user_id,
+        pending.primary_amr.as_deref(),
+        pending.primary_otp_channel,
+    )
+    .await
+    {
+        Ok(list) => list
+            .into_iter()
+            .map(|(ch, recipient)| {
+                let label = strings
+                    .get(super::otp::channel_label_key(ch))
+                    .cloned()
+                    .unwrap_or_else(|| ch.as_str().to_string());
+                json!({
+                    "channel": ch.as_str(),
+                    "label": label,
+                    "recipient": super::otp::redacted_recipient(ch, &recipient),
                 })
-                .collect(),
-            Err(e) => return e.into_response(),
-        };
+            })
+            .collect(),
+        Err(e) => return e.into_response(),
+    };
     let base = render::base_path(&state).await;
     let otp_mfa_send_url = format!("{base}/oauth/mfa/otp/send");
     render_step_page(
@@ -1876,7 +1910,7 @@ pub async fn mfa_page(
                 .state
                 .otp_challenge
                 .as_ref()
-                .filter(|c| c.purpose == OtpPurpose::SecondFactor && !c.consumed)
+                .filter(|c| c.purpose == OtpPurpose::SecondFactor && c.is_active(Utc::now()))
                 .map(|c| {
                     let label = strings
                         .get(super::otp::channel_label_key(c.channel))
@@ -2116,6 +2150,7 @@ async fn webauthn_second_factor(
         amr: signed_in_by(amr_for(Some("webauthn")), pending.federated_org),
         federated_org: pending.federated_org,
         evidence: pending.evidence,
+        primary_otp_channel: None,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)

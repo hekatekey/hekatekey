@@ -513,6 +513,7 @@ pub(crate) async fn authenticate(
         amr: signed_in.amr,
         federated_org: Some(org_id),
         evidence: Some(evidence),
+        primary_otp_channel: None,
     });
     interaction.state.organization_id = Some(org_id);
     interaction.state.session_id = session_id;

@@ -185,63 +185,99 @@ async fn describe(
     let step = authorize::advance(state, headers, client_ctx, &mut flow).await;
     let extra = match step {
         Ok(Step::Login) => {
-            let org = sign_in_name::organization_of(state, client).await;
-            let asked_for = match org {
-                Ok(org) => sign_in_name::asked_for(state, org).await,
-                Err(e) => Err(e),
-            };
-            let otp_channels: Vec<&'static str> = state
-                .otp_sender
-                .enabled_channels()
-                .into_iter()
-                .map(|c| c.as_str())
-                .collect();
-            let otp_pending = otp_challenge_snapshot
-                .as_ref()
-                .filter(|c| c.purpose == OtpPurpose::Login && !c.consumed)
-                .map(|c| {
-                    json!({
-                        "channel": c.channel.as_str(),
-                        "recipient": otp::redacted_recipient(c.channel, &c.recipient),
-                    })
-                });
-            match asked_for {
-                Ok(asked_for) => {
-                    let mut map = json!({
-                        "step": "login",
-                        "requiredInputs": ["email", "password"],
-                        "signInWith": asked_for,
-                        "otpChannels": otp_channels,
-                    });
-                    if let (Some(obj), Some(pending)) = (map.as_object_mut(), otp_pending) {
-                        obj.insert("otpPending".into(), pending);
-                    }
-                    map
-                }
+            let org = match sign_in_name::organization_of(state, client).await {
+                Ok(org) => org,
                 Err(e) => return e.into_response(),
+            };
+            let asked_for = match sign_in_name::asked_for(state, org).await {
+                Ok(asked_for) => asked_for,
+                Err(e) => return e.into_response(),
+            };
+            let realm_org = crate::keycloak::current().map(|r| r.org_id).or(org);
+            let otp_allowed = match otp::otp_login_allowed(state, realm_org).await {
+                Ok(allowed) => allowed,
+                Err(e) => return e.into_response(),
+            };
+            let otp_channels: Vec<&'static str> = if otp_allowed {
+                state
+                    .otp_sender
+                    .enabled_channels()
+                    .into_iter()
+                    .map(|c| c.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let otp_pending = if otp_allowed {
+                otp_challenge_snapshot
+                    .as_ref()
+                    .filter(|c| c.purpose == OtpPurpose::Login && c.is_active(chrono::Utc::now()))
+                    .map(|c| {
+                        json!({
+                            "channel": c.channel.as_str(),
+                            "recipient": otp::redacted_recipient(c.channel, &c.recipient),
+                        })
+                    })
+            } else {
+                None
+            };
+            let mut map = json!({
+                "step": "login",
+                "requiredInputs": ["email", "password"],
+                "signInWith": asked_for,
+                "otpChannels": otp_channels,
+            });
+            if let (Some(obj), Some(pending)) = (map.as_object_mut(), otp_pending) {
+                obj.insert("otpPending".into(), pending);
             }
+            map
         }
         Ok(Step::Registration) => json!({
             "step": "register",
             "requiredInputs": ["email", "password", "password-confirm"],
         }),
         Ok(Step::SecondFactor) => {
-            let mfa_methods = match pending_mfa_snapshot.as_ref() {
-                Some(pending) => match otp::available_mfa_methods(
-                    state,
-                    pending.user_id,
-                    pending.primary_otp_channel,
-                )
-                .await
-                {
-                    Ok(methods) => methods,
-                    Err(e) => return e.into_response(),
-                },
+            let pending_now = flow
+                .interaction
+                .as_ref()
+                .and_then(|i| i.state.pending_second_factor.as_ref())
+                .or(pending_mfa_snapshot.as_ref());
+            let mfa_methods = match pending_now {
+                Some(pending) => {
+                    let mfa_org = state
+                        .hardening
+                        .challenges
+                        .find_open_challenge(&pending.challenge_hash, chrono::Utc::now())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|c| c.org_id)
+                        .or_else(|| {
+                            flow.interaction
+                                .as_ref()
+                                .and_then(|i| i.state.organization_id)
+                        })
+                        .or(client.org_id);
+                    match otp::available_mfa_methods(
+                        state,
+                        mfa_org,
+                        pending.user_id,
+                        pending.primary_amr.as_deref(),
+                        pending.primary_otp_channel,
+                    )
+                    .await
+                    {
+                        Ok(methods) => methods,
+                        Err(e) => return e.into_response(),
+                    }
+                }
                 None => Vec::new(),
             };
             let otp_pending = otp_challenge_snapshot
                 .as_ref()
-                .filter(|c| c.purpose == OtpPurpose::SecondFactor && !c.consumed)
+                .filter(|c| {
+                    c.purpose == OtpPurpose::SecondFactor && c.is_active(chrono::Utc::now())
+                })
                 .map(|c| {
                     json!({
                         "channel": c.channel.as_str(),

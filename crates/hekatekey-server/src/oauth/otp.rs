@@ -5,8 +5,9 @@
 //! Both the headless JSON interaction API ([`super::headless`]) and the hosted
 //! HTML pages ([`super::pages`]) delegate here so rate limiting, strict
 //! anti-enumeration, keyed HMAC-SHA256 verification, atomic single-use
-//! consumption, atomic 5-attempt caps, lockout, MFA enforcement, and audit
-//! trails are identical on both surfaces.
+//! consumption, atomic 5-attempt caps, factor-class separation, no-downgrade
+//! MFA policy, passkey-only enforcement, directory-account protection, lockout,
+//! and audit trails are identical on both surfaces.
 
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
@@ -49,15 +50,34 @@ const OTP_SEND_TARGET_POLICY: RateLimitPolicy = RateLimitPolicy {
 /// concurrent requests and multiple server instances.
 const OTP_CONSUME_REPLAY_NAMESPACE: &str = "otp-consume";
 
+/// Distinct authentication factor class for an OTP delivery channel.
+///
+/// All phone-bound channels (`sms`, `whatsapp`, `telegram`) share a single
+/// [`OtpFactorClass::Phone`] so a single phone number can never satisfy both
+/// primary authentication and secondary MFA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OtpFactorClass {
+    Email,
+    Phone,
+}
+
+/// Map `channel` to its underlying authentication factor class.
+pub(crate) fn factor_class(channel: OtpChannel) -> OtpFactorClass {
+    match channel {
+        OtpChannel::Email => OtpFactorClass::Email,
+        OtpChannel::Sms | OtpChannel::WhatsApp | OtpChannel::Telegram => OtpFactorClass::Phone,
+    }
+}
+
 /// Result of requesting an OTP send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OtpSendOutcome {
-    /// Challenge stored (real or anti-enumeration dummy) and code sent when eligible.
+    /// Challenge stored (real or anti-enumeration dummy) and delivery dispatched when eligible.
     Sent {
         channel: OtpChannel,
         redacted: String,
     },
-    /// Channel not enabled or invalid identifier/state.
+    /// Channel not enabled, disallowed by realm policy, or invalid identifier/state.
     BadRequest(&'static str),
     /// Rate limit exceeded.
     RateLimited,
@@ -79,6 +99,23 @@ pub(crate) fn channel_label_key(channel: OtpChannel) -> &'static str {
         OtpChannel::WhatsApp => "otp.channel.whatsapp",
         OtpChannel::Telegram => "otp.channel.telegram",
     }
+}
+
+/// Whether passwordless OTP sign-in is permitted for `org_id`.
+///
+/// Refused when the realm's browser authentication flow disables password
+/// sign-in (for example, passkey-only realms with
+/// `webauthn-authenticator-passwordless = REQUIRED`).
+pub(crate) async fn otp_login_allowed(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+) -> Result<bool, ApiError> {
+    let Some(org_id) = org_id else {
+        return Ok(true);
+    };
+    let methods =
+        crate::keycloak::admin::authentication_flows::browser_login_methods(state, org_id).await?;
+    Ok(methods.password_enabled)
 }
 
 /// Realm or deployment display name for outbound OTP messages.
@@ -183,18 +220,63 @@ async fn verify_and_consume_atomically(
     Ok(outcome)
 }
 
-/// OTP channels eligible as a second factor for `user_id` given the server's
-/// enabled `otp_sender` channels, the user's verified email/phone, and an
-/// optional primary OTP channel that cannot be reused as a second factor.
+/// OTP channels eligible as a second factor for `user_id` under strict MFA
+/// hardening invariants:
+///
+/// 1. **No downgrade of stronger factors:** never offers OTP if the user
+///    already has TOTP or WebAuthn/passkeys enrolled.
+/// 2. **No email 2FA when email password reset is enabled:** refuses
+///    [`OtpChannel::Email`] whenever `resetPasswordAllowed` is `true`.
+/// 3. **Factor-class separation:** excludes the entire [`OtpFactorClass`] of
+///    `primary_otp_channel` (e.g., an `sms` primary excludes `sms`, `whatsapp`,
+///    and `telegram`), and fails closed if `primary_amr == Some("otp")` with
+///    an unknown primary channel.
 pub(crate) async fn eligible_mfa_otp_channels(
     state: &HekatekeyState,
+    org_id: Option<Uuid>,
     user_id: Uuid,
-    exclude_channel: Option<OtpChannel>,
+    primary_amr: Option<&str>,
+    primary_otp_channel: Option<OtpChannel>,
 ) -> Result<Vec<(OtpChannel, String)>, ApiError> {
     let enabled = state.otp_sender.enabled_channels();
     if enabled.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Fail-closed: never downgrade an account that already has TOTP or passkeys enrolled.
+    let totp = state
+        .hardening
+        .mfa
+        .is_totp_enabled(user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading MFA status", e))?;
+    if totp {
+        return Ok(Vec::new());
+    }
+    let passkeys = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading WebAuthn credentials", e))?;
+    if !passkeys.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Fail-closed: if the primary factor was OTP without a recorded channel
+    // (e.g. an existing SSO session stepping up), do not allow another OTP.
+    if primary_amr == Some("otp") && primary_otp_channel.is_none() {
+        return Ok(Vec::new());
+    }
+    let excluded_class = primary_otp_channel.map(factor_class);
+
+    // Email OTP must not act as a second factor when email password reset is
+    // enabled (otherwise inbox access satisfies both factors).
+    let reset_password_allowed = match org_id {
+        Some(oid) => state.org_settings(oid).await?.reset_password_allowed,
+        None => state.global_settings().await?.reset_password_allowed,
+    };
+
     let profile = state
         .provider
         .oidc
@@ -206,11 +288,14 @@ pub(crate) async fn eligible_mfa_otp_channels(
     };
     let mut out = Vec::new();
     for channel in enabled {
-        if exclude_channel == Some(channel) {
+        if excluded_class == Some(factor_class(channel)) {
             continue;
         }
         match channel {
             OtpChannel::Email => {
+                if reset_password_allowed {
+                    continue;
+                }
                 if profile.email_verified == Some(true) {
                     if let Some(email) = profile.email.as_deref().filter(|s| !s.is_empty()) {
                         out.push((OtpChannel::Email, email.to_string()));
@@ -232,11 +317,14 @@ pub(crate) async fn eligible_mfa_otp_channels(
 }
 
 /// List all MFA method identifiers available for `user_id` during
-/// `Step::SecondFactor` (`totp`, `webauthn`, plus eligible OTP channels).
+/// `Step::SecondFactor` (`totp`, `webauthn`, or — only when neither is
+/// enrolled — eligible OTP channels).
 pub(crate) async fn available_mfa_methods(
     state: &HekatekeyState,
+    org_id: Option<Uuid>,
     user_id: Uuid,
-    exclude_otp_channel: Option<OtpChannel>,
+    primary_amr: Option<&str>,
+    primary_otp_channel: Option<OtpChannel>,
 ) -> Result<Vec<String>, ApiError> {
     let mut methods = Vec::new();
     let totp = state
@@ -257,19 +345,28 @@ pub(crate) async fn available_mfa_methods(
     if !passkeys.is_empty() {
         methods.push("webauthn".to_string());
     }
-    for (channel, _) in eligible_mfa_otp_channels(state, user_id, exclude_otp_channel).await? {
-        methods.push(channel.as_str().to_string());
+    if methods.is_empty() {
+        for (channel, _) in
+            eligible_mfa_otp_channels(state, org_id, user_id, primary_amr, primary_otp_channel)
+                .await?
+        {
+            methods.push(channel.as_str().to_string());
+        }
     }
     Ok(methods)
 }
 
 /// Start passwordless OTP sign-in by issuing a keyed HMAC-SHA256 challenge and
-/// sending a one-time code over `channel` (`email`, `sms`, `whatsapp`,
-/// `telegram`).
+/// dispatching a one-time code asynchronously over `channel` (`email`, `sms`,
+/// `whatsapp`, `telegram`).
 ///
-/// **Strict anti-enumeration:** if no active, verified, org-eligible account
-/// matches `raw_identifier`, stores a dummy `OtpChallenge` (`user_id: None`),
-/// sends nothing, and returns the exact same [`OtpSendOutcome::Sent`] shape.
+/// **Strict anti-enumeration:**
+/// - If no active, verified, unlocked, non-directory, org-eligible account
+///   matches `raw_identifier`, stores a dummy `OtpChallenge` (`user_id: None`),
+///   sends nothing, and returns the exact same [`OtpSendOutcome::Sent`] shape.
+/// - For eligible accounts, outbound delivery is dispatched asynchronously via
+///   `tokio::spawn` so upstream gateway failures or latency never create an
+///   account-enumeration oracle.
 pub(crate) async fn send_login_otp(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
@@ -332,14 +429,22 @@ pub(crate) async fn send_login_otp(
         return Ok(OtpSendOutcome::BadRequest("otp.error.invalid"));
     }
 
-    let hmac_key = state.otp_hmac_key()?;
-    let redacted = redacted_recipient(channel, &normalized);
     let client = authorize::client_of(state, &interaction.state.request).await?;
     let policy = super::resources::client_policy(state, &client).await?;
     let client_org = client.org_id.filter(|_| !policy.all_organizations);
+    let realm_org = crate::keycloak::current().map(|r| r.org_id).or(client_org);
 
-    // Resolve an active, verified, unlocked, org-eligible account (or None for
-    // strict anti-enumeration).
+    // Passkey-only realms (`webauthn-authenticator-passwordless = REQUIRED`)
+    // must not allow passwordless OTP sign-in.
+    if !otp_login_allowed(state, realm_org).await? {
+        return Ok(OtpSendOutcome::BadRequest("otp.error.channel"));
+    }
+
+    let hmac_key = state.otp_hmac_key()?;
+    let redacted = redacted_recipient(channel, &normalized);
+
+    // Resolve an active, verified, unlocked, non-directory, org-eligible
+    // account (or None for strict anti-enumeration).
     let candidate_id: Option<Uuid> = match channel {
         OtpChannel::Email => match state.orgs.get_user_by_email(&normalized).await {
             Ok(user) => {
@@ -367,11 +472,16 @@ pub(crate) async fn send_login_otp(
     let mut delivery_org = client_org;
     if let Some(uid) = candidate_id {
         let disabled = crate::auth::admin_routes::user_disabled(state, uid).await?;
-        if !disabled {
+        let directory_managed = crate::ldap::password::link_of(state, uid)
+            .await
+            .map_err(|e| crate::internal_error("checking directory membership for OTP", e))?
+            .is_some();
+        if !disabled && !directory_managed {
             let orgs = authorize::eligible_organizations(state, uid, client_org).await?;
             if let Some(first) = orgs.first() {
+                let org_allows_otp = otp_login_allowed(state, Some(first.id)).await?;
                 let locked = login_hardening::is_account_locked(state, uid, Some(first.id)).await?;
-                if !locked {
+                if org_allows_otp && !locked {
                     eligible_user_id = Some(uid);
                     delivery_org = Some(first.id);
                 }
@@ -407,7 +517,7 @@ pub(crate) async fn send_login_otp(
         now,
     )
     .map_err(|e| crate::internal_error("issuing login OTP challenge", e))?;
-    // Persist the keyed-MAC challenge BEFORE handing the plaintext code to the adapter.
+    // Persist the keyed-MAC challenge BEFORE dispatching delivery.
     interaction.state.otp_challenge = Some(challenge);
     interaction::save(state, interaction).await?;
 
@@ -421,24 +531,39 @@ pub(crate) async fn send_login_otp(
         locale: Some(locale.tag().to_string()),
         realm_name,
     };
-    state
-        .otp_sender
-        .send(&delivery)
-        .await
-        .map_err(|e| crate::internal_error("delivering login OTP", e))?;
 
-    let mut ev = client_ctx
-        .event(AuditEventType::MfaChallengeIssued)
-        .target_user(uid)
-        .metadata(json!({
-            "purpose": "login",
-            "channel": channel.as_str(),
-            "recipient": redacted,
-        }));
-    if let Some(org_id) = delivery_org {
-        ev = ev.org(org_id);
-    }
-    login_hardening::record(state, ev).await;
+    // Dispatch outbound delivery asynchronously so upstream gateway errors or
+    // latency cannot create an account-enumeration oracle.
+    let async_state = state.clone();
+    let async_client = client_ctx.clone();
+    let async_redacted = redacted.clone();
+    tokio::spawn(async move {
+        match async_state.otp_sender.send(&delivery).await {
+            Ok(()) => {
+                let mut ev = async_client
+                    .event(AuditEventType::MfaChallengeIssued)
+                    .target_user(uid)
+                    .metadata(json!({
+                        "purpose": "login",
+                        "channel": channel.as_str(),
+                        "recipient": async_redacted,
+                    }));
+                if let Some(org_id) = delivery_org {
+                    ev = ev.org(org_id);
+                }
+                login_hardening::record(&async_state, ev).await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    user_id = %uid,
+                    channel = channel.as_str(),
+                    recipient = %async_redacted,
+                    error = %err,
+                    "asynchronous login OTP delivery failed"
+                );
+            }
+        }
+    });
 
     Ok(OtpSendOutcome::Sent { channel, redacted })
 }
@@ -464,6 +589,17 @@ pub(crate) async fn verify_login_otp(
         return Ok(Outcome::Refused("otp.error.invalid"));
     }
 
+    let client = authorize::client_of(state, &interaction.state.request).await?;
+    let policy = super::resources::client_policy(state, &client).await?;
+    let client_org = client.org_id.filter(|_| !policy.all_organizations);
+    let realm_org = crate::keycloak::current().map(|r| r.org_id).or(client_org);
+
+    if !otp_login_allowed(state, realm_org).await? {
+        interaction.state.otp_challenge = None;
+        interaction::save(state, interaction).await?;
+        return Ok(Outcome::Refused("otp.error.channel"));
+    }
+
     let Some(mut challenge) = interaction
         .state
         .otp_challenge
@@ -478,9 +614,6 @@ pub(crate) async fn verify_login_otp(
 
     if outcome != OtpVerifyOutcome::Verified {
         if let Some(uid) = challenge.user_id {
-            let client = authorize::client_of(state, &interaction.state.request).await?;
-            let policy = super::resources::client_policy(state, &client).await?;
-            let client_org = client.org_id.filter(|_| !policy.all_organizations);
             let org_id = authorize::eligible_organizations(state, uid, client_org)
                 .await
                 .ok()
@@ -520,15 +653,30 @@ pub(crate) async fn verify_login_otp(
         return Ok(Outcome::Refused("login.error.account"));
     }
 
-    let client = authorize::client_of(state, &interaction.state.request).await?;
-    let policy = super::resources::client_policy(state, &client).await?;
-    let client_org = client.org_id.filter(|_| !policy.all_organizations);
+    // LDAP-directory-managed accounts must always authenticate against their
+    // directory and cannot bypass directory revocation via local OTP.
+    if crate::ldap::password::link_of(state, user_id)
+        .await
+        .map_err(|e| crate::internal_error("checking directory membership for OTP", e))?
+        .is_some()
+    {
+        interaction.state.otp_challenge = None;
+        interaction::save(state, interaction).await?;
+        return Ok(Outcome::Refused("login.error.account"));
+    }
+
     let orgs = authorize::eligible_organizations(state, user_id, client_org).await?;
     let Some(first) = orgs.first() else {
         interaction.state.otp_challenge = None;
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("login.error.account"));
     };
+
+    if !otp_login_allowed(state, Some(first.id)).await? {
+        interaction.state.otp_challenge = None;
+        interaction::save(state, interaction).await?;
+        return Ok(Outcome::Refused("otp.error.channel"));
+    }
 
     if login_hardening::is_account_locked(state, user_id, Some(first.id)).await? {
         interaction.state.otp_challenge = None;
@@ -610,6 +758,7 @@ pub(crate) async fn verify_login_otp(
             amr: amr_for_otp(),
             federated_org: None,
             evidence: Some(evidence),
+            primary_otp_channel: Some(challenge.channel),
         });
     }
     interaction::save(state, interaction).await?;
@@ -654,9 +803,6 @@ pub(crate) async fn send_mfa_otp(
     let Some(pending) = interaction.state.pending_second_factor.clone() else {
         return Ok(OtpSendOutcome::BadRequest("mfa.error.expired"));
     };
-    if pending.primary_otp_channel == Some(channel) {
-        return Ok(OtpSendOutcome::BadRequest("otp.error.channel"));
-    }
 
     let holds = match pending.evidence {
         Some(evidence) => evidence.holds(state, pending.user_id, None).await?,
@@ -675,8 +821,14 @@ pub(crate) async fn send_mfa_otp(
         return Ok(OtpSendOutcome::BadRequest("mfa.error.expired"));
     };
 
-    let eligible =
-        eligible_mfa_otp_channels(state, pending.user_id, pending.primary_otp_channel).await?;
+    let eligible = eligible_mfa_otp_channels(
+        state,
+        Some(mfa_challenge.org_id),
+        pending.user_id,
+        pending.primary_amr.as_deref(),
+        pending.primary_otp_channel,
+    )
+    .await?;
     let Some((_, recipient)) = eligible.into_iter().find(|(c, _)| *c == channel) else {
         return Ok(OtpSendOutcome::BadRequest("otp.error.channel"));
     };
@@ -799,12 +951,24 @@ pub(crate) async fn verify_second_factor(
         return Ok(Outcome::Refused("login.error.rate_limited"));
     }
 
+    // Re-evaluate OTP MFA eligibility fail-closed (no TOTP/passkey downgrade,
+    // no email 2FA when password reset is enabled, factor-class separation).
+    let eligible_otp = eligible_mfa_otp_channels(
+        state,
+        Some(challenge.org_id),
+        pending.user_id,
+        pending.primary_amr.as_deref(),
+        pending.primary_otp_channel,
+    )
+    .await?;
+    let otp_channel_allowed = |ch: OtpChannel| eligible_otp.iter().any(|(c, _)| *c == ch);
+
     let mut verified_method: Option<String> = None;
 
     // 1. If an explicit OTP channel was specified, verify strictly against the
-    //    pending SecondFactor OTP challenge for that channel.
+    //    pending SecondFactor OTP challenge for that eligible channel.
     if let Some(wanted_channel) = explicit_channel {
-        if pending.primary_otp_channel == Some(wanted_channel) {
+        if !otp_channel_allowed(wanted_channel) {
             return Ok(Outcome::Refused("otp.error.channel"));
         }
         if let Some(mut otp) = interaction.state.otp_challenge.clone().filter(|c| {
@@ -822,7 +986,8 @@ pub(crate) async fn verify_second_factor(
     } else {
         // 2. No explicit channel: try TOTP / backup code first without burning
         //    any pending OTP challenge; if that does not match, verify against
-        //    an active SecondFactor OTP challenge (if one was sent).
+        //    an active eligible SecondFactor OTP challenge (only when neither
+        //    TOTP nor WebAuthn is enrolled).
         if let Some(method) =
             crate::auth::mfa_routes::check_second_factor(state, pending.user_id, code).await?
         {
@@ -830,7 +995,7 @@ pub(crate) async fn verify_second_factor(
         } else if let Some(mut otp) = interaction.state.otp_challenge.clone().filter(|c| {
             c.purpose == OtpPurpose::SecondFactor
                 && c.user_id == Some(pending.user_id)
-                && pending.primary_otp_channel != Some(c.channel)
+                && otp_channel_allowed(c.channel)
         }) {
             let outcome =
                 verify_and_consume_atomically(state, client_ctx, interaction, &mut otp, code)
@@ -906,6 +1071,7 @@ pub(crate) async fn verify_second_factor(
         amr,
         federated_org: pending.federated_org,
         evidence: pending.evidence,
+        primary_otp_channel: None,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
