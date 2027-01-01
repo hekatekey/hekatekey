@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/hekatekey/hekatekey/compare/v0.7.0...v0.7.1) - 2027-01-01
+
+### Added
+
+- *(keycloak)* import passkeys, security keys and recovery codes ([#527](https://github.com/hekatekey/hekatekey/pull/527))
+- *(mcp)* add official Hekatekey MCP server (`hekatekey mcp`) ([#516](https://github.com/hekatekey/hekatekey/pull/516))
+- *(otp)* hexagonal OTP domain port, first-party Meta WhatsApp/Telegram/webhook adapters, and verified phone lookup ([#514](https://github.com/hekatekey/hekatekey/pull/514))
+
+### Other
+
+- *(site)* update public documentation and static site for v0.7.0 and v0.8.0 ([#515](https://github.com/hekatekey/hekatekey/pull/515))
+
 ### Added
 - **Import of Keycloak Passkeys, Security Keys and Recovery Codes**: `webauthn`, `webauthn-passwordless` and `recovery-authn-codes` credentials come with their user through `hekatekey import-keycloak`, `POST /admin/realms`, `partialImport` and `POST /admin/realms/{realm}/users` (which now takes `otp` too), on all four storage backends. `GET` and `DELETE /users/{id}/credentials` list and remove them, and a user whose second factor is a passkey can sign in with an imported recovery code instead. A `webauthn` credential stays a second factor: only `webauthn-passwordless` ones sign in without a password.
 
