@@ -21,7 +21,7 @@
     { id: "paypal", name: "PayPal", cat: "social", proto: "OAuth 2.0", scopes: "openid email profile", pkce: false, verified: "Profile email_verified", note: "Supports PayPal sandbox toggle.", supportsSandbox: true },
     { id: "openshift", name: "OpenShift", cat: "enterprise", proto: "OAuth 2.0", scopes: "user:info", pkce: true, verified: "No email returned", note: "Set baseUrl to your OpenShift cluster API endpoint." },
     { id: "stack_overflow", name: "Stack Overflow", cat: "social", proto: "OAuth 2.0", scopes: "", pkce: false, verified: "No email returned", note: "Requires Stack Apps requestKey in settings." },
-    { id: "generic_oidc", name: "Generic OIDC", cat: "enterprise", proto: "OIDC", scopes: "openid email profile", pkce: true, verified: "ID token email_verified", note: "Any OpenID Connect 1.0 provider (Okta, Auth0, Keycloak, Cognito) with Discovery." },
+    { id: "generic_oidc", name: "Generic OIDC", cat: "enterprise", proto: "OIDC", scopes: "openid email profile", pkce: true, verified: "ID token email_verified", note: "Any standard OpenID Connect 1.0 provider with Discovery." },
     { id: "generic_oauth2", name: "Generic OAuth 2.0", cat: "enterprise", proto: "OAuth 2.0", scopes: "", pkce: true, verified: "UserInfo email_verified", note: "Any OAuth 2.0 server with a JSON UserInfo endpoint and custom claim paths." },
   ];
 
@@ -56,7 +56,7 @@
       "nav.members": "Members & Sessions",
       "nav.theme": "UI Studio",
       "nav.scim": "SCIM & Audit Log",
-      "nav.settings": "Cloud & Settings",
+      "nav.settings": "Settings",
       "kpi.tenants": "Tenants",
       "kpi.clients": "OAuth Apps",
       "kpi.idps": "Identity Providers",
@@ -111,7 +111,7 @@
       "scim.create": "Mint SCIM 2.0 Provisioning Token",
       "scim.submit": "Mint SCIM Token",
       "audit.heading": "Security Audit Log",
-      "cloud.heading": "Hekate Cloud Readiness",
+      "posture.heading": "Deployment Posture",
       "settings.heading": "Deployment Settings (Advanced JSON)",
       "settings.help": "Every runtime setting lives in storage and is validated strictly on write.",
       "settings.save": "Save Settings",
@@ -144,7 +144,7 @@
       "nav.members": "Membros e Sessoes",
       "nav.theme": "Estudio UI",
       "nav.scim": "SCIM e Auditoria",
-      "nav.settings": "Cloud e Configuracoes",
+      "nav.settings": "Configuracoes",
       "kpi.tenants": "Tenants",
       "kpi.clients": "Apps OAuth",
       "kpi.idps": "Provedores",
@@ -199,7 +199,7 @@
       "scim.create": "Emitir Token SCIM 2.0",
       "scim.submit": "Emitir Token SCIM",
       "audit.heading": "Log de Auditoria de Seguranca",
-      "cloud.heading": "Prontidao Hekate Cloud",
+      "posture.heading": "Postura da Implantacao",
       "settings.heading": "Configuracoes da Implantacao (JSON Avancado)",
       "settings.help": "Todas as configuracoes vivem no banco e sao validadas ao salvar.",
       "settings.save": "Salvar Configuracoes",
@@ -1128,22 +1128,91 @@ curl -X POST ${origin}/oauth/token \\
     openDrawer(kind.label, meta.client_name || client.clientId, [subtabBar, panelHost]);
   }
 
+  // ── Strict-CSP Contextual Row Menu ──────────────────────────────────────
+
+  let openMenuEl = null;
+
+  function closeOpenMenu() {
+    if (openMenuEl) {
+      openMenuEl.hidden = true;
+      openMenuEl = null;
+    }
+  }
+
+  document.addEventListener("click", () => closeOpenMenu());
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeOpenMenu();
+  });
+
+  function contextMenuButton(items, ariaLabel) {
+    const valid = items.filter(Boolean);
+    if (!valid.length) return el("span", { class: "ty-muted", text: "-" });
+    const menu = el("div", { class: "ty-context-menu", role: "menu", hidden: true });
+    valid.forEach((item) => {
+      if (item.dividerBefore && menu.childElementCount > 0) {
+        menu.appendChild(el("div", { class: "ty-context-menu-sep", role: "separator" }));
+      }
+      menu.appendChild(
+        el("button", {
+          class: "ty-context-menu-item" + (item.danger ? " is-danger" : ""),
+          type: "button",
+          role: "menuitem",
+          text: item.label,
+          onclick: (ev) => {
+            ev.stopPropagation();
+            closeOpenMenu();
+            item.onSelect();
+          },
+        })
+      );
+    });
+    const trigger = el("button", {
+      class: "ty-btn ty-btn-ghost ty-btn-sm ty-kebab-btn",
+      type: "button",
+      text: "⋯",
+      "aria-haspopup": "menu",
+      "aria-label": ariaLabel || "Row actions",
+      onclick: (ev) => {
+        ev.stopPropagation();
+        const wasOpen = !menu.hidden;
+        closeOpenMenu();
+        if (!wasOpen) {
+          menu.hidden = false;
+          openMenuEl = menu;
+          const first = menu.querySelector(".ty-context-menu-item");
+          if (first) first.focus();
+        }
+      },
+    });
+    return el("div", { class: "ty-menu-anchor" }, [trigger, menu]);
+  }
+
   function renderClientsList() {
+    const allClients = state.clients || [];
+    const hasAnyClients = allClients.length > 0;
+    const filterBar = $("client-type-filters");
+    if (filterBar) filterBar.hidden = !hasAnyClients;
+    const tableWrap = $("clients-table");
+    if (tableWrap) tableWrap.hidden = !hasAnyClients;
+
     const filter = state.clientFilter;
-    const filtered = (state.clients || []).filter((c) => filter === "all" || classifyClient(c).key === filter);
+    const filtered = allClients.filter((c) => filter === "all" || classifyClient(c).key === filter);
     const cards = $("clients-cards");
     cards.textContent = "";
     if (!filtered.length) {
       cards.appendChild(
         el("p", {
           class: "ty-muted ty-mb-0",
-          text: "No applications match this filter. Click + New Application to register one.",
+          text: hasAnyClients
+            ? "No applications match this filter."
+            : "No applications registered yet. Click + New Application to register one.",
         })
       );
     } else {
       filtered.forEach((c) => {
         const meta = c.metadata || {};
         const kind = classifyClient(c);
+        const isPublic = meta.token_endpoint_auth_method === "none";
         cards.appendChild(
           el("article", { class: "ty-tile" }, [
             el("div", { class: "ty-tile-head" }, [
@@ -1162,16 +1231,42 @@ curl -X POST ${origin}/oauth/token \\
                 text: "Quickstart & Details",
                 onclick: () => openClientDrawer(c),
               }),
-              el("button", {
-                class: "ty-btn ty-btn-ghost ty-btn-sm",
-                type: "button",
-                text: "Copy ID",
-                onclick: () => copyText(c.clientId, "Client ID copied"),
-              }),
+              contextMenuButton(
+                [
+                  { label: "Copy Client ID", onSelect: () => copyText(c.clientId, "Client ID copied") },
+                  !isPublic
+                    ? {
+                        label: "Rotate Client Secret",
+                        onSelect: async () => {
+                          if (!confirm(`Rotate secret for ${c.clientId}?`)) return;
+                          try {
+                            const orgId = state.me.organization.organizationId;
+                            const rotated = await api(
+                              `/admin/organizations/${orgId}/clients/${encodeURIComponent(c.clientId)}/rotate-secret`,
+                              { method: "POST" }
+                            );
+                            if (rotated && rotated.clientSecret) {
+                              showSecret(`Rotated secret for ${c.clientId}`, rotated.clientSecret);
+                            }
+                            toast("Client secret rotated");
+                          } catch (err) {
+                            toast(err.message, true);
+                          }
+                        },
+                      }
+                    : null,
+                ],
+                `Actions for ${c.clientId}`
+              ),
             ]),
           ])
         );
       });
+    }
+
+    if (!hasAnyClients) {
+      if (tableWrap) tableWrap.textContent = "";
+      return;
     }
 
     renderTable(
@@ -1180,6 +1275,7 @@ curl -X POST ${origin}/oauth/token \\
       filtered.map((c) => {
         const meta = c.metadata || {};
         const kind = classifyClient(c);
+        const isPublic = meta.token_endpoint_auth_method === "none";
         return [
           el("code", { text: c.clientId }),
           meta.client_name || "-",
@@ -1192,6 +1288,34 @@ curl -X POST ${origin}/oauth/token \\
               text: "Inspect",
               onclick: () => openClientDrawer(c),
             }),
+            contextMenuButton(
+              [
+                { label: "Quickstart & Details", onSelect: () => openClientDrawer(c) },
+                { label: "Copy Client ID", onSelect: () => copyText(c.clientId, "Client ID copied") },
+                !isPublic
+                  ? {
+                      label: "Rotate Client Secret",
+                      onSelect: async () => {
+                        if (!confirm(`Rotate secret for ${c.clientId}?`)) return;
+                        try {
+                          const orgId = state.me.organization.organizationId;
+                          const rotated = await api(
+                            `/admin/organizations/${orgId}/clients/${encodeURIComponent(c.clientId)}/rotate-secret`,
+                            { method: "POST" }
+                          );
+                          if (rotated && rotated.clientSecret) {
+                            showSecret(`Rotated secret for ${c.clientId}`, rotated.clientSecret);
+                          }
+                          toast("Client secret rotated");
+                        } catch (err) {
+                          toast(err.message, true);
+                        }
+                      },
+                    }
+                  : null,
+              ],
+              `Actions for ${c.clientId}`
+            ),
           ]),
         ];
       }),
@@ -1606,8 +1730,11 @@ curl -X POST ${origin}/oauth/token \\
   // ── Members & Sessions ──────────────────────────────────────────────────
 
   function renderMembersTable() {
-    const q = ($("members-filter").value || "").trim().toLowerCase();
-    const list = (state.members || []).filter((m) => {
+    const allMembers = state.members || [];
+    const filterEl = $("members-filter");
+    const q = (filterEl.value || "").trim().toLowerCase();
+    if (filterEl) filterEl.hidden = allMembers.length === 0 && !q;
+    const list = allMembers.filter((m) => {
       if (!q) return true;
       return `${m.email || ""} ${m.userName || ""} ${m.role || ""} ${m.userId || ""}`.toLowerCase().includes(q);
     });
@@ -1727,7 +1854,7 @@ curl -X POST ${origin}/oauth/token \\
     );
   }
 
-  // ── API Keys, Agents, Resources, UI Studio, SCIM & Audit, Cloud Settings ─
+  // ── API Keys, Agents, Resources, UI Studio, SCIM & Audit, Settings ───────
 
   async function loadApiKeys() {
     try {
@@ -1917,12 +2044,17 @@ curl -X POST ${origin}/oauth/token \\
   }
 
   function renderAuditTable() {
-    const q = ($("audit-filter").value || "").trim().toLowerCase();
+    const allEvents = state.auditEvents || [];
+    const filterEl = $("audit-filter");
+    const exportBtn = $("audit-export-btn");
+    const q = (filterEl.value || "").trim().toLowerCase();
+    if (filterEl) filterEl.hidden = allEvents.length === 0 && !q;
+    if (exportBtn) exportBtn.hidden = allEvents.length === 0;
     const filtered = q
-      ? state.auditEvents.filter((ev) =>
+      ? allEvents.filter((ev) =>
           `${ev.eventType || ""} ${ev.ip || ""} ${JSON.stringify(ev.metadata || {})}`.toLowerCase().includes(q)
         )
-      : state.auditEvents;
+      : allEvents;
     renderTable(
       "audit-table",
       ["Time", "Event", "IP", "Metadata", "Inspect"],
@@ -1954,36 +2086,36 @@ curl -X POST ${origin}/oauth/token \\
       safe(api(`/admin/organizations/${orgId}/settings`)),
     ]);
 
-    const cloud = $("cloud-readiness-grid");
-    cloud.textContent = "";
+    const posture = $("deployment-posture-grid");
+    posture.textContent = "";
     const cards = [
       {
         title: "Multi-Tenant Isolation",
-        status: "Ready",
+        status: "Active",
         tone: "ok",
-        desc: `${(state.me.organizations || []).length} tenant(s) active with AAD-bound envelope secrets and per-org settings.`,
+        desc: `${(state.me.organizations || []).length} tenant(s) isolated with AAD-bound envelope secrets and per-org overrides.`,
       },
       {
         title: "Root Key Sealing & PQC",
         status: seal ? (seal.sealed ? "Sealed" : "Unsealed") : "Operator View",
         tone: seal && !seal.sealed ? "ok" : "warn",
-        desc: "Supports ML-DSA-65/87 post-quantum signing keys and zero-downtime rotation.",
+        desc: "Supports ML-DSA-65/87 post-quantum signing keys and zero-downtime key rotation.",
       },
       {
         title: "Custom Domain Routing",
-        status: orgSettings && orgSettings.overrides && orgSettings.overrides.customDomain ? "Configured" : "Pending DNS",
-        tone: orgSettings && orgSettings.overrides && orgSettings.overrides.customDomain ? "ok" : "warn",
-        desc: "Configure per-tenant customDomain in Security & MFA. Phase 2 adds automated DNS TXT verification.",
+        status: orgSettings && orgSettings.overrides && orgSettings.overrides.customDomain ? "Configured" : "Default",
+        tone: orgSettings && orgSettings.overrides && orgSettings.overrides.customDomain ? "ok" : "",
+        desc: "Configure per-tenant customDomain in Security & MFA to serve hosted pages on a dedicated host.",
       },
       {
-        title: "Cloud Metering & Actions",
-        status: "Roadmap Phase 2-3",
-        tone: "",
-        desc: "MAU/M2M usage metering, per-tenant quotas, transactional auth hooks, and real-time webhook streams.",
+        title: "Embedded Strict-CSP Console",
+        status: "Verified",
+        tone: "ok",
+        desc: "Zero external runtime assets, same-origin cookie session auth, and runtime settings validated on write.",
       },
     ];
     cards.forEach((c) => {
-      cloud.appendChild(
+      posture.appendChild(
         el("article", { class: "ty-tile" }, [
           el("div", { class: "ty-tile-head" }, [
             el("h3", { class: "ty-tile-title", text: c.title }),

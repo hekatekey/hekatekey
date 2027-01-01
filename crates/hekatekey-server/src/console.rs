@@ -158,6 +158,7 @@ mod tests {
         assert!(!INDEX_HTML.contains("<style"));
         assert!(!INDEX_HTML.contains("style="));
         assert!(!INDEX_HTML.contains("onclick="));
+        assert!(!CONSOLE_JS.contains(".style."));
         assert!(INDEX_HTML.contains("/console/console.css"));
         assert!(INDEX_HTML.contains("/console/console.js"));
     }
