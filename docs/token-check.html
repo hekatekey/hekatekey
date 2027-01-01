@@ -16,9 +16,9 @@
 <script src="site-state.js"></script>
 <style>
 html { overflow-x: clip; }
-@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
-@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
-@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/hekatekey-display-500.woff2') format('woff2'); }
+@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/hekatekey-display-600.woff2') format('woff2'); }
+@font-face { font-family: 'HekateKey Display'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/hekatekey-display-700.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
 @font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
@@ -59,7 +59,7 @@ code { font-family: 'JetBrains Mono', monospace; font-size: 0.9em; }
 
 .topbar { position: sticky; top: 0; z-index: 40; height: 64px; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
 .topbar-inner { max-width: 1200px; margin: 0 auto; height: 100%; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 17px; flex: none; }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-family: 'HekateKey Display', 'Inter', system-ui, sans-serif; font-weight: 700; font-size: 18px; flex: none; }
 .brand:hover { text-decoration: none; }
 .nav { display: flex; align-items: center; gap: 14px; font-size: 14px; font-weight: 600; }
 .nav-links { display: flex; align-items: center; gap: 16px; }
@@ -91,7 +91,7 @@ code { font-family: 'JetBrains Mono', monospace; font-size: 0.9em; }
 
 .wrap { max-width: 1200px; margin: 0 auto; padding: 36px 24px 72px; }
 .eyebrow { font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--brand); margin-bottom: 8px; }
-h1 { margin: 0 0 10px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -0.02em; }
+h1 { margin: 0 0 10px; font-family: 'HekateKey Display', 'Inter', system-ui, sans-serif; font-size: clamp(24px, 3vw, 34px); line-height: 1.2; letter-spacing: -0.01em; }
 .lead { margin: 0 0 24px; color: var(--ink2); max-width: 72ch; }
 
 .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
@@ -145,7 +145,7 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
   <div class="topbar-inner">
     <a class="brand" href="index.html">
       <img src="logo-mark.svg" alt="" width="28" height="28" style="border-radius:6px;">
-      <span>hekatekey</span>
+      <span>HekateKey</span>
     </a>
     <nav class="nav">
       <div class="nav-links">
