@@ -691,26 +691,42 @@ pub async fn send_phone_verification_code(
             locale: None,
             realm_name,
         };
-        state
-            .otp_sender
-            .send(&delivery)
-            .await
-            .map_err(|e| internal_error("delivering phone verification OTP", e))?;
-
-        record_action(
-            &state,
-            &client,
-            &user,
-            AuditEventType::MfaChallengeIssued,
-            None,
-            Some(user.user_id),
-            json!({
-                "purpose": "verify_phone",
-                "channel": channel.as_str(),
-                "recipient": redacted,
-            }),
-        )
-        .await;
+        // Dispatch outbound delivery asynchronously so upstream gateway
+        // failures or latency cannot distinguish unclaimed vs already-claimed
+        // phone numbers.
+        let async_state = state.clone();
+        let async_client = client.clone();
+        let async_user = user;
+        let async_redacted = redacted.clone();
+        tokio::spawn(async move {
+            match async_state.otp_sender.send(&delivery).await {
+                Ok(()) => {
+                    record_action(
+                        &async_state,
+                        &async_client,
+                        &async_user,
+                        AuditEventType::MfaChallengeIssued,
+                        None,
+                        Some(async_user.user_id),
+                        json!({
+                            "purpose": "verify_phone",
+                            "channel": channel.as_str(),
+                            "recipient": async_redacted,
+                        }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        user_id = %async_user.user_id,
+                        channel = channel.as_str(),
+                        recipient = %async_redacted,
+                        error = %err,
+                        "asynchronous phone verification OTP delivery failed"
+                    );
+                }
+            }
+        });
     }
 
     Ok(Json(PhoneVerifySendResponse {

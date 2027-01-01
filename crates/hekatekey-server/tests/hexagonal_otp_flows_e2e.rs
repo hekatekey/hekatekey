@@ -1514,7 +1514,7 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
         .as_str()
         .unwrap()
         .to_string();
-    let code1 = recorder.take_last().unwrap().code;
+    let code1 = recorder.wait_last().await.code;
     let wrong = if code1 == "000000" {
         "111111"
     } else {
@@ -1557,7 +1557,7 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
         .as_str()
         .unwrap()
         .to_string();
-    let sent2 = recorder.take_last().unwrap();
+    let sent2 = recorder.wait_last().await;
     assert_eq!(sent2.purpose, OtpPurpose::VerifyPhone);
     assert_eq!(sent2.channel, OtpChannel::Telegram);
 
@@ -1644,7 +1644,7 @@ async fn self_service_phone_verification_and_replay_duplicate_guards_e2e() {
             .as_str()
             .unwrap()
             .to_string();
-        let dave_code = recorder.take_last().unwrap().code;
+        let dave_code = recorder.wait_last().await.code;
 
         // Admin verifies `race_phone` on a third user before Dave submits his code.
         let frank = signup(&app, "frank-race@example.test", "PhoneOrg3").await;
@@ -1935,7 +1935,7 @@ async fn concurrent_otp_verify_enforces_single_use_and_attempt_cap_e2e() {
             .as_str()
             .unwrap()
             .to_string();
-        let code = recorder.take_last().unwrap().code;
+        let code = recorder.wait_last().await.code;
 
         let url = app.url("/auth/profile/phone/verify-code");
         let make_verify = || {
@@ -2046,7 +2046,7 @@ async fn security_hardening_policy_guards_e2e() {
             .as_str()
             .unwrap()
             .to_string();
-        let code = recorder.take_last().unwrap().code;
+        let code = recorder.wait_last().await.code;
 
         // ── ALTO 1A: Federated (`fed`) and impersonated (`imp`) sessions are refused 403
         //    on BOTH `/auth/profile/phone/send-code` and `/auth/profile/phone/verify-code` ──
@@ -2542,8 +2542,11 @@ async fn security_hardening_policy_guards_e2e() {
 
     // ── MÉDIO 2: Failing upstream OTP gateway MUST NOT leak account existence ──
     {
+        let fail_db = testing::database("hex_otp_fail_gw")
+            .await
+            .expect("test database");
         let fail_app = testing::spawn_with_routes(
-            &db,
+            &fail_db,
             json!({}),
             |s| s.with_otp_sender(Arc::new(FailingOtpSender)),
             Default::default(),
@@ -2552,7 +2555,8 @@ async fn security_hardening_policy_guards_e2e() {
         let fail_admin = signup(&fail_app, "fail-existing@example.test", "FailOrg").await;
         make_operator(&fail_app, &fail_admin).await;
         let fail_uid = Uuid::parse_str(&fail_admin.user_id).unwrap();
-        db.storage()
+        fail_db
+            .storage()
             .oidc
             .set_email_verified(fail_uid, true)
             .await
@@ -2604,6 +2608,53 @@ async fn security_hardening_policy_guards_e2e() {
         assert_eq!(responses[0].1["step"], "otp_verify");
         assert_eq!(responses[1].1["step"], "otp_verify");
         assert_eq!(responses[0].1["channel"], responses[1].1["channel"]);
+
+        // Failing gateway must also return identical 200 OK for free vs already-claimed
+        // phone numbers on `/auth/profile/phone/send-code`.
+        let claimed_phone = "+5511900001111";
+        let free_phone = "+5511900002222";
+        let other = signup(&fail_app, "fail-other@example.test", "FailOrg2").await;
+        let claim = send(
+            fail_admin
+                .api
+                .put(fail_app.url(&format!("/admin/users/{}/profile", other.user_id)))
+                .json(&json!({ "phoneNumber": claimed_phone, "phoneNumberVerified": true })),
+        )
+        .await;
+        assert_eq!(claim.status, 200, "{}", claim.text);
+
+        let r_claimed = send(
+            fail_admin
+                .api
+                .post(fail_app.url("/auth/profile/phone/send-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({
+                    "channel": "telegram",
+                    "phoneNumber": claimed_phone,
+                    "currentPassword": PASSWORD
+                })),
+        )
+        .await;
+        let r_free = send(
+            fail_admin
+                .api
+                .post(fail_app.url("/auth/profile/phone/send-code"))
+                .header("sec-fetch-site", "same-origin")
+                .json(&json!({
+                    "channel": "telegram",
+                    "phoneNumber": free_phone,
+                    "currentPassword": PASSWORD
+                })),
+        )
+        .await;
+        assert_eq!(r_claimed.status, 200, "{}", r_claimed.text);
+        assert_eq!(r_free.status, 200, "{}", r_free.text);
+        assert_eq!(r_claimed.body["channel"], "telegram");
+        assert_eq!(r_free.body["channel"], "telegram");
+        assert!(r_claimed.body["verificationToken"].is_string());
+        assert!(r_free.body["verificationToken"].is_string());
+
+        fail_db.cleanup().await;
     }
 
     db.cleanup().await;
