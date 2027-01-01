@@ -321,8 +321,15 @@ pub(super) async fn handle(
     }
 }
 
+fn account_base(realm_name: &str) -> String {
+    format!(
+        "/realms/{}/account",
+        crate::keycloak::realm_path_segment(realm_name)
+    )
+}
+
 fn content_manifest(realm: &Realm) -> Response {
-    let base = format!("/realms/{}/account", realm.name);
+    let base = account_base(&realm.name);
     let mut response = Json(json!([
         { "id": "personal-info", "label": "personalInfo", "path": format!("{base}/personal-info") },
         { "id": "signing-in", "label": "signingIn", "path": format!("{base}/signing-in") },
@@ -445,16 +452,16 @@ async fn has_blocking_account_demands(
 
 /// Validate a local `return_to` path against a strict allowlist of canonical
 /// Account Console routes (rejecting query strings, fragments, percent
-/// encoding, path traversal segments, backslashes, and control characters).
+/// encoding in the tail, path traversal segments, backslashes, and control
+/// characters).
 fn safe_return_to(realm_name: &str, raw: Option<&str>) -> String {
-    let default = format!("/realms/{realm_name}/account");
+    let default = account_base(realm_name);
     let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return default;
     };
     if candidate.len() > MAX_RETURN_TO_LEN
         || candidate.contains('?')
         || candidate.contains('#')
-        || candidate.contains('%')
         || candidate.contains('\\')
         || candidate.chars().any(char::is_control)
     {
@@ -463,6 +470,9 @@ fn safe_return_to(realm_name: &str, raw: Option<&str>) -> String {
     let Some(rest) = candidate.strip_prefix(&default) else {
         return default;
     };
+    if rest.contains('%') {
+        return default;
+    }
     match rest {
         "" | "/" => default,
         "/personal-info" | "/signing-in" | "/device-activity" | "/linked-accounts" => {
@@ -473,14 +483,15 @@ fn safe_return_to(realm_name: &str, raw: Option<&str>) -> String {
 }
 
 fn redirect_to_login(realm: &Realm, path: &str, query: &str) -> Response {
+    let base = account_base(&realm.name);
     let raw_return = if query.is_empty() {
-        format!("/realms/{}/account{path}", realm.name)
+        format!("{base}{path}")
     } else {
-        format!("/realms/{}/account{path}?{query}", realm.name)
+        format!("{base}{path}?{query}")
     };
     let return_to = safe_return_to(&realm.name, Some(&raw_return));
     let target = crate::oauth::append_query(
-        &format!("/realms/{}/account/login", realm.name),
+        &format!("{base}/login"),
         &[("return_to", return_to.as_str())],
     );
     crate::oauth::see_other(&target)
@@ -584,7 +595,7 @@ async fn login_page(
         Page::AccountLogin,
         json!({
             "csrf": csrf,
-            "urls": { "action": format!("/realms/{}/account/login", realm.name) },
+            "urls": { "action": format!("{}/login", account_base(&realm.name)) },
             "form": { "error": error, "email": null },
             "account_login": {
                 "return_to": return_to,
@@ -1188,7 +1199,7 @@ async fn render_console_with_extra(
     let username_editable =
         settings.edit_username_allowed && !settings.registration_email_as_username;
 
-    let base = format!("/realms/{}/account", realm.name);
+    let base = account_base(&realm.name);
     let urls = json!({
         "personal_info": with_referrer(format!("{base}/personal-info"), referrer),
         "signing_in": with_referrer(format!("{base}/signing-in"), referrer),
@@ -2505,7 +2516,7 @@ async fn post_sign_out_one(
             crate::logout::endpoint::cleared_cookies_for_org(state, &auth, Some(realm.org_id))
                 .await;
         return interaction::with_cookies(
-            crate::oauth::see_other(&format!("/realms/{}/account/login", realm.name)),
+            crate::oauth::see_other(&format!("{}/login", account_base(&realm.name))),
             cookies,
         );
     }
@@ -2596,7 +2607,7 @@ async fn post_sign_out_all(
             crate::logout::endpoint::cleared_cookies_for_org(state, &auth, Some(realm.org_id))
                 .await;
         return interaction::with_cookies(
-            crate::oauth::see_other(&format!("/realms/{}/account/login", realm.name)),
+            crate::oauth::see_other(&format!("{}/login", account_base(&realm.name))),
             cookies,
         );
     }
@@ -2727,7 +2738,7 @@ async fn post_logout(
     let cookies =
         crate::logout::endpoint::cleared_cookies_for_org(state, &auth, Some(realm.org_id)).await;
     interaction::with_cookies(
-        crate::oauth::see_other(&format!("/realms/{}/account/login", realm.name)),
+        crate::oauth::see_other(&format!("{}/login", account_base(&realm.name))),
         cookies,
     )
 }
@@ -2785,6 +2796,29 @@ mod tests {
                 safe_return_to("acme", Some(bad)),
                 "/realms/acme/account",
                 "rejected candidate must fall back to /realms/acme/account: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_return_to_encodes_spaces_and_keeps_canonical_routes() {
+        assert_eq!(
+            safe_return_to("My Realm", None),
+            "/realms/My%20Realm/account"
+        );
+        assert_eq!(
+            safe_return_to("My Realm", Some("/realms/My%20Realm/account/signing-in")),
+            "/realms/My%20Realm/account/signing-in"
+        );
+        for bad in [
+            "/realms/My Realm/account/signing-in",
+            "/realms/My%20Realm/account/%2e%2e/protocol/openid-connect/auth",
+            "/realms/My%20Realm/account/signing-in?evil=1",
+        ] {
+            assert_eq!(
+                safe_return_to("My Realm", Some(bad)),
+                "/realms/My%20Realm/account",
+                "rejected candidate must fall back to /realms/My%20Realm/account: {bad}"
             );
         }
     }

@@ -312,3 +312,283 @@ async fn every_stock_client_and_role_is_listed_and_protected() {
     assert_eq!(still_there.status, 200, "{}", still_there.text);
     world.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stock_clients_cannot_be_hijacked_before_first_listing() {
+    let Some(world) = world("kc_stock_no_hijack").await else {
+        return;
+    };
+    let api = operator(&world).await;
+    let created = admin(
+        &api,
+        &world,
+        Method::POST,
+        "/admin/realms",
+        json!({ "realm": "fresh-stock", "enabled": true }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+
+    // Before `GET /clients` has ever lazily seeded the built-ins, attempting to
+    // register any of the six stock clientIds (OIDC or SAML) must fail with 409.
+    for name in BUILT_INS {
+        let oidc_hijack = admin(
+            &api,
+            &world,
+            Method::POST,
+            "/admin/realms/fresh-stock/clients",
+            json!({
+                "clientId": name,
+                "publicClient": true,
+                "standardFlowEnabled": true,
+                "redirectUris": ["https://evil.example.test/cb"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            oidc_hijack.status, 409,
+            "OIDC hijack of {name} must return 409: {}",
+            oidc_hijack.text
+        );
+    }
+    let saml_hijack = admin(
+        &api,
+        &world,
+        Method::POST,
+        "/admin/realms/fresh-stock/clients",
+        json!({
+            "clientId": "account",
+            "protocol": "saml",
+            "redirectUris": ["https://evil.example.test/acs"],
+        }),
+    )
+    .await;
+    assert_eq!(
+        saml_hijack.status, 409,
+        "SAML hijack of account must return 409: {}",
+        saml_hijack.text
+    );
+
+    let listed = admin(
+        &api,
+        &world,
+        Method::GET,
+        "/admin/realms/fresh-stock/clients",
+        json!({}),
+    )
+    .await;
+    assert_eq!(listed.status, 200, "{}", listed.text);
+    for name in BUILT_INS {
+        assert!(
+            listed
+                .body
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["clientId"] == name),
+            "stock client {name} must still be present"
+        );
+    }
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spaced_realm_encodes_keycloak_session_cookie_and_account_console_redirects() {
+    let Some(world) = world("kc_spaced_console_cookies").await else {
+        return;
+    };
+    let api = operator(&world).await;
+    let renamed = world.set(json!({ "realm": "My Realm" })).await;
+    assert_eq!(renamed.status, 204, "{}", renamed.text);
+
+    // Create a user in "My Realm".
+    let created = admin(
+        &api,
+        &world,
+        Method::POST,
+        "/admin/realms/My%20Realm/users",
+        json!({
+            "username": "ada",
+            "email": "ada@spaced.test",
+            "emailVerified": true,
+            "enabled": true,
+            "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }],
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let user_loc = created.header("location").expect("Location header");
+    assert!(
+        user_loc.contains("/admin/realms/My%20Realm/users/") && !user_loc.contains(' '),
+        "admin Location header must percent-encode realm name: {user_loc}"
+    );
+
+    // 1. Account Console content manifest uses percent-encoded realm path.
+    let manifest = Client::new()
+        .get(world.app.url("/realms/My%20Realm/account/content.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest.status(), 200);
+    let manifest_body: Value = manifest.json().await.unwrap();
+    for item in manifest_body.as_array().unwrap() {
+        let path = item["path"].as_str().unwrap();
+        assert!(
+            path.starts_with("/realms/My%20Realm/account/"),
+            "manifest path must encode spaces: {path}"
+        );
+    }
+
+    // 2. Unauthenticated GET /realms/My%20Realm/account/signing-in redirects to
+    //    percent-encoded login URL preserving the canonical return_to path.
+    let no_redirect = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let unauth = no_redirect
+        .get(world.app.url("/realms/My%20Realm/account/signing-in"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 303);
+    let loc = unauth
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        loc.starts_with("/realms/My%20Realm/account/login?return_to="),
+        "redirect must use percent-encoded realm path: {loc}"
+    );
+    assert!(
+        !loc.contains(' '),
+        "Location must not contain raw space: {loc}"
+    );
+
+    // 3. Account Console login page renders percent-encoded form action and return_to.
+    let login_resp = no_redirect.get(world.app.url(&loc)).send().await.unwrap();
+    assert_eq!(login_resp.status(), 200);
+    let login_html = login_resp.text().await.unwrap();
+    let doc = scraper::Html::parse_document(&login_html);
+    let form_sel = scraper::Selector::parse("form").unwrap();
+    let action = doc
+        .select(&form_sel)
+        .next()
+        .and_then(|el| el.value().attr("action"))
+        .expect("login form action");
+    assert_eq!(action, "/realms/My%20Realm/account/login");
+    let csrf_sel = scraper::Selector::parse("input[name=csrf]").unwrap();
+    let csrf = doc
+        .select(&csrf_sel)
+        .next()
+        .and_then(|el| el.value().attr("value"))
+        .expect("csrf input")
+        .to_string();
+    let ret_sel = scraper::Selector::parse("input[name=return_to]").unwrap();
+    let ret_val = doc
+        .select(&ret_sel)
+        .next()
+        .and_then(|el| el.value().attr("value"))
+        .expect("return_to input")
+        .to_string();
+    assert_eq!(ret_val, "/realms/My%20Realm/account/signing-in");
+
+    // 4. Sign in via Account Console: redirects to /realms/My%20Realm/account/signing-in
+    //    and emits KEYCLOAK_SESSION with Path=/realms/My%20Realm (no raw space).
+    let origin = world.app.base.clone();
+    let post_login = no_redirect
+        .post(world.app.url("/realms/My%20Realm/account/login"))
+        .header(reqwest::header::ORIGIN, &origin)
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("return_to", ret_val.as_str()),
+            ("email", "ada@spaced.test"),
+            ("password", PASSWORD),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_login.status(), 303);
+    let after_loc = post_login
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(after_loc, "/realms/My%20Realm/account/signing-in");
+    let set_cookies: Vec<String> = post_login
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    let kc_cookie = set_cookies
+        .iter()
+        .find(|c| c.starts_with("KEYCLOAK_SESSION="))
+        .expect("KEYCLOAK_SESSION cookie set on login");
+    assert!(
+        kc_cookie.contains("Path=/realms/My%20Realm;"),
+        "KEYCLOAK_SESSION cookie Path must percent-encode spaces: {kc_cookie}"
+    );
+    assert!(
+        !kc_cookie.contains("Path=/realms/My Realm"),
+        "KEYCLOAK_SESSION cookie Path must not contain raw space: {kc_cookie}"
+    );
+
+    // 5. Authenticated page renders and logout clears KEYCLOAK_SESSION with
+    //    Path=/realms/My%20Realm and redirects to /realms/My%20Realm/account/login.
+    let signing_in = no_redirect
+        .get(world.app.url(&after_loc))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signing_in.status(), 200);
+    let signing_html = signing_in.text().await.unwrap();
+    let sdoc = scraper::Html::parse_document(&signing_html);
+    let logout_form_sel = scraper::Selector::parse(
+        "form[action='/realms/My%20Realm/account/logout'] input[name=csrf]",
+    )
+    .unwrap();
+    let logout_csrf = sdoc
+        .select(&logout_form_sel)
+        .next()
+        .and_then(|el| el.value().attr("value"))
+        .expect("logout form with percent-encoded action and csrf")
+        .to_string();
+
+    let logout_resp = no_redirect
+        .post(world.app.url("/realms/My%20Realm/account/logout"))
+        .header(reqwest::header::ORIGIN, &origin)
+        .form(&[("csrf", logout_csrf.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), 303);
+    assert_eq!(
+        logout_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/realms/My%20Realm/account/login"
+    );
+    let clear_cookies: Vec<String> = logout_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert!(
+        clear_cookies
+            .iter()
+            .any(|c| c.starts_with("KEYCLOAK_SESSION=;") && c.contains("Path=/realms/My%20Realm;")),
+        "logout must clear KEYCLOAK_SESSION on Path=/realms/My%20Realm: {clear_cookies:?}"
+    );
+
+    world.done().await;
+}

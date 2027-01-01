@@ -97,7 +97,8 @@ async fn seed_stock_client(state: &HekatekeyState, org_id: Uuid, name: &str) -> 
             })
             .await;
         if let Err(e) = made {
-            if state.oauth.store.get(&client_id).await?.is_none() {
+            let raced = state.oauth.store.get(&client_id).await?;
+            if raced.is_none_or(|c| c.org_id != Some(org_id)) {
                 return Err(db("creating a built-in client")(e));
             }
         }
@@ -611,6 +612,9 @@ async fn make(
         ));
     }
     let exists = || KcError::conflict(format!("Client {keycloak_id} already exists"));
+    if BUILT_IN_CLIENTS.contains(&keycloak_id.as_str()) {
+        return Err(exists());
+    }
     let client_id = hekatekey_client_id(&realm.name, &keycloak_id);
     if state
         .keycloak()

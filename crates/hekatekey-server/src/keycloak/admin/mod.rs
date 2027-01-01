@@ -1387,17 +1387,21 @@ impl Admin {
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
-/// Percent-encode the realm segment of an Admin API path.
+/// Percent-encode the realm segment of an Admin API or realm path.
 fn canonical_realm_path(path: &str) -> String {
-    let Some(rest) = path.strip_prefix("/admin/realms/") else {
+    let (prefix, rest) = if let Some(rest) = path.strip_prefix("/admin/realms/") {
+        ("/admin/realms/", rest)
+    } else if let Some(rest) = path.strip_prefix("/realms/") {
+        ("/realms/", rest)
+    } else {
         return path.to_string();
     };
     let (realm, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let realm = crate::keycloak::realm_path_segment(realm);
     if tail.is_empty() {
-        format!("/admin/realms/{realm}")
+        format!("{prefix}{realm}")
     } else {
-        format!("/admin/realms/{realm}/{tail}")
+        format!("{prefix}{realm}/{tail}")
     }
 }
 
