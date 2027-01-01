@@ -1668,6 +1668,12 @@ pub async fn leave_organization(
     client: ClientContext,
     user: CurrentUser,
 ) -> Result<Response, ApiError> {
+    if super::federated::is_impersonated_session(&state, user.session_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot leave an organization",
+        ));
+    }
     if user.role == Role::Owner {
         super::federated::require_direct_sign_in(&state, &user).await?;
     }

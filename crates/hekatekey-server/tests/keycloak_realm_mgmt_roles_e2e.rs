@@ -1580,4 +1580,88 @@ async fn impersonated_session_cannot_mutate_account_console_account_api_or_reque
     // Verify Carol's profile was never modified.
     let user_after = acme.get(&format!("/users/{member_id}")).await;
     assert_eq!(user_after.body["firstName"], json!("Carol"));
+
+    // 4. Impersonated session MUST NOT leave the organization or revoke Carol's other
+    //    real sessions, while self-logout of the impersonated session itself succeeds.
+    let real_login = send(
+        Client::new()
+            .post(app.url("/auth/login"))
+            .json(&json!({ "email": "carol@acme.test", "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(real_login.status, 200, "{}", real_login.text);
+    let real_cookie = real_login
+        .headers
+        .get(SET_COOKIE)
+        .expect("real session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // POST /organizations/current/leave -> 403 Forbidden.
+    let leave_attempt = send(
+        Client::new()
+            .post(app.url("/organizations/current/leave"))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, app.url("")),
+    )
+    .await;
+    assert_eq!(leave_attempt.status, 403, "{}", leave_attempt.text);
+
+    // List sessions from imp session: identify Carol's other (real) session and self (imp) session.
+    let sess_list = send(
+        Client::new()
+            .get(app.url("/auth/sessions"))
+            .header(COOKIE, &cookie),
+    )
+    .await;
+    assert_eq!(sess_list.status, 200, "{}", sess_list.text);
+    let sessions = sess_list.body.as_array().unwrap();
+    let other_ref = sessions
+        .iter()
+        .find(|s| s["current"] == json!(false))
+        .expect("Carol's real session listed")["sessionRef"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let self_ref = sessions
+        .iter()
+        .find(|s| s["current"] == json!(true))
+        .expect("impersonated session listed")["sessionRef"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Revoking Carol's real session from the impersonated session -> 403 Forbidden.
+    let revoke_other = send(
+        Client::new()
+            .delete(app.url(&format!("/auth/sessions/{other_ref}")))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, app.url("")),
+    )
+    .await;
+    assert_eq!(revoke_other.status, 403, "{}", revoke_other.text);
+
+    // Self-logout of the impersonated session -> 204 No Content.
+    let revoke_self = send(
+        Client::new()
+            .delete(app.url(&format!("/auth/sessions/{self_ref}")))
+            .header(COOKIE, &cookie)
+            .header(ORIGIN, app.url("")),
+    )
+    .await;
+    assert_eq!(revoke_self.status, 204, "{}", revoke_self.text);
+
+    // Carol's real session and org membership remain completely intact.
+    let real_me = send(
+        Client::new()
+            .get(app.url("/auth/me"))
+            .header(COOKIE, &real_cookie),
+    )
+    .await;
+    assert_eq!(real_me.status, 200, "{}", real_me.text);
+    assert_eq!(real_me.body["user"]["userId"], json!(member_id));
 }

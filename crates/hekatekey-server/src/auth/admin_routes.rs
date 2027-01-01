@@ -410,6 +410,14 @@ pub async fn revoke_my_session(
     let auth = &state;
     let sessions = own_sessions(&state, &user).await?;
     let session = find_by_ref(&sessions, wanted).ok_or_else(|| not_found("session"))?;
+    if session.session_id != user.session_id
+        && crate::auth::federated::is_impersonated_session(auth, user.session_id).await?
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "an impersonated session cannot revoke other sessions",
+        ));
+    }
     auth.sessions
         .revoke_session(session.session_id)
         .await
