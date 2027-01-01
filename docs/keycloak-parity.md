@@ -26,13 +26,13 @@ working client flow cannot hide a missing server or embedded-console feature.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 103 | 25 | 48 | 46 | 0 | 27 | 67 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 104 | 25 | 47 | 46 | 0 | 26 | 67 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 77 | 13 | 86 | 46 | 0 | 71 | 61 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 57 | 20 | 44 | 56 | 0 | 70 | 30 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 49 | 21 | 57 | 57 | 0 | 44 | 70 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 38 | 13 | 28 | 44 | 0 | 40 | 32 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 39 | 13 | 28 | 43 | 0 | 39 | 32 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 17 | 38 | 69 | 67 | 0 | 81 | 55 |
-| **Total** | 1119 | 341 | 130 | 332 | 316 | 0 | 333 | 315 |
+| **Total** | 1119 | 343 | 130 | 331 | 315 | 0 | 331 | 315 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,

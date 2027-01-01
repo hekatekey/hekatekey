@@ -1233,11 +1233,11 @@ fn render_js(ds: &Dataset) -> String {
         var a = params.get('area');
         if (a === 'all-core' || a === 'all' || AREA_BY_ID[a]) state.area = a;
         var s = params.get('status');
-        if (s && /^(all|implemented|different|partial|missing|open)$/.test(s)) state.status = s;
+        if (s && /^(all|implemented|different|partial|missing|open)$/i.test(s)) state.status = s.toLowerCase();
         var p = params.get('pri');
-        if (p && /^(all|P0|P1|P2)$/i.test(p)) state.pri = p === 'all' ? 'all' : p.toUpperCase();
+        if (p && /^(all|P0|P1|P2)$/i.test(p)) state.pri = p.toLowerCase() === 'all' ? 'all' : p.toUpperCase();
         var ef = params.get('effort');
-        if (ef && /^(all|S|M|L|XL)$/i.test(ef)) state.effort = ef === 'all' ? 'all' : ef.toUpperCase();
+        if (ef && /^(all|S|M|L|XL)$/i.test(ef)) state.effort = ef.toLowerCase() === 'all' ? 'all' : ef.toUpperCase();
         var q = params.get('q');
         if (q) state.q = q;
       } catch (_) {}
@@ -1689,19 +1689,25 @@ fn render_js(ds: &Dataset) -> String {
       var copyTimer = null;
       copyLinkBtn.addEventListener('click', function () {
         var fullUrl = global.location.origin + buildUrl();
-        function showCopied() {
-          copyLinkBtn.classList.add('is-copied');
-          if (copyLinkLabel) copyLinkLabel.textContent = 'Copied';
+        function showCopyState(ok) {
+          copyLinkBtn.classList.toggle('is-copied', ok);
+          copyLinkBtn.classList.toggle('is-copy-err', !ok);
+          if (copyLinkLabel) copyLinkLabel.textContent = ok ? 'Copied' : 'Copy failed';
           if (copyTimer) clearTimeout(copyTimer);
           copyTimer = setTimeout(function () {
             copyLinkBtn.classList.remove('is-copied');
+            copyLinkBtn.classList.remove('is-copy-err');
             if (copyLinkLabel) copyLinkLabel.textContent = 'Copy link';
           }, 1800);
         }
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(fullUrl).then(showCopied).catch(showCopied);
+          navigator.clipboard.writeText(fullUrl).then(function () {
+            showCopyState(true);
+          }).catch(function () {
+            showCopyState(false);
+          });
         } else {
-          showCopied();
+          showCopyState(false);
         }
       });
     }
@@ -2017,6 +2023,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .btn-primary {{ background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }}
 .btn-primary:hover {{ background: color-mix(in srgb, var(--ty-brand) 88%, #000); border-color: var(--ty-brand); color: var(--ty-on-brand); }}
 .btn.is-copied {{ border-color: var(--ty-ok); color: var(--ty-ok); background: var(--ty-ok-soft); }}
+.btn.is-copy-err {{ border-color: var(--ty-err); color: var(--ty-err); background: var(--ty-err-soft); }}
 .mobile-menu-btn {{ display: none; width: 36px; height: 36px; padding: 0; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); align-items: center; justify-content: center; cursor: pointer; }}
 .mobile-drawer {{ border-top: 1px solid var(--ty-line); background: var(--ty-surface); padding: 12px 16px 16px; }}
 .mobile-drawer[hidden] {{ display: none; }}
@@ -2694,12 +2701,12 @@ mod tests {
         let ds = build_dataset(&root).expect("build_dataset must succeed");
         assert_eq!(ds.domain_count, 10);
         assert_eq!(ds.core_totals.rows, 1119);
-        assert_eq!(ds.core_totals.implemented, 341);
+        assert_eq!(ds.core_totals.implemented, 343);
         assert_eq!(ds.core_totals.different, 130);
-        assert_eq!(ds.core_totals.partial, 332);
-        assert_eq!(ds.core_totals.missing, 316);
+        assert_eq!(ds.core_totals.partial, 331);
+        assert_eq!(ds.core_totals.missing, 315);
         assert_eq!(ds.core_totals.p0, 0);
-        assert_eq!(ds.core_totals.p1, 333);
+        assert_eq!(ds.core_totals.p1, 331);
         assert_eq!(ds.core_totals.p2, 315);
 
         let by_id: HashMap<&str, &AreaMeta> = ds.areas.iter().map(|a| (a.id.as_str(), a)).collect();
