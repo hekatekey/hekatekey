@@ -309,9 +309,9 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
     <section class="doc-section" id="install">
       <div class="doc-kicker" data-doc-s="install_k">Getting Started</div>
       <h2><span data-doc-s="install_h">Installation &amp; Prebuilt Binaries</span> <a class="anchor-link" href="#install">#</a></h2>
-      <p data-doc-html="install_p">Install directly from <code>crates.io</code>, deploy native ARM64 <code>hekatekey-lambda</code> on AWS Lambda Function URLs (<code>deploy/aws-lambda/</code>), or download verified archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64 with glibc 2.34+, macOS arm64/x86_64, Windows x86_64).</p>
-      <pre data-code-lang="bash"><code># Install from crates.io (installs the `hekatekey` binary)
-cargo install hekatekey
+      <p data-doc-html="install_p">Pull the container image from <code>ghcr.io</code>, deploy native ARM64 <code>hekatekey-lambda</code> on AWS Lambda Function URLs (<code>deploy/aws-lambda/</code>), or download verified archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64 with glibc 2.34+, macOS arm64/x86_64, Windows x86_64).</p>
+      <pre data-code-lang="bash"><code># Build v0.8.0 from source (installs the `hekatekey` binary)
+cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.8.0 hekatekey
 
 # Pull the multi-arch container image from GHCR
 docker pull ghcr.io/hekatekey/hekatekey:0.8.0

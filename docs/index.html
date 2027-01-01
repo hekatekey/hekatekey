@@ -30,7 +30,7 @@
   "softwareVersion": "0.8.0",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://hekatekey.dev/",
-  "downloadUrl": "https://crates.io/crates/hekatekey",
+  "downloadUrl": "https://github.com/hekatekey/hekatekey/releases/tag/v0.8.0",
   "codeRepository": "https://github.com/hekatekey/hekatekey",
   "description": "Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and Keycloak-compatible regulated APIs in one pure-rustls Apache-2.0 Rust binary over PostgreSQL, MongoDB, DynamoDB (including native AWS Lambda Web Functions), or Firestore Native — with 41-locale hosted UI, Account Console, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), 882 OIDF conformance runs with 0 failures, and NIST FIPS 203/204 post-quantum cryptography.",
   "author": {
@@ -230,7 +230,8 @@ h1, h2, .brand { font-family: var(--ty-font-display); }
   border-radius: var(--ty-radius); border: 1px solid var(--ty-line); background: var(--ty-surface);
   font-family: var(--ty-font-mono); font-size: 13px; color: var(--ty-ink);
 }
-.install-bar > span { white-space: nowrap; min-width: 0; }
+.install-bar > span { white-space: nowrap; min-width: 0; overflow-x: auto; }
+.install-bar .copy-btn { flex: none; }
 .copy-btn {
   padding: 4px 10px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised);
   color: var(--ty-ink); font-family: var(--ty-font-sans); font-size: 12px; font-weight: 600; transition: all 0.15s ease;
@@ -812,8 +813,8 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
           <a class="btn-secondary" href="docs.html#sender-constrained" data-i18n="hero.ctaSecondary">Read Agent Auth Docs</a>
         </div>
         <div class="install-bar">
-          <span><span class="tok-prompt">$ </span><span class="tok-kw">cargo</span> install <span class="tok-str">hekatekey</span></span>
-          <button type="button" class="copy-btn" data-copy="cargo install hekatekey" data-i18n="ui.copy">Copy</button>
+          <span><span class="tok-prompt">$ </span><span class="tok-kw">docker</span> pull <span class="tok-str">ghcr.io/hekatekey/hekatekey:0.8.0</span></span>
+          <button type="button" class="copy-btn" data-copy="docker pull ghcr.io/hekatekey/hekatekey:0.8.0" data-i18n="ui.copy">Copy</button>
         </div>
       </div>
 
@@ -1920,7 +1921,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <div id="enterprise">
         <span class="eyebrow" data-i18n="qs.toolsEyebrow">Open-source &amp; Enterprise</span>
         <h2 style="margin:0 0 14px;font-size:clamp(24px,2.6vw,32px);color:var(--ty-ink);letter-spacing:-0.02em;" data-i18n="qs.docsTitle">Self-host free forever, or partner with us for scale.</h2>
-        <p style="margin:0 0 18px;color:var(--ty-ink-2);" data-i18n="qs.docsSub">Full Apache-2.0 engine on crates.io and GHCR, backed by enterprise design-partner support for regulated AI deployments.</p>
+        <p style="margin:0 0 18px;color:var(--ty-ink-2);" data-i18n="qs.docsSub">Full Apache-2.0 engine on GitHub and GHCR, backed by enterprise design-partner support for regulated AI deployments.</p>
 
         <div class="gtm-grid">
           <div class="gtm-card">
@@ -2022,7 +2023,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     mcp: '# Built-in HekateKey MCP Server (`hekatekey mcp`) — 47 stdio JSON-RPC 2.0 tools for realms,\n# users, clients, UMA 2.0, IdPs/SAML, auth flows, PQC settings, and audit events\nhekatekey mcp \\\n  --url https://auth.acme.com \\\n  --token "$HEKATEKEY_TOKEN" \\\n  --read-only\n\n# Or configure stdio MCP in your MCP client (Bearer token or OAuth2 client_credentials):\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "hekatekey",\n#       "args": ["mcp", "--url", "https://auth.acme.com"],\n#       "env": { "HEKATEKEY_TOKEN": "..." }\n#     }\n#   }\n# }',
     ts: '// Any language: ask the server about the token (RFC 7662)\nconst answer = await fetch("https://auth.acme.com/oauth/introspect", {\n  method: "POST",\n  headers: { Authorization: "Basic " + btoa(`${clientId}:${clientSecret}`) },\n  body: new URLSearchParams({ token }),\n});\nconst auth = await answer.json();\nif (!auth.active || !auth.scope.split(" ").includes("invoices:read")) {\n  throw new Error("forbidden");\n}\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.act);',
     axum: '// Cargo.toml: hekatekey-resource = "0.7" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
-    deploy: '# Run locally in 60 seconds (PostgreSQL, MongoDB, DynamoDB, or Firestore Native)\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init\nhekatekey serve --bind 127.0.0.1:8080\n\n# Deploy scale-to-zero ARM64 AWS Lambda Function URL + DynamoDB\n./deploy/aws-lambda/build-arm64.sh\nsam deploy --template-file deploy/aws-lambda/template.yaml --guided\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.8.0\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
+    deploy: '# Run locally in 60 seconds (PostgreSQL, MongoDB, DynamoDB, or Firestore Native)\ncargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.8.0 hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init\nhekatekey serve --bind 127.0.0.1:8080\n\n# Deploy scale-to-zero ARM64 AWS Lambda Function URL + DynamoDB\n./deploy/aws-lambda/build-arm64.sh\nsam deploy --template-file deploy/aws-lambda/template.yaml --guided\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.8.0\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
     kms: '# hekatekey.toml — PostgreSQL, MongoDB, DynamoDB, or Firestore Native + Hexagonal OTP\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n# Or: "firestore://my-gcp-project/(default)?firestoreAuth=metadata"\n\n[otp]\nemail_enabled = true\n[otp.whatsapp]\nphone_number_id = "123456789012345"\naccess_token_file = "/run/secrets/wa-token"\ntemplate_name = "hekatekey_auth_code"\n[otp.telegram]\nmode = "gateway"\ntoken_file = "/run/secrets/telegram-token"\n\n# Unseal with Argon2id + optional FIPS 203 hybrid ML-KEM-768 seed & --tls-pqc-only:\n# hekatekey serve --bind 0.0.0.0:8080 --unseal-passphrase-file /run/secrets/unseal --unseal-ml-kem-seed-file /run/secrets/ml-kem'
   };
   var CLI_LANG = { agent: 'bash', mcp: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };

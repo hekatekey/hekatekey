@@ -14,7 +14,7 @@
 - Live WebCrypto Verifier: https://hekatekey.dev/token-check.html
 - OpenAPI 3.1: https://hekatekey.dev/openapi.json
 - Repository: https://github.com/hekatekey/hekatekey
-- Crates.io: https://crates.io/crates/hekatekey
+- Crates.io: https://crates.io/crates/hekatekey (still at 0.2.1; use the release, the container image or the v0.8.0 tag)
 - Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.8.0`
 
 ## AI Agent Authentication, Governance & MCP (First-Class Principals)
