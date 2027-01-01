@@ -229,9 +229,14 @@ mod tests {
             &ec_key,
             json!({"iss": "https://vendor.example", "iat": Utc::now().timestamp(), "client_name": "EC App"}),
         );
-        assert!(
-            verify_statement_with_pqc(&ec_raw, &[ec_trust.clone()], Utc::now(), 30, false).is_ok()
-        );
+        assert!(verify_statement_with_pqc(
+            &ec_raw,
+            std::slice::from_ref(&ec_trust),
+            Utc::now(),
+            30,
+            false
+        )
+        .is_ok());
         assert_eq!(
             verify_statement_with_pqc(&ec_raw, &[ec_trust], Utc::now(), 30, true)
                 .unwrap_err()

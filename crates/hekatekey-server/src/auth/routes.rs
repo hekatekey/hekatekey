@@ -981,9 +981,7 @@ pub async fn login(
         crate::keycloak::admin::authentication_flows::browser_login_methods(auth, chosen).await?;
     if !methods.password_enabled {
         auth.metrics.record_auth_failure("login_failed");
-        return Err(forbidden(
-            "password sign-in is disabled for this organization; sign in with a passkey",
-        ));
+        return Err(login_hardening::wrong_credentials());
     }
     // The password may have been replaced while it was being checked.
     let settled = evidence::settle(auth, &client, user.user_id, chosen, before, began_at);

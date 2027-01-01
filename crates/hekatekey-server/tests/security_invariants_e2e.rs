@@ -1107,9 +1107,11 @@ async fn auth_login_enforces_mandatory_passkey_browser_flow() {
         204
     );
 
-    // Direct POST /auth/login with email + password MUST be rejected with 403.
+    // Direct POST /auth/login with email + password MUST be rejected with the
+    // exact same 401 response for right and wrong passwords (no password oracle)
+    // and issue no session cookie.
     let http = reqwest::Client::new();
-    let resp = send(
+    let right_pw = send(
         http.post(world.app.url("/auth/login"))
             .header("origin", &world.app.base)
             .json(&json!({
@@ -1118,10 +1120,28 @@ async fn auth_login_enforces_mandatory_passkey_browser_flow() {
             })),
     )
     .await;
+    let wrong_pw = send(
+        http.post(world.app.url("/auth/login"))
+            .header("origin", &world.app.base)
+            .json(&json!({
+                "email": "dave@example.com",
+                "password": "definitely-wrong-password",
+            })),
+    )
+    .await;
     assert_eq!(
-        resp.status, 403,
-        "POST /auth/login must refuse password sign-in when passkey-only flow is active: {}",
-        resp.text
+        right_pw.status, 401,
+        "POST /auth/login must return uniform 401 when passkey-only flow is active: {}",
+        right_pw.text
+    );
+    assert_eq!(wrong_pw.status, 401, "{}", wrong_pw.text);
+    assert_eq!(
+        right_pw.body, wrong_pw.body,
+        "right and wrong passwords must produce identical responses when password login is disabled"
+    );
+    assert!(
+        right_pw.header("set-cookie").is_none(),
+        "no session cookie may be issued when password login is disabled"
     );
 }
 
