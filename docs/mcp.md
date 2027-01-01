@@ -1,6 +1,6 @@
 # Hekatekey MCP Server (`hekatekey mcp`)
 
-Hekatekey ships an official **Model Context Protocol (MCP)** server built directly into the `hekatekey` binary (`hekatekey mcp`) and library crate (`hekatekey-mcp`). It speaks line-delimited **JSON-RPC 2.0 over `stdio`** (MCP `2025-11-25`, `2025-06-18`, and `2024-11-05`) and exposes **63 administrative, AI agent lifecycle, offline PQC/JWT inspection, federation, authentication flow, UMA 2.0, and audit tools**, plus MCP resources and prompts.
+Hekatekey ships an official **Model Context Protocol (MCP)** server built directly into the `hekatekey` binary (`hekatekey mcp`) and library crate (`hekatekey-mcp`). It speaks line-delimited **JSON-RPC 2.0 over `stdio`** (MCP `2025-11-25`, `2025-06-18`, and `2024-11-05`) and exposes **63 administrative, AI agent lifecycle, offline PQC/JWT inspection, federation, authentication flow, UMA 2.0, and audit tools (`v0.9.1+`)**, plus MCP resources and prompts.
 
 All diagnostic logs are written exclusively to `stderr`, keeping `stdout` strictly reserved for JSON-RPC 2.0 frames.
 
@@ -119,7 +119,7 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 
 ---
 
-## Tool Catalog (63 Tools)
+## Tool Catalog (63 Tools, `v0.9.1+`)
 
 ### 1. Health, Discovery, PQC & Global Settings
 

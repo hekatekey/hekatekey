@@ -75,11 +75,14 @@ fn find_private_jwk_member(value: &Value, depth: usize) -> Result<Option<&'stati
 }
 
 /// Recursively strip any key in [`PRIVATE_JWK_MEMBERS`] from a JSON value (used
-/// to sanitize `header.jwk` in `hekatekey_inspect_token`). Returns `true` if any
-/// private key material was removed.
+/// to sanitize token headers in `hekatekey_inspect_token`). Fails closed when
+/// nesting exceeds [`MAX_JWK_SCAN_DEPTH`] by replacing the deep subtree with
+/// `null`. Returns `true` if any private material or overly deep subtree was
+/// redacted.
 fn strip_private_jwk_members(value: &mut Value, depth: usize) -> bool {
     if depth > MAX_JWK_SCAN_DEPTH {
-        return false;
+        *value = Value::Null;
+        return true;
     }
     let mut stripped = false;
     match value {
@@ -323,7 +326,7 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
         });
     };
 
-    let mut header = decode_jwt_object(header_seg, "header")?;
+    let mut header_val = Value::Object(decode_jwt_object(header_seg, "header")?);
     let claims = decode_jwt_object(payload_seg, "payload")?;
     let sig_bytes = if sig_seg.is_empty() {
         0usize
@@ -333,13 +336,11 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
 
     let mut warnings: Vec<String> = Vec::new();
 
-    if let Some(jwk_val) = header.get_mut("jwk") {
-        if strip_private_jwk_members(jwk_val, 0) {
-            warnings.push(
-                "Token header `jwk` contained private key material which was redacted from output."
-                    .into(),
-            );
-        }
+    if strip_private_jwk_members(&mut header_val, 0) {
+        warnings.push(
+            "Token header contained private key material or overly deep nested data which was redacted from output."
+                .into(),
+        );
     }
 
     let (act_chain, act_truncated) = extract_act_chain(claims.get("act"));
@@ -353,7 +354,11 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
     let expired = exp.map(|e| now_seconds >= e);
     let nbf = claims.get("nbf").and_then(Value::as_i64);
 
-    let alg = header.get("alg").and_then(Value::as_str).unwrap_or("");
+    let alg = header_val
+        .as_object()
+        .and_then(|h| h.get("alg"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let is_pqc = is_pqc_mldsa_alg(alg);
 
     let cnf = claims.get("cnf").and_then(Value::as_object);
@@ -421,7 +426,7 @@ pub fn inspect_token(token: &str, now_seconds: i64) -> Result<Value, McpError> {
 
     let current_actor = act_chain.first().cloned().unwrap_or(Value::Null);
     Ok(json!({
-        "header": Value::Object(header),
+        "header": header_val,
         "subject_sub": claims.get("sub").cloned().unwrap_or(Value::Null),
         "issuer": claims.get("iss").cloned().unwrap_or(Value::Null),
         "audience": claims.get("aud").cloned().unwrap_or(Value::Null),
@@ -659,6 +664,52 @@ mod tests {
             warnings.iter().any(|w| w.contains("truncated")),
             "{warnings:?}"
         );
+
+        // Deeply nested (40-level) private key inside `header.jwk` must fail closed.
+        let mut deep_priv = json!({ "d": "DEEP_HEADER_PRIVATE_913" });
+        for _ in 0..40 {
+            deep_priv = json!([deep_priv]);
+        }
+        let deep_jwt = make_jwt(
+            json!({
+                "alg": "ES256",
+                "jwk": { "kty": "EC", "crv": "P-256", "x": "a", "y": "b", "nested": deep_priv }
+            }),
+            json!({ "sub": "u1", "exp": 2_000_000_000, "cnf": { "jkt": "ok" } }),
+            b"sig",
+        );
+        let deep_out = inspect_token(&deep_jwt, 1_900_000_000).unwrap();
+        let deep_str = deep_out.to_string();
+        assert!(
+            !deep_str.contains("DEEP_HEADER_PRIVATE_913"),
+            "deep private material leaked: {deep_str}"
+        );
+        assert!(deep_out["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("private key material")));
+
+        // Private key inside `header.jwks` (not just `header.jwk`) must also be redacted.
+        let jwks_hdr_jwt = make_jwt(
+            json!({
+                "alg": "ES256",
+                "jwks": { "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": "pub", "d": "HEADER_JWKS_PRIVATE_914" }] }
+            }),
+            json!({ "sub": "u1", "exp": 2_000_000_000, "cnf": { "jkt": "ok" } }),
+            b"sig",
+        );
+        let jwks_out = inspect_token(&jwks_hdr_jwt, 1_900_000_000).unwrap();
+        let jwks_str = jwks_out.to_string();
+        assert!(
+            !jwks_str.contains("HEADER_JWKS_PRIVATE_914"),
+            "header.jwks private material leaked: {jwks_str}"
+        );
+        assert!(jwks_out["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("private key material")));
     }
 
     #[test]
