@@ -13,6 +13,7 @@
 
 <p align="center">
   <a href="https://hekatekey.dev/"><img src="https://img.shields.io/badge/site-hekatekey.dev-1f3f8f?style=flat-square" alt="Website" /></a>
+  <a href="https://github.com/hekatekey/hekatekey/releases"><img src="https://img.shields.io/github/v/release/hekatekey/hekatekey?style=flat-square&color=1f3f8f" alt="GitHub Release" /></a>
   <a href="https://crates.io/crates/hekatekey"><img src="https://img.shields.io/crates/v/hekatekey?style=flat-square&color=d9a74e" alt="crates.io" /></a>
   <a href="https://github.com/hekatekey/hekatekey/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?style=flat-square" alt="Apache-2.0" /></a>
   <a href="https://github.com/hekatekey/hekatekey/tree/main/docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-882%20runs%20%C2%B7%200%20failed-155e38?style=flat-square" alt="OIDF Conformance" /></a>
@@ -41,7 +42,7 @@
   Authorization Services, complete `/authentication/flows/*` Admin API,
   realm-export import (`hekatekey import-keycloak`), and all Keycloak social
   presets plus **Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, and
-  Instagram**. Currently **26 Open P0** rows remaining across 1,119 tracked
+  Instagram**. Currently **0 Open P0** rows remaining across 1,119 tracked
   features — read the honest
   [parity matrix](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md)
   and
@@ -72,13 +73,17 @@
 
 ## Status
 
-HekateKey **`v0.8.0`** (pre-1.0) is tagged and published on
-[GitHub Releases](https://github.com/hekatekey/hekatekey/releases/tag/v0.8.0)
-and as the container image `ghcr.io/hekatekey/hekatekey:0.8.0`;
-[crates.io](https://crates.io/crates/hekatekey) still serves `0.2.1`.
-Version 0.8.0 adds Hexagonal OTP,
-`hekatekey mcp`, complete `realm-management` least-privilege roles, Keycloak
-passkey/security-key/recovery-code import, and Desktop Admin Console v2.
+HekateKey **`v0.9.0`** (pre-1.0) is distributed on
+[GitHub Releases](https://github.com/hekatekey/hekatekey/releases/tag/v0.9.0),
+as the container image `ghcr.io/hekatekey/hekatekey:0.9.0`, and on
+[crates.io](https://crates.io/crates/hekatekey).
+Version 0.9.0 reaches **0 Open P0** across all 10 Keycloak 26.8.4 parity
+domains, adding X.509 user and client authentication, `/default-groups` and
+full 4-backend realm import parity, `whoAmI` and expanded Node/Java Admin REST
+interop suites, SAML realm import and dynamic OIDC scopes, URL `clientId`
+support with atomic rename, `passwordPolicy` error keys and configurable
+`resetCredentialsFlow`, and workspace crate packaging for all 11 publishable
+crates.
 Keycloak parity is tracked honestly,
 feature by feature, in
 [docs/keycloak-parity.md](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md):
@@ -315,8 +320,11 @@ Rust toolchain (or prebuilt release binaries from
 with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
 
 ```sh
-# Install v0.8.0 from its Git tag (crates.io still serves 0.2.1):
-cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.8.0 hekatekey
+# Install from crates.io:
+cargo install --locked hekatekey
+
+# Or install v0.9.0 from its Git tag:
+cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.9.0 hekatekey
 
 # Or build from a checkout of this repository:
 cargo build --release -p hekatekey

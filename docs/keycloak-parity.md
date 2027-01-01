@@ -26,17 +26,19 @@ working client flow cannot hide a missing server or embedded-console feature.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 67 | 28 | 64 | 63 | 1 | 42 | 84 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 51 | 9 | 108 | 54 | 18 | 75 | 69 |
-| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 47 | 17 | 48 | 65 | 5 | 74 | 34 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 47 | 21 | 58 | 58 | 1 | 44 | 71 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 103 | 25 | 48 | 46 | 0 | 27 | 67 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 77 | 13 | 86 | 46 | 0 | 71 | 61 |
+| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 57 | 20 | 44 | 56 | 0 | 70 | 30 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 49 | 21 | 57 | 57 | 0 | 44 | 70 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 38 | 13 | 28 | 44 | 0 | 40 | 32 |
-| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 16 | 38 | 70 | 67 | 1 | 81 | 55 |
-| **Total** | 1119 | 266 | 126 | 376 | 351 | 26 | 356 | 345 |
+| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 17 | 38 | 69 | 67 | 0 | 81 | 55 |
+| **Total** | 1119 | 341 | 130 | 332 | 316 | 0 | 333 | 315 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
-client scopes) has a row in each. Open means partial or missing.
+client scopes) has a row in each. Open means partial or missing. As of `v0.9.0`,
+all **10** parity files (the six Core areas above plus Console web, Desktop,
+Mobile, and Storage backends) have **0 Open P0** items remaining.
 
 ## Legend
 

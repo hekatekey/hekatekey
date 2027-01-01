@@ -2482,6 +2482,455 @@ async fn client_rotated_secret_masked_seal_jwt_update_and_service_account_scope(
     guard.cleanup().await;
 }
 
+#[tokio::test]
+async fn failed_reimport_rolls_back_existing_client_secret_enabled_redirects_and_scopes() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let table = guard.0.clone();
+    let kc = DynamoKeycloakStore::new(table.clone());
+    let clients = DynamoOAuthClientStore::new(table.clone());
+    let oidc = DynamoOidcStore::new(table.clone());
+    let policy = RegistrationPolicy::default();
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[0x77; 32]).unwrap());
+
+    // 1. Seed a realm with one existing confidential client (`portal`),
+    //    `enabled: true`, initial secret, initial redirect URI & CORS origin,
+    //    and explicit client scopes (`profile` default, `email` optional).
+    let seed_export: RealmExport = serde_json::from_value(json!({
+        "realm": "rollback-existing-client",
+        "enabled": true,
+        "clients": [{
+            "clientId": "portal",
+            "enabled": true,
+            "publicClient": false,
+            "secret": "old-portal-secret-123456",
+            "serviceAccountsEnabled": true,
+            "standardFlowEnabled": true,
+            "redirectUris": ["https://old.portal.example.test/cb"],
+            "webOrigins": ["https://old.portal.example.test"],
+            "defaultClientScopes": ["profile"],
+            "optionalClientScopes": ["email"]
+        }]
+    }))
+    .unwrap();
+    let seed_plan = plan_import(&seed_export, &ImportOptions::default(), &mut || {
+        "generated".to_string()
+    });
+    assert!(!seed_plan.is_blocked(), "{:?}", seed_plan.findings);
+
+    let mut seed_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    seed_run.kek = Some(kek.clone());
+    let summary1 = stores
+        .importer
+        .import(&seed_plan, &policy, &seed_run)
+        .await
+        .unwrap();
+    assert!(!summary1.refused, "{:?}", summary1.findings);
+    let org_id = summary1.org_id;
+    let cid = kc
+        .hekatekey_client_id(org_id, "portal")
+        .await
+        .unwrap()
+        .expect("portal created");
+
+    let before_client = clients.get(&cid).await.unwrap().expect("before client");
+    assert!(before_client.enabled);
+    assert_eq!(
+        before_client.metadata.redirect_uris,
+        vec!["https://old.portal.example.test/cb"]
+    );
+    let before_hash = clients
+        .secret_hash(&cid)
+        .await
+        .unwrap()
+        .expect("old secret hash");
+    assert!(verify_client_secret_hash(
+        "old-portal-secret-123456",
+        &before_hash
+    ));
+    assert!(clients.sealed_secret(&cid).await.unwrap().is_none());
+    let before_links = kc.client_scope_links(org_id, &cid).await.unwrap();
+    assert!(oidc
+        .origin_is_registered("https://old.portal.example.test")
+        .await
+        .unwrap());
+
+    // 2. Re-import updates `portal` (new secret + sealed client-secret-jwt,
+    //    `enabled: false`, new redirect URI & webOrigin, new custom client
+    //    scope linked, `serviceAccountsEnabled: false`) and then fails during
+    //    the user phase via `notBefore: -1`.
+    let failing_export: RealmExport = serde_json::from_value(json!({
+        "realm": "rollback-existing-client",
+        "enabled": true,
+        "clientScopes": [{
+            "name": "ephemeral-scope",
+            "protocol": "openid-connect"
+        }],
+        "clients": [{
+            "clientId": "portal",
+            "enabled": false,
+            "publicClient": false,
+            "clientAuthenticatorType": "client-secret-jwt",
+            "secret": "new-portal-secret-999999",
+            "serviceAccountsEnabled": false,
+            "standardFlowEnabled": true,
+            "redirectUris": ["https://new.portal.example.test/cb"],
+            "webOrigins": ["https://new.portal.example.test"],
+            "defaultClientScopes": ["ephemeral-scope"],
+            "optionalClientScopes": ["profile"]
+        }],
+        "users": [{
+            "username": "bad-not-before",
+            "email": "bad-nb@rollback-existing-client.test",
+            "enabled": true
+        }]
+    }))
+    .unwrap();
+    let mut failing_plan = plan_import(&failing_export, &ImportOptions::default(), &mut || {
+        "generated".to_string()
+    });
+    assert!(!failing_plan.is_blocked(), "{:?}", failing_plan.findings);
+    failing_plan.users[0].not_before = Some(-1);
+
+    let mut failing_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    failing_run.kek = Some(kek);
+    let err = stores
+        .importer
+        .import(&failing_plan, &policy, &failing_run)
+        .await
+        .expect_err("notBefore = -1 must fail the re-import and trigger rollback");
+    assert!(
+        err.to_string().contains("notBefore"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Assert rollback restored old secret, old enabled state, old
+    //    redirectUris, old webOrigins, old scope links, and removed the newly
+    //    created scope.
+    let after_client = clients.get(&cid).await.unwrap().expect("after client");
+    assert!(
+        after_client.enabled,
+        "rollback must restore enabled = true on existing client"
+    );
+    assert_eq!(
+        after_client.metadata.redirect_uris,
+        vec!["https://old.portal.example.test/cb"],
+        "rollback must restore prior redirectUris"
+    );
+    let after_hash = clients
+        .secret_hash(&cid)
+        .await
+        .unwrap()
+        .expect("old secret hash restored");
+    assert_eq!(
+        after_hash, before_hash,
+        "rollback must restore exact prior secret hash"
+    );
+    assert!(
+        verify_client_secret_hash("old-portal-secret-123456", &after_hash),
+        "old secret must still validate after rollback"
+    );
+    assert!(
+        !verify_client_secret_hash("new-portal-secret-999999", &after_hash),
+        "failed re-import's new secret must not validate after rollback"
+    );
+    assert!(
+        clients.sealed_secret(&cid).await.unwrap().is_none(),
+        "rollback must remove sealed client-secret-jwt written by failed re-import"
+    );
+    let after_links = kc.client_scope_links(org_id, &cid).await.unwrap();
+    assert_eq!(
+        after_links, before_links,
+        "rollback must restore exact prior client scope links"
+    );
+    assert!(
+        oidc.origin_is_registered("https://old.portal.example.test")
+            .await
+            .unwrap(),
+        "rollback must restore prior CORS origin"
+    );
+    assert!(
+        !oidc
+            .origin_is_registered("https://new.portal.example.test")
+            .await
+            .unwrap(),
+        "rollback must remove CORS origin added by failed re-import"
+    );
+    assert!(
+        !kc.client_scopes(org_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.name == "ephemeral-scope"),
+        "rollback must remove newly created client scope"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn failed_reimport_rolls_back_existing_saml_sp_and_realm_saml_key() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let saml_store = DynamoSamlStore::new(guard.0.clone());
+    let old_key = generate_saml_signing_key(chrono::Utc::now()).expect("old SAML key");
+    let new_key = generate_saml_signing_key(chrono::Utc::now()).expect("new SAML key");
+    let b64 = &base64::engine::general_purpose::STANDARD;
+    let strip_pem = |pem: &str| {
+        pem.lines()
+            .filter(|line| !line.starts_with("---"))
+            .collect::<String>()
+    };
+    let entity_id = "https://sp-rollback.dynamo.test/saml";
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[11; 32]).unwrap());
+    let ring = KeyEncryptionKeyRing::new(KeyEncryptionKey::from_bytes(&[11; 32]).unwrap());
+    let policy = RegistrationPolicy::default();
+
+    // 1. Seed realm with an existing enabled SAML SP + realm SAML signing key.
+    let initial_json = json!({
+        "realm": "dynamo-saml-rollback",
+        "enabled": true,
+        "components": {
+            "org.keycloak.keys.KeyProvider": [{
+                "id": "rsa-old",
+                "providerId": "rsa-generated",
+                "config": {
+                    "priority": ["100"],
+                    "privateKey": [b64.encode(old_key.private_pkcs8.as_slice())],
+                    "certificate": [strip_pem(&old_key.certificate_pem)],
+                }
+            }]
+        },
+        "clients": [{
+            "clientId": entity_id,
+            "protocol": "saml",
+            "name": "Old SAML Portal",
+            "enabled": true,
+            "attributes": {
+                "saml_assertion_consumer_url_post": "https://old.sp.example.test/acs"
+            }
+        }]
+    });
+    let initial_parsed = parse_realm_export(initial_json.to_string().as_bytes()).unwrap();
+    let initial_plan = plan_import(&initial_parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let mut initial_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    initial_run.kek = Some(kek.clone());
+    let initial = stores
+        .importer
+        .import(&initial_plan, &policy, &initial_run)
+        .await
+        .expect("initial SAML import succeeded");
+    assert!(!initial.refused, "{:?}", initial.findings);
+    let org_id = initial.org_id;
+
+    let (before_key, _) = saml_store
+        .realm_saml_key(org_id)
+        .await
+        .unwrap()
+        .expect("initial SAML key");
+
+    // 2. Re-import updates the existing SAML SP (new ACS, disabled) and replaces
+    //    the realm SAML key, then fails on a later invalid user `not_before = -1`.
+    let failing_json = json!({
+        "realm": "dynamo-saml-rollback",
+        "enabled": true,
+        "components": {
+            "org.keycloak.keys.KeyProvider": [{
+                "id": "rsa-new",
+                "providerId": "rsa-generated",
+                "config": {
+                    "priority": ["100"],
+                    "privateKey": [b64.encode(new_key.private_pkcs8.as_slice())],
+                    "certificate": [strip_pem(&new_key.certificate_pem)],
+                }
+            }]
+        },
+        "clients": [{
+            "clientId": entity_id,
+            "protocol": "saml",
+            "name": "New SAML Portal",
+            "enabled": false,
+            "attributes": {
+                "saml_assertion_consumer_url_post": "https://new.sp.example.test/acs"
+            }
+        }],
+        "users": [{
+            "username": "bad-saml-user",
+            "email": "bad-saml@example.test",
+            "enabled": true,
+            "notBefore": 1_700_000_000
+        }]
+    });
+    let failing_parsed = parse_realm_export(failing_json.to_string().as_bytes()).unwrap();
+    let mut failing_plan = plan_import(&failing_parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    failing_plan.users[0].not_before = Some(-1);
+    let mut failing_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    failing_run.kek = Some(kek.clone());
+    let err = stores
+        .importer
+        .import(&failing_plan, &policy, &failing_run)
+        .await
+        .expect_err("notBefore = -1 must fail the SAML re-import and trigger rollback");
+    assert!(
+        err.to_string().contains("notBefore"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Assert rollback restored prior SAML SP (ACS + enabled) AND prior realm SAML key.
+    let after_sp = saml_store
+        .get_service_provider_by_entity_id(org_id, entity_id)
+        .await
+        .unwrap()
+        .expect("SAML SP restored");
+    assert_eq!(after_sp.acs_url, "https://old.sp.example.test/acs");
+    assert!(
+        after_sp.enabled,
+        "rollback must restore SAML SP enabled=true"
+    );
+
+    let (after_key, after_sealed) = saml_store
+        .realm_saml_key(org_id)
+        .await
+        .unwrap()
+        .expect("prior realm SAML key restored");
+    assert_eq!(after_key.kid, before_key.kid);
+    assert_eq!(
+        after_key.certificate_pem.trim(),
+        old_key.certificate_pem.trim()
+    );
+    let unsealed = open_private_key(&ring, &seal_label(&after_key.kid), &after_sealed).unwrap();
+    assert_eq!(unsealed.as_slice(), old_key.private_pkcs8.as_slice());
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn failed_reimport_rolls_back_saml_sp_when_idp_initiated_url_name_moves_to_new_sp() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let saml_store = DynamoSamlStore::new(guard.0.clone());
+    let policy = RegistrationPolicy::default();
+    let run = ImportRun::new(TotpSeeds::AsTheyCame);
+    let sp_a = "https://sp-a.dynamo.test/saml";
+    let sp_b = "https://sp-b.dynamo.test/saml";
+
+    // 1. Seed realm with existing SP `a` owning IdP-initiated URL name `portal`.
+    let initial_json = json!({
+        "realm": "dynamo-saml-url-rollback",
+        "enabled": true,
+        "clients": [{
+            "clientId": sp_a,
+            "protocol": "saml",
+            "name": "SP A",
+            "enabled": true,
+            "attributes": {
+                "saml_assertion_consumer_url_post": "https://a-old.example.test/acs",
+                "saml_idp_initiated_sso_url_name": "portal"
+            }
+        }]
+    });
+    let initial_parsed = parse_realm_export(initial_json.to_string().as_bytes()).unwrap();
+    let initial_plan = plan_import(&initial_parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let initial = stores
+        .importer
+        .import(&initial_plan, &policy, &run)
+        .await
+        .expect("initial SAML URL-name import succeeded");
+    assert!(!initial.refused, "{:?}", initial.findings);
+    let org_id = initial.org_id;
+
+    // 2. Re-import moves `portal` from `a` to a newly created SP `b`, changes
+    //    `a` to `portal-2` / new ACS / disabled, and then fails on users.
+    let failing_json = json!({
+        "realm": "dynamo-saml-url-rollback",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": sp_a,
+                "protocol": "saml",
+                "name": "SP A updated",
+                "enabled": false,
+                "attributes": {
+                    "saml_assertion_consumer_url_post": "https://a-new.example.test/acs",
+                    "saml_idp_initiated_sso_url_name": "portal-2"
+                }
+            },
+            {
+                "clientId": sp_b,
+                "protocol": "saml",
+                "name": "SP B new",
+                "enabled": true,
+                "attributes": {
+                    "saml_assertion_consumer_url_post": "https://b.example.test/acs",
+                    "saml_idp_initiated_sso_url_name": "portal"
+                }
+            }
+        ],
+        "users": [{
+            "username": "bad-url-user",
+            "email": "bad-url@example.test",
+            "enabled": true,
+            "notBefore": 1_700_000_000
+        }]
+    });
+    let failing_parsed = parse_realm_export(failing_json.to_string().as_bytes()).unwrap();
+    let mut failing_plan = plan_import(&failing_parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    failing_plan.users[0].not_before = Some(-1);
+    let err = stores
+        .importer
+        .import(&failing_plan, &policy, &run)
+        .await
+        .expect_err("notBefore = -1 must fail and trigger ordered rollback");
+    assert!(
+        err.to_string().contains("notBefore"),
+        "rollback must preserve the original failure reason, got: {err}"
+    );
+
+    // 3. Assert newly created `b` was deleted first so `a` restored cleanly
+    //    with its original ACS, enabled=true, and `portal` URL name.
+    assert!(
+        saml_store
+            .get_service_provider_by_entity_id(org_id, sp_b)
+            .await
+            .unwrap()
+            .is_none(),
+        "newly created SP B must be deleted on rollback"
+    );
+    let after_a = saml_store
+        .get_service_provider_by_entity_id(org_id, sp_a)
+        .await
+        .unwrap()
+        .expect("existing SP A must remain");
+    assert_eq!(after_a.acs_url, "https://a-old.example.test/acs");
+    assert!(after_a.enabled, "SP A must be restored to enabled=true");
+    assert_eq!(
+        after_a.settings.idp_initiated_url_name.as_deref(),
+        Some("portal"),
+        "SP A must reclaim its original IdP-initiated URL name"
+    );
+    assert!(
+        saml_store
+            .get_service_provider_by_url_name(org_id, "portal-2")
+            .await
+            .unwrap()
+            .is_none(),
+        "temporary URL name portal-2 must not remain registered"
+    );
+
+    guard.cleanup().await;
+}
+
 contract_tests! { open;
     keycloak_import::second_factors_come_with_their_user,
 }
