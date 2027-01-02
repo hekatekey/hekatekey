@@ -6,7 +6,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HekateKey — Keycloak 26.8.4 Parity Matrix (v0.9.0)</title>
-<meta name="description" content="Honest, source-verified Keycloak 26.8.4 parity matrix for HekateKey v0.9.0: 0 Open P0 across all 10 domains, 1,119 Core rows (341 implemented, 130 intentional differences, 332 partial, 316 missing), plus verified official Keycloak SDK suites.">
+<meta name="description" content="Honest, source-verified Keycloak 26.8.4 parity matrix for HekateKey v0.9.0: 0 Open P0 across all 10 domains, 1,119 Core rows (343 implemented, 130 intentional differences, 331 partial, 315 missing), plus verified official Keycloak SDK suites.">
 <link rel="canonical" href="https://hekatekey.dev/keycloak-parity.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
@@ -86,6 +86,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .btn-primary { background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }
 .btn-primary:hover { background: color-mix(in srgb, var(--ty-brand) 88%, #000); border-color: var(--ty-brand); color: var(--ty-on-brand); }
 .btn.is-copied { border-color: var(--ty-ok); color: var(--ty-ok); background: var(--ty-ok-soft); }
+.btn.is-copy-err { border-color: var(--ty-err); color: var(--ty-err); background: var(--ty-err-soft); }
 .mobile-menu-btn { display: none; width: 36px; height: 36px; padding: 0; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); align-items: center; justify-content: center; cursor: pointer; }
 .mobile-drawer { border-top: 1px solid var(--ty-line); background: var(--ty-surface); padding: 12px 16px 16px; }
 .mobile-drawer[hidden] { display: none; }
@@ -356,9 +357,9 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
             <span class="kpi-sub">6 core areas + 4 surfaces</span>
           </div>
           <div class="kpi kpi-ok">
-            <span class="kpi-val">341</span>
+            <span class="kpi-val">343</span>
             <span class="kpi-lbl">Implemented</span>
-            <span class="kpi-sub">30.5% of Core</span>
+            <span class="kpi-sub">30.7% of Core</span>
           </div>
           <div class="kpi kpi-gold">
             <span class="kpi-val">130</span>
@@ -366,28 +367,28 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
             <span class="kpi-sub">11.6% · PQC &amp; OAuth 2.1</span>
           </div>
           <div class="kpi kpi-amber">
-            <span class="kpi-val">332</span>
+            <span class="kpi-val">331</span>
             <span class="kpi-lbl">Partial</span>
-            <span class="kpi-sub">29.7% · P1 &amp; P2</span>
+            <span class="kpi-sub">29.6% · P1 &amp; P2</span>
           </div>
           <div class="kpi kpi-slate">
-            <span class="kpi-val">316</span>
+            <span class="kpi-val">315</span>
             <span class="kpi-lbl">Missing</span>
-            <span class="kpi-sub">28.2% · 333 P1 · 315 P2</span>
+            <span class="kpi-sub">28.2% · 331 P1 · 315 P2</span>
           </div>
         </div>
 
         <div class="hero-progress">
           <div class="hero-progress-hd">
             <strong>Core Feature Distribution (1,119 tracked rows)</strong>
-            <span>0 Open P0 · 333 Open P1 · 315 Open P2</span>
+            <span>0 Open P0 · 331 Open P1 · 315 Open P2</span>
           </div>
-          <div class="pbar pbar-lg" role="img" aria-label="341 implemented, 130 different by design, 332 partial, 316 missing"><span class="pseg pseg-impl" style="width:30.47%"></span><span class="pseg pseg-diff" style="width:11.62%"></span><span class="pseg pseg-part" style="width:29.67%"></span><span class="pseg pseg-miss" style="width:28.24%"></span></div>
+          <div class="pbar pbar-lg" role="img" aria-label="343 implemented, 130 different by design, 331 partial, 315 missing"><span class="pseg pseg-impl" style="width:30.65%"></span><span class="pseg pseg-diff" style="width:11.62%"></span><span class="pseg pseg-part" style="width:29.58%"></span><span class="pseg pseg-miss" style="width:28.15%"></span></div>
           <div class="legend-row">
-            <span class="legend-item"><span class="legend-dot dot-impl"></span><strong>Implemented</strong> 341 (30.5%)</span>
+            <span class="legend-item"><span class="legend-dot dot-impl"></span><strong>Implemented</strong> 343 (30.7%)</span>
             <span class="legend-item"><span class="legend-dot dot-diff"></span><strong>Different by design</strong> 130 (11.6%)</span>
-            <span class="legend-item"><span class="legend-dot dot-part"></span><strong>Partial</strong> 332 (29.7%)</span>
-            <span class="legend-item"><span class="legend-dot dot-miss"></span><strong>Missing</strong> 316 (28.2%)</span>
+            <span class="legend-item"><span class="legend-dot dot-part"></span><strong>Partial</strong> 331 (29.6%)</span>
+            <span class="legend-item"><span class="legend-dot dot-miss"></span><strong>Missing</strong> 315 (28.2%)</span>
           </div>
         </div>
       </div>
@@ -418,15 +419,15 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
           <tr class="summary-click" tabindex="0" role="button" data-area-row="oidc">
 <td class="area-name-cell">
 <div class="area-head-row"><span class="area-ico-wrap"><svg class="ico area-ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg></span><div><strong>OAuth 2.0, OIDC &amp; Tokens</strong><span class="area-desc">OAuth 2.0, OpenID Connect, tokens and client policies</span></div></div>
-<div class="pbar pbar-sm" role="img" aria-label="103 implemented, 25 different by design, 48 partial, 46 missing"><span class="pseg pseg-impl" style="width:46.40%"></span><span class="pseg pseg-diff" style="width:11.26%"></span><span class="pseg pseg-part" style="width:21.62%"></span><span class="pseg pseg-miss" style="width:20.72%"></span></div>
+<div class="pbar pbar-sm" role="img" aria-label="104 implemented, 25 different by design, 47 partial, 46 missing"><span class="pseg pseg-impl" style="width:46.85%"></span><span class="pseg pseg-diff" style="width:11.26%"></span><span class="pseg pseg-part" style="width:21.17%"></span><span class="pseg pseg-miss" style="width:20.72%"></span></div>
 </td>
 <td class="num">222</td>
-<td class="num num-ok">103</td>
+<td class="num num-ok">104</td>
 <td class="num num-gold">25</td>
-<td class="num num-amber">48</td>
+<td class="num num-amber">47</td>
 <td class="num num-slate">46</td>
 <td class="num num-p0">0</td>
-<td class="num">27</td>
+<td class="num">26</td>
 <td class="num">67</td>
 </tr>
           <tr class="summary-click" tabindex="0" role="button" data-area-row="admin-api">
@@ -474,15 +475,15 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
           <tr class="summary-click" tabindex="0" role="button" data-area-row="authorization">
 <td class="area-name-cell">
 <div class="area-head-row"><span class="area-ico-wrap"><svg class="ico area-ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span><div><strong>UMA 2.0, Roles &amp; Sessions</strong><span class="area-desc">Authorization Services, admin permissions, workflows, events and sessions</span></div></div>
-<div class="pbar pbar-sm" role="img" aria-label="38 implemented, 13 different by design, 28 partial, 44 missing"><span class="pseg pseg-impl" style="width:30.89%"></span><span class="pseg pseg-diff" style="width:10.57%"></span><span class="pseg pseg-part" style="width:22.76%"></span><span class="pseg pseg-miss" style="width:35.77%"></span></div>
+<div class="pbar pbar-sm" role="img" aria-label="39 implemented, 13 different by design, 28 partial, 43 missing"><span class="pseg pseg-impl" style="width:31.71%"></span><span class="pseg pseg-diff" style="width:10.57%"></span><span class="pseg pseg-part" style="width:22.76%"></span><span class="pseg pseg-miss" style="width:34.96%"></span></div>
 </td>
 <td class="num">123</td>
-<td class="num num-ok">38</td>
+<td class="num num-ok">39</td>
 <td class="num num-gold">13</td>
 <td class="num num-amber">28</td>
-<td class="num num-slate">44</td>
+<td class="num num-slate">43</td>
 <td class="num num-p0">0</td>
-<td class="num">40</td>
+<td class="num">39</td>
 <td class="num">32</td>
 </tr>
           <tr class="summary-click" tabindex="0" role="button" data-area-row="operations">
@@ -502,12 +503,12 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
             <tr class="total-row">
               <td>Total (6 Core Areas)</td>
               <td class="num">1119</td>
-              <td class="num num-ok">341</td>
+              <td class="num num-ok">343</td>
               <td class="num num-gold">130</td>
-              <td class="num num-amber">332</td>
-              <td class="num num-slate">316</td>
+              <td class="num num-amber">331</td>
+              <td class="num num-slate">315</td>
               <td class="num num-p0">0</td>
-              <td class="num">333</td>
+              <td class="num">331</td>
               <td class="num">315</td>
             </tr>
           </tbody>
@@ -636,11 +637,11 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
           <div class="filter-row" id="statusPills" role="group" aria-label="Implementation status filters">
             <span class="filter-label"><svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg><span>Status</span></span>
             <button type="button" class="pill" data-status="all" aria-pressed="true"><span>All</span><span class="pill-cnt">1,119</span></button>
-            <button type="button" class="pill pill-st-impl" data-status="implemented" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg><span>Implemented</span><span class="pill-cnt">341</span></button>
+            <button type="button" class="pill pill-st-impl" data-status="implemented" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg><span>Implemented</span><span class="pill-cnt">343</span></button>
             <button type="button" class="pill pill-st-diff" data-status="different" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg><span>Different</span><span class="pill-cnt">130</span></button>
-            <button type="button" class="pill pill-st-part" data-status="partial" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg><span>Partial</span><span class="pill-cnt">332</span></button>
-            <button type="button" class="pill pill-st-miss" data-status="missing" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg><span>Missing</span><span class="pill-cnt">316</span></button>
-            <button type="button" class="pill pill-st-open" data-status="open" aria-pressed="false"><span>Open Gaps</span><span class="pill-cnt">648</span></button>
+            <button type="button" class="pill pill-st-part" data-status="partial" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg><span>Partial</span><span class="pill-cnt">331</span></button>
+            <button type="button" class="pill pill-st-miss" data-status="missing" aria-pressed="false"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg><span>Missing</span><span class="pill-cnt">315</span></button>
+            <button type="button" class="pill pill-st-open" data-status="open" aria-pressed="false"><span>Open Gaps</span><span class="pill-cnt">646</span></button>
           </div>
 
           <div class="filter-row" role="group" aria-label="Priority and effort filters">
@@ -648,7 +649,7 @@ footer { padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }
             <div class="filter-row" id="priPills">
               <button type="button" class="pill" data-pri="all" aria-pressed="true"><span>All</span><span class="pill-cnt">1,119</span></button>
               <button type="button" class="pill" data-pri="P0" aria-pressed="false"><span>P0</span><span class="pill-cnt">0 ✓</span></button>
-              <button type="button" class="pill" data-pri="P1" aria-pressed="false"><span>P1</span><span class="pill-cnt">333</span></button>
+              <button type="button" class="pill" data-pri="P1" aria-pressed="false"><span>P1</span><span class="pill-cnt">331</span></button>
               <button type="button" class="pill" data-pri="P2" aria-pressed="false"><span>P2</span><span class="pill-cnt">315</span></button>
             </div>
             <span class="filter-sep" aria-hidden="true"></span>

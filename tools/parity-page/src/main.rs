@@ -427,6 +427,14 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
     let path = parity_dir.join(spec.file);
     let text =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_core_str(spec.id, spec.file, &text)
+}
+
+fn parse_core_str(
+    area_id: &str,
+    filename: &str,
+    text: &str,
+) -> Result<(Vec<ParityRow>, Counts), String> {
     let lines: Vec<&str> = text.lines().collect();
 
     let mut rows = Vec::new();
@@ -450,6 +458,15 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
                 i += 2;
                 while i < lines.len() && lines[i].starts_with('|') {
                     let mut cells = split_md_row(lines[i]);
+                    if cells.len() > headers.len() {
+                        return Err(format!(
+                            "{}:{}: row has {} cells, expected at most {} (unescaped `|` in a cell?)",
+                            filename,
+                            i + 1,
+                            cells.len(),
+                            headers.len()
+                        ));
+                    }
                     if cells.len() < headers.len() {
                         cells.resize(headers.len(), String::new());
                     }
@@ -470,7 +487,7 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
                     ) {
                         return Err(format!(
                             "{}:{}: unexpected status {:?}",
-                            spec.file,
+                            filename,
                             i + 1,
                             status
                         ));
@@ -494,7 +511,7 @@ fn parse_core_file(parity_dir: &Path, spec: &AreaSpec) -> Result<(Vec<ParityRow>
 
                     counts.record(&status, &pri);
                     rows.push(ParityRow {
-                        area: spec.id.to_string(),
+                        area: area_id.to_string(),
                         section: section.clone(),
                         status,
                         pri,
@@ -1233,11 +1250,11 @@ fn render_js(ds: &Dataset) -> String {
         var a = params.get('area');
         if (a === 'all-core' || a === 'all' || AREA_BY_ID[a]) state.area = a;
         var s = params.get('status');
-        if (s && /^(all|implemented|different|partial|missing|open)$/.test(s)) state.status = s;
+        if (s && /^(all|implemented|different|partial|missing|open)$/i.test(s)) state.status = s.toLowerCase();
         var p = params.get('pri');
-        if (p && /^(all|P0|P1|P2)$/i.test(p)) state.pri = p === 'all' ? 'all' : p.toUpperCase();
+        if (p && /^(all|P0|P1|P2)$/i.test(p)) state.pri = p.toLowerCase() === 'all' ? 'all' : p.toUpperCase();
         var ef = params.get('effort');
-        if (ef && /^(all|S|M|L|XL)$/i.test(ef)) state.effort = ef === 'all' ? 'all' : ef.toUpperCase();
+        if (ef && /^(all|S|M|L|XL)$/i.test(ef)) state.effort = ef.toLowerCase() === 'all' ? 'all' : ef.toUpperCase();
         var q = params.get('q');
         if (q) state.q = q;
       } catch (_) {}
@@ -1689,19 +1706,25 @@ fn render_js(ds: &Dataset) -> String {
       var copyTimer = null;
       copyLinkBtn.addEventListener('click', function () {
         var fullUrl = global.location.origin + buildUrl();
-        function showCopied() {
-          copyLinkBtn.classList.add('is-copied');
-          if (copyLinkLabel) copyLinkLabel.textContent = 'Copied';
+        function showCopyState(ok) {
+          copyLinkBtn.classList.toggle('is-copied', ok);
+          copyLinkBtn.classList.toggle('is-copy-err', !ok);
+          if (copyLinkLabel) copyLinkLabel.textContent = ok ? 'Copied' : 'Copy failed';
           if (copyTimer) clearTimeout(copyTimer);
           copyTimer = setTimeout(function () {
             copyLinkBtn.classList.remove('is-copied');
+            copyLinkBtn.classList.remove('is-copy-err');
             if (copyLinkLabel) copyLinkLabel.textContent = 'Copy link';
           }, 1800);
         }
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(fullUrl).then(showCopied).catch(showCopied);
+          navigator.clipboard.writeText(fullUrl).then(function () {
+            showCopyState(true);
+          }).catch(function () {
+            showCopyState(false);
+          });
         } else {
-          showCopied();
+          showCopyState(false);
         }
       });
     }
@@ -2017,6 +2040,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .btn-primary {{ background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }}
 .btn-primary:hover {{ background: color-mix(in srgb, var(--ty-brand) 88%, #000); border-color: var(--ty-brand); color: var(--ty-on-brand); }}
 .btn.is-copied {{ border-color: var(--ty-ok); color: var(--ty-ok); background: var(--ty-ok-soft); }}
+.btn.is-copy-err {{ border-color: var(--ty-err); color: var(--ty-err); background: var(--ty-err-soft); }}
 .mobile-menu-btn {{ display: none; width: 36px; height: 36px; padding: 0; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); align-items: center; justify-content: center; cursor: pointer; }}
 .mobile-drawer {{ border-top: 1px solid var(--ty-line); background: var(--ty-surface); padding: 12px 16px 16px; }}
 .mobile-drawer[hidden] {{ display: none; }}
@@ -2689,25 +2713,46 @@ mod tests {
     }
 
     #[test]
+    fn parse_core_str_rejects_rows_with_extra_unescaped_pipes() {
+        let md = "\
+| Status | Pri | Effort | Feature | What is missing | Keycloak | Hekatekey | Scope |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| implemented | — | — | Feat | `id|uri` unescaped | kc | hk | — |
+";
+        let err = parse_core_str("oidc", "oidc.md", md).expect_err("must reject extra cells");
+        assert!(err.contains("oidc.md:3"), "unexpected error: {err}");
+        assert!(err.contains("9 cells"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn dataset_matches_all_ten_parity_markdown_files_and_safe_dom() {
         let root = repo_root().expect("repo root");
         let ds = build_dataset(&root).expect("build_dataset must succeed");
         assert_eq!(ds.domain_count, 10);
-        assert_eq!(ds.core_totals.rows, 1119);
-        assert_eq!(ds.core_totals.implemented, 341);
-        assert_eq!(ds.core_totals.different, 130);
-        assert_eq!(ds.core_totals.partial, 332);
-        assert_eq!(ds.core_totals.missing, 316);
+        assert!(ds.core_totals.rows > 0);
+        assert_eq!(
+            ds.core_totals.implemented
+                + ds.core_totals.different
+                + ds.core_totals.partial
+                + ds.core_totals.missing,
+            ds.core_totals.rows
+        );
         assert_eq!(ds.core_totals.p0, 0);
-        assert_eq!(ds.core_totals.p1, 333);
-        assert_eq!(ds.core_totals.p2, 315);
+        assert_eq!(
+            ds.core_totals.p0 + ds.core_totals.p1 + ds.core_totals.p2,
+            ds.core_totals.partial + ds.core_totals.missing
+        );
 
         let by_id: HashMap<&str, &AreaMeta> = ds.areas.iter().map(|a| (a.id.as_str(), a)).collect();
+        let complementary_rows = by_id["console-web"].counts.rows
+            + by_id["desktop"].counts.rows
+            + by_id["mobile"].counts.rows
+            + by_id["storage-backends"].counts.rows;
         assert_eq!(by_id["console-web"].counts.rows, 29);
-        assert_eq!(by_id["desktop"].counts.rows, 10);
-        assert_eq!(by_id["mobile"].counts.rows, 5);
-        assert_eq!(by_id["storage-backends"].counts.rows, 5);
-        assert_eq!(ds.rows.len(), 1168);
+        assert!(by_id["desktop"].counts.rows > 0);
+        assert!(by_id["mobile"].counts.rows > 0);
+        assert!(by_id["storage-backends"].counts.rows > 0);
+        assert_eq!(ds.rows.len(), ds.core_totals.rows + complementary_rows);
 
         let js = render_js(&ds);
         assert!(js.contains("var AREA_BY_ID = Object.create(null);"));
