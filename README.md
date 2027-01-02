@@ -64,9 +64,14 @@
   binary (zero OpenSSL, 100% `rustls` + `aws-lc-rs`) over **PostgreSQL**,
   **MongoDB**, **Amazon DynamoDB** (CLI & scale-to-zero ARM64 **AWS Lambda
   Function URLs** in `crates/hekatekey-lambda` + `deploy/aws-lambda/`), or
-  **Google Cloud Firestore Native** (`firestore://`). **0.34 s** cold start and
-  **26–98 MiB** RAM under load vs Keycloak 26.8.4 (**40.4 s**, **650–1,009
-  MiB**), **67,183 req/s** JWKS (`3.9×`) — see raw benchmarks in
+  **Google Cloud Firestore Native** (`firestore://`). Official AWS Graviton3
+  `v0.9.1` benchmarks (`c7g.xlarge`, 2 vCPU / 2 GiB each, `0` errors across 66
+  k6 runs): **0.59 s** cold start vs Keycloak 26.8.4 (**27.62 s**, `46.8×`
+  faster), **79.3 MiB** post-load RSS (**84 MiB** peak) vs **1,018 MiB**
+  (`12.8×` less), **13,247 req/s** (**12,867 req/s** `ML-DSA-65`) JWKS (`2.2×`),
+  and **1.6×–2.5×** lower 64-VU p99 tail latency across `discovery`, `jwks`,
+  `client_credentials`, `introspection`, `refresh`, and `userinfo` — see raw
+  benchmarks and honest trade-offs in
   [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md).
 - **Open code, protected brand.** Apache-2.0 source code, no proprietary
   runtime dependency. The HekateKey name and logos are protected under
