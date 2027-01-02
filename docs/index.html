@@ -1399,7 +1399,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             </span>
             <span class="bench-pill">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-              <strong>Security-first defaults</strong><span class="bp-sep">·</span><span>Live DB revocation checks, durable refresh rotation, and Argon2id client-secret hashing at rest (full tables in <code>performance.md</code>)</span>
+              <strong>Security-first defaults</strong><span class="bp-sep">·</span><span>Live DB revocation checks, durable refresh rotation, and Argon2id client-secret hashing at rest (<a href="performance.html">full interactive tables</a>)</span>
             </span>
           </div>
         </div>
@@ -1507,7 +1507,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
               <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:84.7%"></div></div><span class="bchart-val muted">188 /s</span></div>
               <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:71.6%"></div></div><span class="bchart-val">159 /s</span></div>
             </div>
-            <div class="bench-caveat"><strong>Methodology note:</strong> ES256 ran first as Aurora warmed from 0.5 → 8.0 ACU; ML-DSA-65 ran second on warmed 7–8 ACU Aurora. See <a href="performance.md" target="_blank" rel="noopener">performance.md</a> for all 72 raw runs and fixed-CPU Docker results.</div>
+            <div class="bench-caveat"><strong>Methodology note:</strong> ES256 ran first as Aurora warmed from 0.5 → 8.0 ACU; ML-DSA-65 ran second on warmed 7–8 ACU Aurora. See <a href="performance.html">performance.html</a> (or <a href="performance.md" target="_blank" rel="noopener">raw markdown</a>) for all runs and fixed-CPU Docker results.</div>
           </div>
         </div>
 
@@ -2001,7 +2001,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
       <div class="bench-foot">
         <span data-i18n="bench.foot">All 72 AWS MicroVM runs + Lambda Web Functions + local Docker raw k6 summaries are reproducible and published without filtering.</span>
-        <a class="gtm-cta" href="performance.md" target="_blank" rel="noopener" data-i18n="bench.cta">Read full benchmark &amp; raw numbers →</a>
+        <a class="gtm-cta" href="performance.html" data-i18n="bench.cta">Read full benchmark &amp; raw numbers →</a>
       </div>
     </div>
   </section>
@@ -2086,9 +2086,9 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <span class="spec-path">Keycloak 26.8.4 Parity Matrix</span>
             <span class="spec-desc">0 Open P0 · 1,119 Core rows · interactive</span>
           </a>
-          <a class="spec-link-row" href="performance.md" target="_blank" rel="noopener">
+          <a class="spec-link-row" href="performance.html">
             <span class="spec-path">Benchmarks vs Keycloak 26.8.4</span>
-            <span class="spec-desc">v0.9.1 AWS Graviton3 · 0.59s start · raw k6</span>
+            <span class="spec-desc">v0.9.1 AWS Graviton3 · 0.59s start · interactive charts</span>
           </a>
           <a class="spec-link-row" href="brand.html">
             <span class="spec-path">Brand &amp; Press Kit (hekatekey.dev)</span>
@@ -2123,7 +2123,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <a href="docs.html">Docs</a>
       <a href="keycloak-parity.html">Keycloak Parity</a>
       <a href="brand.html">Brand Kit</a>
-      <a href="performance.md" target="_blank" rel="noopener">Benchmarks</a>
+      <a href="performance.html">Benchmarks</a>
       <a href="token-check.html">Token Verifier</a>
       <a href="openapi.json" target="_blank" rel="noopener">OpenAPI</a>
       <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>

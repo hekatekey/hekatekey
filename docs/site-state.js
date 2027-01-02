@@ -8,7 +8,7 @@
   var LANG_TAGS = { en: 'en', pt: 'pt-BR', es: 'es', fr: 'fr', de: 'de', ja: 'ja', zh: 'zh-CN' };
   var THEME_KEYS = ['hekatekey-theme', 'hekatekey-site-mode'];
   var LANG_KEY = 'hekatekey-site-lang';
-  var INTERNAL_PAGES = /^(?:\/|(?:index|docs|architecture|token-check|keycloak-parity|brand)(?:\.html)?|\/(?:docs|architecture|token-check|keycloak-parity|brand)\/?)$/i;
+  var INTERNAL_PAGES = /^(?:\/|(?:index|docs|architecture|token-check|keycloak-parity|performance|brand)(?:\.html)?|\/(?:docs|architecture|token-check|keycloak-parity|performance|brand)\/?)$/i;
 
   function normalizeLang(raw) {
     if (!raw) return null;
