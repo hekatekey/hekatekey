@@ -2405,7 +2405,7 @@ footer {{ padding: 34px 0 46px; font-size: 13px; color: var(--ty-ink-3); }}
   <section id="differences">
     <div class="container">
       <h2>Intentional Differences by Design</h2>
-      <p class="sub">Rows marked <code>different</code> reflect deliberate security, post-quantum, or architectural choices rather than missing work.</p>
+      <p class="sub">Rows marked <code>different</code> reflect deliberate security, post-quantum, architectural, or Keycloak-deprecated exclusions rather than open gaps.</p>
       <div class="callout-grid">
         <div class="callout">
           <div class="callout-head">{ico_pqc}<h3>Post-Quantum Default (ML-DSA-65)</h3></div>

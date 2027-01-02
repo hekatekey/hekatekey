@@ -26,13 +26,13 @@ working client flow cannot hide a missing server or embedded-console feature.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 104 | 25 | 47 | 46 | 0 | 26 | 67 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 77 | 13 | 86 | 46 | 0 | 71 | 61 |
-| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 57 | 20 | 44 | 56 | 0 | 70 | 30 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 49 | 21 | 57 | 57 | 0 | 44 | 70 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 39 | 13 | 28 | 43 | 0 | 39 | 32 |
-| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 17 | 38 | 69 | 67 | 0 | 81 | 55 |
-| **Total** | 1119 | 343 | 130 | 331 | 315 | 0 | 331 | 315 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 104 | 38 | 43 | 37 | 0 | 18 | 62 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 77 | 24 | 82 | 39 | 0 | 69 | 52 |
+| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 57 | 22 | 44 | 54 | 0 | 70 | 28 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 49 | 25 | 56 | 54 | 0 | 43 | 67 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 39 | 17 | 28 | 39 | 0 | 39 | 28 |
+| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 17 | 39 | 68 | 67 | 0 | 81 | 54 |
+| **Total** | 1119 | 343 | 165 | 321 | 290 | 0 | 320 | 291 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -44,8 +44,8 @@ Mobile, and Storage backends) have **0 Open P0** items remaining.
 
 | Column | Values |
 |---|---|
-| Status | `implemented`, `partial`, `missing`, `different` (on purpose, by design or by OAuth 2.1) |
-| Pri | **P0** breaks an application, library or automation written for Keycloak, or people notice it at sign-in after a migration; **P1** commonly used; **P2** rare, or preview, experimental or deprecated in Keycloak |
+| Status | `implemented`, `partial`, `missing`, `different` (on purpose, by design, OAuth 2.1, post-quantum cut, or deprecated in Keycloak — intentionally not planned) |
+| Pri | **P0** breaks an application, library or automation written for Keycloak, or people notice it at sign-in after a migration; **P1** commonly used; **P2** active Keycloak features that are rare, preview, or experimental. Deprecated and intentionally refused items use status `different` and priority `—` |
 | Effort | S (< 1 day), M (1 to 3 days), L (1 to 2 weeks), XL (more) |
 | Keycloak | Path in the Keycloak repository; its support level when it is not on by default |
 
