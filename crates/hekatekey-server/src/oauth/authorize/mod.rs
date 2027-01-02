@@ -195,8 +195,8 @@ pub struct AuthorizationRequest {
     /// validated.
     #[serde(default)]
     pub fapi_profile: crate::fapi::FapiProfile,
-    /// Keycloak's application-initiated action (`kc_action`, read under a
-    /// realm only): the required action to run once the user is signed in
+    /// Keycloak's application-initiated action (`kc_action`): the
+    /// required action to run once the user is signed in
     /// (see `crate::ui::required_action`).
     #[serde(default)]
     pub kc_action: Option<String>,

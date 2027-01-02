@@ -692,9 +692,9 @@ async fn parse_oidc_parameters(
         client.effective_acr_values(Some(&split_space(get_param(params, "acr_values"))));
     let display = get_param(params, "display");
     // Keycloak's `kc_action` (`AuthorizationEndpoint.java:484-491`): the
-    // alias before any `:parameter`. A realm parameter only.
-    let kc_action = crate::keycloak::current()
-        .and(get_param(params, "kc_action"))
+    // alias before any `:parameter`. Also outside a realm's path, where the
+    // action runs in the organization the user signs in to.
+    let kc_action = get_param(params, "kc_action")
         .and_then(|raw| raw.split(':').next().map(str::to_string))
         .filter(|alias| !alias.is_empty());
     // An empty `kc_idp_hint` says something, unlike OAuth's parameters.

@@ -588,6 +588,8 @@ authenticator that was being added when it happened is added again.
 
 - On the hosted pages the sign-in page appears, and what was asked for is there
   after it. A change made in the middle of a sign-in does not interrupt it.
+- An application opens that page with `kc_action` on its authorization request, at
+  `/oauth/authorize` or under `/realms/{realm}`.
 - The page of a `kc_action` also wants a sign-in of the last five minutes when it
   opens; how long the user then takes at it does not matter.
 - The JSON routes answer 403 with `"code": "sign_in_again"`, always the same.
