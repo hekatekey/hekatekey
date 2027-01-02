@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1](https://github.com/hekatekey/hekatekey/compare/v0.9.0...v0.9.1) - 2027-01-02
+
+### Added
+
+- *(mcp)* unify AI agent, offline PQC, and v0.9.0 Admin REST tools into pure-Rust MCP server ([#548](https://github.com/hekatekey/hekatekey/pull/548))
+
+### Other
+
+- *(site)* add interactive Keycloak 26.8.4 parity matrix page (Rust generator) and trademark notice ([#546](https://github.com/hekatekey/hekatekey/pull/546))
+
 ## [0.9.0](https://github.com/hekatekey/hekatekey/compare/v0.8.0...v0.9.0) - 2027-01-01
 
 ### Added
