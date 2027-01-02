@@ -686,39 +686,53 @@ impl DirectoryStore for DynamoDirectoryStore {
             .filter_map(|id| by_id.get(id).copied().cloned())
             .collect();
 
-        // 1. Clean up every descendant component (links, group markers, sync
-        //    state, global pointer, component record) bottom-up before
-        //    touching the target root.
+        let removed_ids: HashSet<String> =
+            bottom_up.iter().map(|s| s.component.id.clone()).collect();
+        let remaining_live_comp_hashes: HashSet<String> = connected
+            .iter()
+            .filter(|s| !removed_ids.contains(&s.component.id))
+            .map(|s| component_hash(&s.component.id))
+            .collect();
+
+        // 1. Clean up every descendant component bottom-up, enforcing the
+        //    leaf-before-node invariant at every level: finish removing all
+        //    child links, group markers, sync state, and global pointers
+        //    before deleting that descendant's `DIR_COMP` record.
         for s in bottom_up.iter().filter(|s| s.component.id != component_id) {
             let comp_hash = component_hash(&s.component.id);
             unlink_component_links(&self.table, org_id, &comp_hash).await?;
-            let mut keys = Vec::new();
+            let mut child_keys = Vec::new();
             for marker in self
                 .table
                 .query(&org_pk(org_id), &format!("DIR_GROUP#{comp_hash}#"))
                 .await?
             {
-                keys.push(marker.key()?);
+                child_keys.push(marker.key()?);
             }
-            keys.push(component_key_by_hash(org_id, &comp_hash));
             if s.component.provider_type == STORAGE_PROVIDER {
-                keys.push(sync_key_by_hash(org_id, &comp_hash));
-                keys.push(directory_pointer_key(org_id, &comp_hash));
+                child_keys.push(sync_key_by_hash(org_id, &comp_hash));
+                child_keys.push(directory_pointer_key(org_id, &comp_hash));
             }
-            self.table.delete_many(&keys).await?;
+            self.table.delete_many(&child_keys).await?;
+            self.table
+                .delete_many(&[component_key_by_hash(org_id, &comp_hash)])
+                .await?;
         }
 
-        // 2. Clean up the target root's own links and mapper group markers.
+        // 2. Clean up the target root's own links and sweep any `DIR_GROUP#`
+        //    markers belonging to the removed subtree or to already-missing
+        //    descendant components (single-partition Query, zero Scan).
         let root_hash = component_hash(component_id);
         unlink_component_links(&self.table, org_id, &root_hash).await?;
-        let root_markers: Vec<Key> = self
-            .table
-            .query(&org_pk(org_id), &format!("DIR_GROUP#{root_hash}#"))
-            .await?
-            .into_iter()
-            .map(|m| m.key())
-            .collect::<Result<_, _>>()?;
-        self.table.delete_many(&root_markers).await?;
+        let mut group_markers_to_delete = Vec::new();
+        for marker in self.table.query(&org_pk(org_id), "DIR_GROUP#").await? {
+            let key = marker.key()?;
+            let marker_comp_hash = key.sk.split('#').nth(1).unwrap_or_default();
+            if !remaining_live_comp_hashes.contains(marker_comp_hash) {
+                group_markers_to_delete.push(key);
+            }
+        }
+        self.table.delete_many(&group_markers_to_delete).await?;
 
         // 3. Finally delete the target root component atomically (conditioned
         //    on `Expr::exists()` so a concurrent deletion returns `false`).

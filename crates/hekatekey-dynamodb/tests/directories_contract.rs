@@ -260,3 +260,81 @@ async fn member_named_rank2_ignores_accounts_with_own_email_and_supports_legacy_
 
     support::drop_table(table).await;
 }
+
+#[tokio::test]
+async fn delete_component_sweeps_orphaned_descendant_group_markers() {
+    use hekatekey_identity::ldap::component::{Component, LDAP, STORAGE_MAPPER, STORAGE_PROVIDER};
+    use hekatekey_identity::ldap::store::{DirectoryStore, StoredComponent};
+    use hekatekey_identity::org_store::OrganizationStore;
+    use uuid::Uuid;
+
+    let Some(table) = support::test_table().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(table.clone());
+    let dirs = DynamoDirectoryStore::new(table.clone());
+    let org = orgs
+        .create_organization("OrphanSweep")
+        .await
+        .unwrap()
+        .org_id;
+
+    let mut root = Component {
+        id: "directory".into(),
+        name: "Directory".into(),
+        provider_id: LDAP.into(),
+        provider_type: STORAGE_PROVIDER.into(),
+        parent_id: None,
+        ..Component::default()
+    };
+    root.set("usersDn", "ou=people");
+    let mapper = Component {
+        id: "mapper".into(),
+        name: "Group Mapper".into(),
+        provider_id: LDAP.into(),
+        provider_type: STORAGE_MAPPER.into(),
+        parent_id: Some("directory".into()),
+        ..Component::default()
+    };
+    let components = [
+        StoredComponent {
+            component: root,
+            secret: None,
+            revision: Uuid::new_v4(),
+        },
+        StoredComponent {
+            component: mapper,
+            secret: None,
+            revision: Uuid::new_v4(),
+        },
+    ];
+    assert!(dirs.create_components(org, &components).await.unwrap());
+    dirs.group_under(org, "mapper", None, "platform")
+        .await
+        .unwrap();
+
+    // Manually delete ONLY the mapper's DIR_COMP item, leaving its DIR_GROUP#
+    // marker behind to simulate an interrupted prior deletion.
+    let org_pk = format!("ORG#{org}");
+    let comp_items = table.query(&org_pk, "DIR_COMP#").await.unwrap();
+    let mapper_comp_key = comp_items
+        .into_iter()
+        .find(|item| item.str("component_id").ok() == Some("mapper"))
+        .expect("mapper DIR_COMP item")
+        .key()
+        .unwrap();
+    table.delete_many(&[mapper_comp_key]).await.unwrap();
+    assert!(
+        !table.query(&org_pk, "DIR_GROUP#").await.unwrap().is_empty(),
+        "precondition: orphaned DIR_GROUP# marker exists before root delete"
+    );
+
+    // Deleting the root must sweep the orphaned mapper DIR_GROUP# marker along
+    // with the root DIR_COMP, leaving zero DIR_GROUP# / DIR_COMP# / DIR_LINK#.
+    assert!(dirs.delete_component(org, "directory").await.unwrap());
+    assert!(table.query(&org_pk, "DIR_GROUP#").await.unwrap().is_empty());
+    assert!(table.query(&org_pk, "DIR_COMP#").await.unwrap().is_empty());
+    assert!(table.query(&org_pk, "DIR_LINK#").await.unwrap().is_empty());
+
+    support::drop_table(table).await;
+}
