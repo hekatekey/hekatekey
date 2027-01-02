@@ -18,8 +18,9 @@ use crate::store::session::{
     org_session_key, session_key, session_pk, stamp_revoked, user_session_key, Scope,
 };
 use crate::store::{
-    activity_key, agent, authorization, client, group, invitation, now, oauth_client, org, org_key,
-    org_pk, password_reset, refresh, registration, time_key, user_key, user_org_key, user_pk,
+    activity_key, agent, authorization, client, directory, group, invitation, now, oauth_client,
+    org, org_key, org_pk, password_reset, refresh, registration, required_actions, time_key,
+    user_key, user_org_key, user_pk,
 };
 use crate::table::Table;
 use crate::tx::{Expr, Tx};
@@ -216,6 +217,30 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
             }
             "IAT" => outside.push(registration::token_hash_key(item.str("token_hash")?)),
             "INVITE" => invitations.push(item.uuid("invitation_id")?),
+            "REQ_MEMBER" => {
+                outside.push(required_actions::user_demand_key(
+                    item.uuid("user_id")?,
+                    org_id,
+                ));
+            }
+            "DIR_COMP" => {
+                if item.str("provider_type")?
+                    == hekatekey_identity::ldap::component::STORAGE_PROVIDER
+                {
+                    outside.push(directory::directory_pointer_key(
+                        org_id,
+                        item.str("comp_hash")?,
+                    ));
+                }
+            }
+            "DIR_LINK" => {
+                let uid = item.uuid("user_id")?;
+                outside.push(directory::dir_account_key(uid));
+                let org_str = org_id.to_string();
+                let comp_id = item.str("component_id")?;
+                let ext_id = item.str("external_id")?;
+                outside.push(directory::dir_entry_sentinel(&[&org_str, comp_id, ext_id]).key());
+            }
             _ => {}
         }
         inside.push(key);
@@ -277,6 +302,21 @@ pub(crate) async fn sweep_user(table: &Table, user_id: Uuid) -> Result<(), Error
                 let agent_id = item.uuid("agent_id")?;
                 outside.push(agent::agent_key(item.uuid("org_id")?, agent_id));
                 outside.push(oauth_client::agent_pointer_key(item.str("client_id")?));
+            }
+            "REQ_DEMAND" => {
+                outside.push(required_actions::member_actions_key(
+                    item.uuid("org_id")?,
+                    user_id,
+                ));
+            }
+            "DIR_ACCOUNT" => {
+                let org_id = item.uuid("org_id")?;
+                let comp_hash = item.str("comp_hash")?;
+                let comp_id = item.str("component_id")?;
+                let ext_id = item.str("external_id")?;
+                let org_str = org_id.to_string();
+                outside.push(directory::dir_link_key_by_hash(org_id, comp_hash, user_id));
+                outside.push(directory::dir_entry_sentinel(&[&org_str, comp_id, ext_id]).key());
             }
             _ => {}
         }

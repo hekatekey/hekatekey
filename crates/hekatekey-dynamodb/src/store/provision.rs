@@ -8,9 +8,9 @@ use uuid::Uuid;
 
 use super::credential::credential_item;
 use super::org::{accounts_key, check_join, create_member, create_org, create_user, NewUser};
-use super::{invitation, org_key};
+use super::{invitation, lost_race, org_key, required_actions, MAX_RACES};
 use crate::table::Table;
-use crate::tx::{Expr, Tx};
+use crate::tx::{backoff, Expr, Tx};
 
 store! {
     /// All-or-nothing account creation.
@@ -121,24 +121,41 @@ impl Provisioner for DynamoProvisioner {
             ));
         }
         let table = &self.table;
-        let mut tx = Tx::new();
-        let accepted = accept(table, &mut tx, invitation);
-        let new = create_account(table, &mut tx, &account, false).await?;
-        let org = tx.check(table, org_key(invitation.org_id), Expr::live());
-        let (membership, _) = create_member(
-            table,
-            &mut tx,
-            invitation.org_id,
-            new.user.user_id,
-            invitation.role,
-            MemberStatus::Active,
-        )?;
-        match table.commit(tx).await {
-            Ok(()) => Ok((new.user, membership)),
-            Err(e) if e.failed_at(accepted) || e.failed_at(org) => Err(no_longer_valid()),
-            Err(e) if new.email_taken(&e) => Err(email_taken()),
-            Err(e) => Err(e.unexpected("redeem invitation")),
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let accepted = accept(table, &mut tx, invitation);
+            let new = create_account(table, &mut tx, &account, false).await?;
+            let org = tx.check(table, org_key(invitation.org_id), Expr::live());
+            let (membership, _) = create_member(
+                table,
+                &mut tx,
+                invitation.org_id,
+                new.user.user_id,
+                invitation.role,
+                MemberStatus::Active,
+            )?;
+            let realm_check = required_actions::stage_new_member_actions(
+                table,
+                &mut tx,
+                invitation.org_id,
+                new.user.user_id,
+                true,
+                &[],
+            )
+            .await?;
+            match table.commit(tx).await {
+                Ok(()) => return Ok((new.user, membership)),
+                Err(e) if e.failed_at(accepted) || e.failed_at(org) => {
+                    return Err(no_longer_valid());
+                }
+                Err(e) if new.email_taken(&e) => return Err(email_taken()),
+                Err(e) if realm_check.is_some_and(|idx| e.failed_at(idx)) => {
+                    backoff(attempt).await;
+                }
+                Err(e) => return Err(e.unexpected("redeem invitation")),
+            }
         }
+        Err(lost_race("invitation"))
     }
 
     async fn join_organization_from_invitation(
@@ -147,25 +164,42 @@ impl Provisioner for DynamoProvisioner {
         invitation: &Invitation,
     ) -> Result<Membership, Error> {
         let table = &self.table;
-        let mut tx = Tx::new();
-        let accepted = accept(table, &mut tx, invitation);
-        let org = tx.check(table, org_key(invitation.org_id), Expr::live());
-        check_join(table, &mut tx, invitation.org_id, user_id).await?;
-        let (membership, member) = create_member(
-            table,
-            &mut tx,
-            invitation.org_id,
-            user_id,
-            invitation.role,
-            MemberStatus::Active,
-        )?;
-        match table.commit(tx).await {
-            Ok(()) => Ok(membership),
-            Err(e) if e.failed_at(accepted) || e.failed_at(org) => Err(no_longer_valid()),
-            Err(e) if e.failed_at(member) => {
-                Err(Error::bad_request("already a member of this organization"))
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let accepted = accept(table, &mut tx, invitation);
+            let org = tx.check(table, org_key(invitation.org_id), Expr::live());
+            check_join(table, &mut tx, invitation.org_id, user_id).await?;
+            let (membership, member) = create_member(
+                table,
+                &mut tx,
+                invitation.org_id,
+                user_id,
+                invitation.role,
+                MemberStatus::Active,
+            )?;
+            let realm_check = required_actions::stage_new_member_actions(
+                table,
+                &mut tx,
+                invitation.org_id,
+                user_id,
+                true,
+                &[],
+            )
+            .await?;
+            match table.commit(tx).await {
+                Ok(()) => return Ok(membership),
+                Err(e) if e.failed_at(accepted) || e.failed_at(org) => {
+                    return Err(no_longer_valid());
+                }
+                Err(e) if e.failed_at(member) => {
+                    return Err(Error::bad_request("already a member of this organization"));
+                }
+                Err(e) if realm_check.is_some_and(|idx| e.failed_at(idx)) => {
+                    backoff(attempt).await;
+                }
+                Err(e) => return Err(e.unexpected("the user does not exist")),
             }
-            Err(e) => Err(e.unexpected("the user does not exist")),
         }
+        Err(lost_race("invitation"))
     }
 }

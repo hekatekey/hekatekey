@@ -741,6 +741,114 @@ async fn lambda_keycloak_realm_discovery_client_and_token_e2e_inner() {
         "realm token verification failed: {verified:?}"
     );
 
+    // Verify RequiredActionStore and DirectoryStore are active on DynamoDB
+    // (no 501 Not Implemented on Lambda + DynamoDB).
+    let req_actions = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            "/admin/realms/acme/authentication/required-actions",
+            REAL_IP,
+            &[(AUTHORIZATION.as_str(), &kc_bearer)],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    assert_eq!(req_actions.status(), StatusCode::OK);
+    let actions_json = body_json(&req_actions);
+    let mut update_pw = actions_json
+        .as_array()
+        .expect("required-actions array")
+        .iter()
+        .find(|entry| entry["alias"] == "UPDATE_PASSWORD")
+        .expect("UPDATE_PASSWORD action")
+        .clone();
+    update_pw["defaultAction"] = json!(true);
+    let put_action = invoke(
+        &mut app,
+        make_request(
+            Method::PUT,
+            "/admin/realms/acme/authentication/required-actions/UPDATE_PASSWORD",
+            REAL_IP,
+            &[
+                (AUTHORIZATION.as_str(), &kc_bearer),
+                (CONTENT_TYPE.as_str(), "application/json"),
+            ],
+            LambdaBody::Text(update_pw.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(put_action.status(), StatusCode::NO_CONTENT);
+
+    let create_ldap = invoke(
+        &mut app,
+        make_request(
+            Method::POST,
+            "/admin/realms/acme/components",
+            REAL_IP,
+            &[
+                (AUTHORIZATION.as_str(), &kc_bearer),
+                (CONTENT_TYPE.as_str(), "application/json"),
+            ],
+            LambdaBody::Text(
+                json!({
+                    "name": "corp-ldap",
+                    "providerId": "ldap",
+                    "providerType": "org.keycloak.storage.UserStorageProvider",
+                    "config": {
+                        "vendor": ["other"],
+                        "connectionUrl": ["ldaps://ldap.example.test:636"],
+                        "usersDn": ["ou=people,dc=example,dc=test"],
+                        "bindDn": ["cn=reader,dc=example,dc=test"],
+                        "bindCredential": ["ldap-bind-secret"],
+                        "editMode": ["READ_ONLY"],
+                        "enabled": ["false"]
+                    }
+                })
+                .to_string(),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(create_ldap.status(), StatusCode::CREATED);
+    let ldap_location = create_ldap
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("component Location header");
+    let comp_id = ldap_location
+        .rsplit('/')
+        .next()
+        .expect("component id")
+        .to_string();
+
+    let get_ldap = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            &format!("/admin/realms/acme/components/{comp_id}"),
+            REAL_IP,
+            &[(AUTHORIZATION.as_str(), &kc_bearer)],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    assert_eq!(get_ldap.status(), StatusCode::OK);
+    assert_eq!(body_json(&get_ldap)["name"], "corp-ldap");
+
+    let del_ldap = invoke(
+        &mut app,
+        make_request(
+            Method::DELETE,
+            &format!("/admin/realms/acme/components/{comp_id}"),
+            REAL_IP,
+            &[(AUTHORIZATION.as_str(), &kc_bearer)],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    assert_eq!(del_ldap.status(), StatusCode::NO_CONTENT);
+
     drop(app);
     drop_table(&database_url).await;
 }
