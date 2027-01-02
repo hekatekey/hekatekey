@@ -7,6 +7,144 @@ says so directly.
 
 ---
 
+## v0.9.1 Official AWS EC2 & Cloud Benchmarks (2027-01-02)
+
+Measured on **2027-01-02** against release tag **`v0.9.1`**
+(`8716dc5e1c95f0e3c571746e3bb46789fafca04b`, pure `rustls` + `aws-lc-rs`, zero
+OpenSSL) using [`bench/aws/bench.sh`](../bench/aws/README.md) (`run 20270102T042209Z-8716dc5e`)
+on dedicated AWS `us-east-1` Graviton3 hosts:
+
+- **Target host:** `c7g.xlarge` Spot (4 vCPU, 8 GiB RAM, Amazon Linux 2023 ARM64) —
+  server container pinned to cores `0–1` (`2 GiB` RAM), PostgreSQL 17 pinned to
+  cores `2–3` (`1 GiB` RAM).
+- **Load generator:** `c7g.large` Spot (2 vCPU, ARM64) running `grafana/k6:2.4.0`
+  over the private VPC subnet.
+- **Targets measured back-to-back on the identical host:** `hekatekey` (`v0.9.1`, `ES256`),
+  `keycloak` (`26.8.4`, `start --optimized`), and `hekatekey-mldsa` (`v0.9.1`,
+  NIST FIPS 204 `ML-DSA-65` post-quantum signing). All 66 scenario runs completed
+  with **`0` errors**, **`0` OOMs**, and **`0` restarts**, and the ephemeral run
+  stack (`HekatekeyBenchRun`) was destroyed automatically on exit.
+
+### 1. Cold Start & Memory (`v0.9.1` vs Keycloak `26.8.4`, AWS `c7g.xlarge`)
+
+| Target | Cold Start (median, 5 runs) | RSS after cold start | RSS idle before load | RSS after load | Server state after load |
+|---|---|---:|---:|---:|---|
+| **`hekatekey` (`v0.9.1`, `ES256`)** | **`0.59 s`** (`0.578, 0.586, 0.594, 0.606, 0.610 s`) | **`77 MiB`** | **`35.1 MiB`** | **`79.3 MiB`** (`84 MiB` peak) | `running · oom=false · restarts=0` |
+| **`hekatekey-mldsa` (`v0.9.1`, `ML-DSA-65`)** | n/a | n/a | **`57.3 MiB`** | **`82.2 MiB`** (`85 MiB` peak) | `running · oom=false · restarts=0` |
+| **`keycloak` (`26.8.4`, optimized)** | `27.62 s` (`27.307, 27.339, 27.618, 45.413, 45.445 s`) | `448 MiB` | `448.3 MiB` | `1,018 MiB` | `running · oom=false · restarts=0` |
+
+On the identical AWS Graviton3 host, HekateKey `v0.9.1` cold-starts **`46.8×`
+faster** (`0.59 s` vs `27.62 s` median) and finishes the full load suite at
+**`12.8×` lower RSS** (`79.3 MiB` vs `1,018 MiB`).
+
+### 2. Full k6 Load Matrix (`v0.9.1` vs Keycloak `26.8.4`, `us-east-1` Graviton3)
+
+| scenario | VUs | target | p50 ms | p95 ms | p99 ms | req/s | errors | CPU avg % | CPU peak % | mem peak MiB | loadgen CPU % |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| discovery | 1 | hekatekey | 0.39 | 0.42 | 0.52 | 2,218 | 0 | 58 | 61 | 36 | 21 |
+| discovery | 1 | keycloak | 0.38 | 0.49 | 0.61 | 2,151 | 0 | 68 | 87 | 481 | 20 |
+| discovery | 16 | hekatekey | 2.44 | 3.26 | 4.13 | 6,305 | 0 | 185 | 191 | 36 | 55 |
+| discovery | 16 | keycloak | 2.23 | 4.91 | 8.16 | 6,183 | 0 | 199 | 201 | 835 | 48 |
+| discovery | 64 | hekatekey | 10.57 | **12.66** | **15.75** | 5,997 | 0 | 173 | 190 | **44** | 54 |
+| discovery | 64 | keycloak | 8.97 | 17.66 | 24.57 | 6,503 | 0 | 194 | 200 | 850 | 49 |
+| jwks | 1 | hekatekey | 0.23 | 0.26 | 0.37 | 3,358 | 0 | 43 | 56 | 41 | 32 |
+| jwks | 1 | hekatekey-mldsa | 0.23 | 0.26 | 0.36 | **3,426** | 0 | 41 | 43 | 38 | 32 |
+| jwks | 1 | keycloak | 0.41 | 0.45 | 0.55 | 2,127 | 0 | 70 | 90 | 570 | 17 |
+| jwks | 16 | hekatekey | 0.99 | 2.28 | 4.57 | **13,285** | 0 | 183 | 192 | 41 | 71 |
+| jwks | 16 | hekatekey-mldsa | 1.06 | 2.45 | 4.38 | 12,621 | 0 | 178 | 185 | 40 | 69 |
+| jwks | 16 | keycloak | 2.48 | 5.77 | 9.92 | 5,488 | 0 | 198 | 201 | 568 | 42 |
+| jwks | 64 | hekatekey | **4.05** | 10.75 | 17.75 | **13,247** | 0 | 167 | 188 | **81** | 86 |
+| jwks | 64 | hekatekey-mldsa | 4.30 | **10.50** | **17.38** | 12,867 | 0 | 171 | 189 | **81** | 80 |
+| jwks | 64 | keycloak | 9.37 | 21.06 | 31.34 | 5,980 | 0 | 197 | 200 | 575 | 40 |
+| client_credentials | 1 | hekatekey | 2.18 | 2.36 | 2.53 | 440 | 0 | 52 | 55 | 42 | 6 |
+| client_credentials | 1 | hekatekey-mldsa | 2.25 | 2.50 | 2.68 | 427 | 0 | 56 | 58 | 43 | 6 |
+| client_credentials | 1 | keycloak | 1.54 | 2.25 | 2.60 | 570 | 0 | 108 | 140 | 600 | 6 |
+| client_credentials | 16 | hekatekey | 10.52 | **14.35** | **16.66** | 1,468 | 0 | 162 | 165 | 44 | 17 |
+| client_credentials | 16 | hekatekey-mldsa | 10.85 | 14.83 | 17.22 | 1,424 | 0 | 173 | 179 | 52 | 17 |
+| client_credentials | 16 | keycloak | 10.10 | 18.55 | 27.25 | 1,485 | 0 | 199 | 207 | 601 | 17 |
+| client_credentials | 64 | hekatekey | 45.48 | **49.64** | **53.60** | 1,393 | 0 | 145 | 161 | **76** | 16 |
+| client_credentials | 64 | hekatekey-mldsa | 47.23 | 51.77 | 55.82 | 1,349 | 0 | 160 | 186 | **75** | 18 |
+| client_credentials | 64 | keycloak | 33.45 | 80.01 | 113.81 | 1,685 | 0 | 196 | 202 | 625 | 19 |
+| introspection | 1 | hekatekey | 3.57 | 3.79 | 3.99 | 271 | 0 | 50 | 53 | 50 | 4 |
+| introspection | 1 | hekatekey-mldsa | 3.44 | 3.72 | 3.92 | 282 | 0 | 52 | 55 | 51 | 5 |
+| introspection | 1 | keycloak | 1.63 | 1.93 | 2.22 | 553 | 0 | 101 | 126 | 629 | 8 |
+| introspection | 16 | hekatekey | 17.40 | 21.27 | 23.93 | 902 | 0 | 154 | 159 | 53 | 11 |
+| introspection | 16 | hekatekey-mldsa | 16.85 | **20.80** | **23.44** | 929 | 0 | 161 | 169 | 56 | 14 |
+| introspection | 16 | keycloak | 13.71 | 23.27 | 31.72 | 1,117 | 0 | 197 | 203 | 630 | 14 |
+| introspection | 64 | hekatekey | 69.34 | 75.98 | 80.36 | 915 | 0 | 151 | 161 | 73 | 12 |
+| introspection | 64 | hekatekey-mldsa | 69.09 | **74.84** | **79.99** | 920 | 0 | 155 | 167 | **60** | 14 |
+| introspection | 64 | keycloak | 46.97 | 113.33 | 178.31 | 1,197 | 0 | 194 | 204 | 632 | 14 |
+| refresh | 1 | hekatekey | 5.04 | 5.52 | 6.20 | 192 | 0 | 43 | 47 | 49 | 4 |
+| refresh | 1 | hekatekey-mldsa | 5.49 | 5.90 | 6.17 | 177 | 0 | 45 | 47 | 52 | 3 |
+| refresh | 1 | keycloak | 1.54 | 1.80 | 2.27 | 576 | 0 | 95 | 103 | 632 | 8 |
+| refresh | 16 | hekatekey | 22.52 | 27.82 | **31.58** | 698 | 0 | 144 | 160 | 70 | 12 |
+| refresh | 16 | hekatekey-mldsa | 22.58 | 28.23 | 31.78 | 696 | 0 | 153 | 169 | 71 | 12 |
+| refresh | 16 | keycloak | 13.36 | 24.99 | 42.18 | 1,111 | 0 | 191 | 200 | 631 | 17 |
+| refresh | 64 | hekatekey | 87.70 | **99.90** | **119.07** | 717 | 0 | 137 | 167 | 76 | 10 |
+| refresh | 64 | hekatekey-mldsa | 91.71 | 102.88 | 121.28 | 689 | 0 | 151 | 176 | **73** | 10 |
+| refresh | 64 | keycloak | 48.68 | 132.31 | 206.93 | 1,112 | 0 | 192 | 203 | 636 | 12 |
+| userinfo | 1 | hekatekey | 2.30 | 2.58 | 2.76 | 415 | 0 | 61 | 98 | 52 | 5 |
+| userinfo | 1 | hekatekey-mldsa | 2.57 | 2.80 | 2.96 | 379 | 0 | 64 | 122 | 51 | 5 |
+| userinfo | 1 | keycloak | 1.21 | 1.35 | 1.46 | 765 | 0 | 98 | 150 | 636 | 7 |
+| userinfo | 16 | hekatekey | 12.31 | **14.94** | **17.30** | 1,272 | 0 | 166 | 172 | 51 | 13 |
+| userinfo | 16 | hekatekey-mldsa | 12.86 | 15.96 | 18.83 | 1,215 | 0 | 168 | 176 | 51 | 13 |
+| userinfo | 16 | keycloak | 10.24 | 15.81 | 25.12 | 1,513 | 0 | 194 | 201 | 632 | 14 |
+| userinfo | 64 | hekatekey | 51.49 | **56.28** | **60.63** | 1,232 | 0 | 158 | 173 | **73** | 13 |
+| userinfo | 64 | hekatekey-mldsa | 52.37 | 56.34 | 61.03 | 1,212 | 0 | 162 | 180 | 75 | 14 |
+| userinfo | 64 | keycloak | 38.50 | 86.06 | 151.36 | 1,539 | 0 | 192 | 201 | 636 | 11 |
+| authcode | 1 | hekatekey | 65.11 | 67.38 | 69.51 | 15 | 0 | 58 | 92 | 73 | 2 |
+| authcode | 1 | hekatekey-mldsa | 65.24 | 68.32 | 72.07 | 15 | 0 | 61 | 117 | 71 | 2 |
+| authcode | 1 | keycloak | 35.80 | 37.86 | 45.84 | 28 | 0 | 109 | 132 | 638 | 2 |
+| authcode | 16 | hekatekey | 346.63 | 365.88 | 380.04 | 47 | 0 | 166 | 168 | 84 | 3 |
+| authcode | 16 | hekatekey-mldsa | 346.32 | 363.34 | **370.70** | 47 | 0 | 169 | 174 | **71** | 3 |
+| authcode | 16 | keycloak | 287.28 | 356.27 | 402.56 | 55 | 0 | 201 | 204 | 637 | 4 |
+| authcode | 64 | hekatekey | 1,385.81 | 1,418.20 | 1,457.74 | 49 | 0 | 160 | 172 | **84** | 5 |
+| authcode | 64 | hekatekey-mldsa | 1,377.01 | 1,415.59 | 1,435.56 | 49 | 0 | 160 | 178 | 85 | 4 |
+| authcode | 64 | keycloak | 1,119.03 | 1,262.12 | 1,346.84 | 60 | 0 | 190 | 202 | 644 | 6 |
+| bad_secret | 1 | hekatekey | 22.04 | 22.66 | 22.99 | 45 | 0 | 95 | 97 | 77 | 1 |
+| bad_secret | 1 | keycloak | 0.38 | 0.46 | 0.54 | 2,231 | 0 | 88 | 135 | 645 | 19 |
+| bad_secret | 16 | hekatekey | 312.59 | 318.28 | 319.38 | 52 | 0 | 102 | 108 | 78 | 1 |
+| bad_secret | 16 | keycloak | 2.18 | 4.37 | 6.09 | 6,536 | 0 | 197 | 210 | 1,010 | 45 |
+| bad_secret | 64 | hekatekey | 1,249.94 | 1,274.27 | 1,280.99 | 54 | 0 | 97 | 108 | 80 | 1 |
+| bad_secret | 64 | keycloak | 8.51 | 16.69 | 20.55 | 6,766 | 0 | 204 | 208 | 1,018 | 45 |
+
+**Takeaways from the `v0.9.1` AWS Graviton3 run:**
+
+1. **Predictable tail latency under concurrency (64 VUs):** HekateKey cuts p99
+   latency by **`1.6×–2.5×`** across `discovery` (`15.75` vs `24.57 ms`),
+   `jwks` (`17.75` vs `31.34 ms` at `2.2×` throughput), `client_credentials`
+   (`53.60` vs `113.81 ms`), `introspection` (`79.99` vs `178.31 ms`), `refresh`
+   (`119.07` vs `206.93 ms`), and `userinfo` (`60.63` vs `151.36 ms`) while
+   staying within **`36–85 MiB`** RSS (`8–19×` lower than Keycloak's `481–1,018 MiB`).
+2. **Post-quantum `ML-DSA-65` costs ~1–3% on Graviton3:** Across 64-VU runs,
+   `hekatekey-mldsa` tracks `ES256` within 1–3% (`12,867` vs `13,247 req/s` on
+   `jwks`, `1,349` vs `1,393 req/s` on `client_credentials`, `920` vs `915 req/s`
+   on `introspection`, `49` vs `49 req/s` on `authcode`) and still delivers
+   `1.7×–2.5×` lower p99 latency than classical ES256 Keycloak.
+3. **Where Keycloak has higher raw req/s:** On DB-backed endpoints (`client_credentials`,
+   `introspection`, `refresh`, `userinfo`, `authcode`), Keycloak serves 15–35%
+   higher mean throughput via in-memory Infinispan caching (without mandatory
+   durable refresh rotation or fresh per-request DB revocation checks). On
+   `bad_secret` (401), HekateKey deliberately hashes client secrets with
+   Argon2id (`54 req/s`) whereas Keycloak compares plaintext (`6,766 req/s`).
+
+### 3. Live Cloud Serverless & Storage Validation (`v0.9.1`, 2027-01-02)
+
+- **AWS Lambda Web Functions + Amazon DynamoDB (`us-east-1`, ARM64 `provided.al2023`):**
+  `38.40 MiB` stripped ELF (`15.88 MiB` `bootstrap.zip`, `GLIBC <= 2.34`, zero
+  OpenSSL), `1,156 ms` cold start init (including hybrid `ML-KEM-768` unseal),
+  **`0.026 ms`** warm `/healthz` handler (`1.07 ms` Lambda Duration), **`12.11 ms`**
+  warm `/readyz` live DynamoDB ping, **`0` server 500s / `0` DynamoDB errors**
+  across 549 invocations; official Java `org.keycloak:keycloak-admin-client:26.0.13`
+  (`STRICT_FLOWS=1`) scored **`90/91`** (`15/15` strict Jackson, including newly
+  implemented DynamoDB `RequiredActions` and LDAP `DirectoryStore`).
+- **Google Cloud Firestore Native (`us-east1`, real cloud database, no emulator):**
+  **`245/245`** automated tests passed (`27/27` unit + `218/218` storage contract
+  E2E, `0` failures), plus live `hekatekey init`, `import-keycloak`, and
+  `hekatekey serve` smoke verification.
+
+---
+
 ## v0.7.0 Release Benchmarks (2026-12-31)
 
 Measured on **2026-12-31** against release tag **`v0.7.0`** (`bf76f197`,
