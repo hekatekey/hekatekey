@@ -279,6 +279,22 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
     sign_in_realm_browser(&world, &browser, "grace@example.com", PASSWORD).await;
     sign_in_realm_browser(&world, &other_browser, "grace@example.com", PASSWORD).await;
 
+    // Signed in two hours ago, this browser first.
+    let signed_in_at = "SELECT min(auth_time) FROM hekatekey_sessions s \
+         JOIN hekatekey_users u USING (user_id) \
+         WHERE u.email = 'grace@example.com' AND s.revoked_at IS NULL";
+    sqlx::query(
+        "UPDATE hekatekey_sessions SET auth_time = auth_time - interval '2 hours' \
+         WHERE user_id = (SELECT user_id FROM hekatekey_users WHERE email = 'grace@example.com')",
+    )
+    .execute(world.db.pool())
+    .await
+    .unwrap();
+    let then: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(signed_in_at)
+        .fetch_one(world.db.pool())
+        .await
+        .unwrap();
+
     let page = browser.get("/realms/acme/account/signing-in").await;
     assert_eq!(page.status, 200);
     assert!(page.has("#password-change-form"), "{}", page.body);
@@ -335,6 +351,13 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
         .await;
     assert_eq!(changed.status, 200, "{}", changed.body);
     assert!(changed.has("#account-notice"), "{}", changed.body);
+
+    // The password is one factor: it does not make the sign-in a new one.
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(signed_in_at)
+        .fetch_one(world.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(now, then);
 
     // Other browser's session was revoked (redirected to login).
     let other_check = other_browser.get("/realms/acme/account/signing-in").await;

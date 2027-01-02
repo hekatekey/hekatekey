@@ -1718,8 +1718,8 @@ async fn post_change_password(
         }
     }
 
-    // Rotate the current browser session so subsequent console actions have a
-    // fresh sign-in proof and rotated session/CSRF token.
+    // Rotate the current browser session: it proves the new password. When and
+    // how its user signed in stays what it was.
     let mut cookies = Vec::new();
     let mut active_session = session.clone();
     let mut active_csrf = csrf.to_string();
@@ -1729,7 +1729,7 @@ async fn post_change_password(
             .await
         {
             let signed_in = SignedIn {
-                auth_time: Utc::now(),
+                auth_time: session.auth_time,
                 amr: session.amr.clone(),
                 remember_me: session.remember_me,
                 proof: held,
