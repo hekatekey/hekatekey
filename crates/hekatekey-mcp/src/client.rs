@@ -213,6 +213,18 @@ impl AdminClient {
             .await
     }
 
+    /// Perform an authenticated `DELETE` with a JSON request body (used by
+    /// Keycloak role-mapping removal endpoints).
+    pub async fn delete_json_with_body(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: Value,
+    ) -> Result<Value, McpError> {
+        self.request_json(Method::DELETE, path, query, Some(body), true)
+            .await
+    }
+
     /// Execute a lightweight `GET` probe (e.g., `/healthz`, `/readyz`, `/admin/seal`),
     /// returning status and optional JSON body even on non-2xx responses.
     pub async fn probe(&self, path: &str, authenticated: bool) -> Result<ProbeOutcome, McpError> {

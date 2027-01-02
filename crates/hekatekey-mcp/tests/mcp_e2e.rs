@@ -438,7 +438,7 @@ async fn full_stdio_lifecycle_and_admin_tools_with_bearer() {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     )
     .await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 63);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 73);
 
     // 5. health + discovery
     let health = tool_json(
