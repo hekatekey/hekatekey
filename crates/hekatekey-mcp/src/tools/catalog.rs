@@ -885,5 +885,161 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
             ),
             annotations: ToolAnnotations::destructive(false),
         },
+
+        // ── 11. Complementary Admin REST Lifecycle Operations (10) ──────────
+        ToolDefinition {
+            name: "hekatekey_remove_user_realm_roles",
+            description: "Remove one or more realm-level roles from a user (`DELETE /admin/realms/{realm}/users/{userId}/role-mappings/realm`). Resolves role UUIDs by name and rejects mismatched IDs.",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "userId": { "type": "string", "description": "User UUID." },
+                    "roles": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "id": { "type": "string" }
+                            },
+                            "required": ["name"],
+                            "additionalProperties": false
+                        },
+                        "description": "List of realm roles to remove (must include `name`; `id` is resolved automatically if omitted)."
+                    }
+                }),
+                &["realm", "userId", "roles"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_remove_user_from_group",
+            description: "Remove a user from a group (`DELETE /admin/realms/{realm}/users/{userId}/groups/{groupId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "userId": { "type": "string", "description": "User UUID." },
+                    "groupId": { "type": "string", "description": "Group UUID." }
+                }),
+                &["realm", "userId", "groupId"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_delete_group",
+            description: "Permanently delete a group from a realm (`DELETE /admin/realms/{realm}/groups/{groupId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "groupId": { "type": "string", "description": "Group UUID." }
+                }),
+                &["realm", "groupId"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_delete_realm_role",
+            description: "Permanently delete a realm-level role by name (`DELETE /admin/realms/{realm}/roles/{roleName}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "roleName": { "type": "string", "description": "Realm role name." }
+                }),
+                &["realm", "roleName"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_update_identity_provider",
+            description: "Update an existing OIDC, SAML, or social identity provider in a realm (`PUT /admin/realms/{realm}/identity-provider/instances/{alias}`). Secrets passed in `config.clientSecret` are never echoed in errors or outputs.",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "alias": { "type": "string", "description": "Existing identity provider alias." },
+                    "providerId": { "type": "string", "description": "Provider type or preset ID (e.g., `oidc`, `saml`, `google`, `github`)." },
+                    "displayName": { "type": "string", "description": "Optional display label on login pages." },
+                    "enabled": { "type": "boolean", "description": "Whether the provider is enabled." },
+                    "config": { "type": "object", "description": "Provider-specific configuration key-value map (`clientId`, `clientSecret`, `authorizationUrl`, etc.)." },
+                    "extra": { "type": "object", "description": "Additional Keycloak IdentityProviderRepresentation fields." }
+                }),
+                &["realm", "alias"],
+            ),
+            annotations: ToolAnnotations::mutating(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_create_idp_mapper",
+            description: "Create an attribute, claim, or role mapper on an identity provider (`POST /admin/realms/{realm}/identity-provider/instances/{alias}/mappers`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "alias": { "type": "string", "description": "Identity provider alias." },
+                    "name": { "type": "string", "description": "Unique mapper name." },
+                    "identityProviderMapper": { "type": "string", "description": "Mapper provider ID (e.g., `oidc-hardcoded-role-idp-mapper`, `oidc-role-idp-mapper`, `oidc-user-attribute-idp-mapper`, `saml-role-idp-mapper`)." },
+                    "config": { "type": "object", "description": "Mapper configuration key-value map (e.g., `syncMode`, `claim`, `claim.value`, `role`)." }
+                }),
+                &["realm", "alias", "name", "identityProviderMapper"],
+            ),
+            annotations: ToolAnnotations::mutating(false),
+        },
+        ToolDefinition {
+            name: "hekatekey_delete_idp_mapper",
+            description: "Permanently delete a mapper from an identity provider (`DELETE /admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mapperId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "alias": { "type": "string", "description": "Identity provider alias." },
+                    "mapperId": { "type": "string", "description": "Mapper UUID." }
+                }),
+                &["realm", "alias", "mapperId"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
+        ToolDefinition {
+            name: "hekatekey_send_execute_actions_email",
+            description: "Send an email asking a user to complete one or more required actions such as `UPDATE_PASSWORD` or `VERIFY_EMAIL` (`PUT /admin/realms/{realm}/users/{userId}/execute-actions-email`). Works with operator/realm-admin tokens or `wsk_` API keys with `realm-admin` scope; the target user must have an email address.",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "userId": { "type": "string", "description": "User UUID." },
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" },
+                        "description": "Required action aliases to demand (e.g., `[\"UPDATE_PASSWORD\"]`, `[\"VERIFY_EMAIL\"]`)."
+                    },
+                    "lifespan": { "type": "integer", "minimum": 1, "maximum": 2592000, "description": "Optional link lifetime in seconds (1..=2592000)." },
+                    "clientId": { "type": "string", "description": "Optional OAuth client_id query parameter." },
+                    "redirectUri": { "type": "string", "description": "Optional post-action redirect_uri query parameter." }
+                }),
+                &["realm", "userId", "actions"],
+            ),
+            annotations: ToolAnnotations::mutating(false),
+        },
+        ToolDefinition {
+            name: "hekatekey_list_user_credentials",
+            description: "List credential metadata (password, TOTP, passkeys, recovery codes — never secrets or hashes) for a user (`GET /admin/realms/{realm}/users/{userId}/credentials`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "userId": { "type": "string", "description": "User UUID." }
+                }),
+                &["realm", "userId"],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        ToolDefinition {
+            name: "hekatekey_delete_user_credential",
+            description: "Permanently remove a single credential (password, TOTP, passkey, or recovery codes) from a user (`DELETE /admin/realms/{realm}/users/{userId}/credentials/{credentialId}`).",
+            input_schema: schema(
+                json!({
+                    "realm": { "type": "string", "description": "Realm name." },
+                    "userId": { "type": "string", "description": "User UUID." },
+                    "credentialId": { "type": "string", "description": "Credential UUID (from `hekatekey_list_user_credentials`)." }
+                }),
+                &["realm", "userId", "credentialId"],
+            ),
+            annotations: ToolAnnotations::destructive(true),
+        },
     ]
 }

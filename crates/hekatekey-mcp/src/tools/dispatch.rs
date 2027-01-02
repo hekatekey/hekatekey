@@ -5,12 +5,12 @@ use serde_json::{json, Map, Value};
 
 use crate::client::AdminClient;
 use crate::error::McpError;
-use crate::security::validate_path_segment;
+use crate::security::{redact_secrets, validate_path_segment};
 
 use super::offline;
 use super::{
-    opt_bool, opt_object, opt_segment, opt_str, opt_str_array, push_pagination, req_segment,
-    req_str,
+    opt_bool, opt_i64, opt_object, opt_segment, opt_str, opt_str_array, push_pagination,
+    req_segment, req_str,
 };
 
 pub(super) async fn execute(
@@ -726,6 +726,98 @@ pub(super) async fn execute(
             }
         }
 
+        // ── 11. Complementary Admin REST Lifecycle Operations ───────────────
+        "hekatekey_remove_user_realm_roles" => remove_user_realm_roles(client, args).await,
+        "hekatekey_remove_user_from_group" => {
+            let realm = req_segment(args, "realm")?;
+            let user_id = req_segment(args, "userId")?;
+            let group_id = req_segment(args, "groupId")?;
+            client
+                .delete_json(
+                    &format!("/admin/realms/{realm}/users/{user_id}/groups/{group_id}"),
+                    &[],
+                )
+                .await
+        }
+        "hekatekey_delete_group" => {
+            let realm = req_segment(args, "realm")?;
+            let group_id = req_segment(args, "groupId")?;
+            client
+                .delete_json(&format!("/admin/realms/{realm}/groups/{group_id}"), &[])
+                .await
+        }
+        "hekatekey_delete_realm_role" => {
+            let realm = req_segment(args, "realm")?;
+            let role_name = req_segment(args, "roleName")?;
+            client
+                .delete_json(&format!("/admin/realms/{realm}/roles/{role_name}"), &[])
+                .await
+        }
+        "hekatekey_update_identity_provider" => update_identity_provider(client, args).await,
+        "hekatekey_create_idp_mapper" => {
+            let realm = req_segment(args, "realm")?;
+            let raw_alias = req_str(args, "alias")?;
+            let alias = validate_path_segment("alias", raw_alias)?;
+            let name = req_str(args, "name")?;
+            let mapper_type = req_str(args, "identityProviderMapper")?;
+            let mut body = Map::new();
+            body.insert("name".into(), Value::String(name.into()));
+            body.insert(
+                "identityProviderAlias".into(),
+                Value::String(raw_alias.into()),
+            );
+            body.insert(
+                "identityProviderMapper".into(),
+                Value::String(mapper_type.into()),
+            );
+            let config = opt_object(args, "config")?.cloned().unwrap_or_default();
+            body.insert("config".into(), Value::Object(config));
+            client
+                .post_json(
+                    &format!("/admin/realms/{realm}/identity-provider/instances/{alias}/mappers"),
+                    &[],
+                    Some(Value::Object(body)),
+                )
+                .await
+        }
+        "hekatekey_delete_idp_mapper" => {
+            let realm = req_segment(args, "realm")?;
+            let alias = req_segment(args, "alias")?;
+            let mapper_id = req_segment(args, "mapperId")?;
+            client
+                .delete_json(
+                    &format!(
+                        "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mapper_id}"
+                    ),
+                    &[],
+                )
+                .await
+        }
+        "hekatekey_send_execute_actions_email" => send_execute_actions_email(client, args).await,
+        "hekatekey_list_user_credentials" => {
+            let realm = req_segment(args, "realm")?;
+            let user_id = req_segment(args, "userId")?;
+            let mut value = client
+                .get_json(
+                    &format!("/admin/realms/{realm}/users/{user_id}/credentials"),
+                    &[],
+                )
+                .await?;
+            redact_credential_secrets(&mut value);
+            Ok(value)
+        }
+        "hekatekey_delete_user_credential" => {
+            let realm = req_segment(args, "realm")?;
+            let user_id = req_segment(args, "userId")?;
+            let credential_id = req_segment(args, "credentialId")?;
+            client
+                .delete_json(
+                    &format!("/admin/realms/{realm}/users/{user_id}/credentials/{credential_id}"),
+                    &[],
+                )
+                .await
+        }
+
         other => Err(McpError::UnknownTool(other.to_string())),
     }
 }
@@ -980,12 +1072,11 @@ async fn update_pqc_settings(
         .await
 }
 
-async fn assign_user_realm_roles(
+async fn resolve_realm_roles(
     client: &AdminClient,
+    realm: &str,
     args: &Map<String, Value>,
-) -> Result<Value, McpError> {
-    let realm = req_segment(args, "realm")?;
-    let user_id = req_segment(args, "userId")?;
+) -> Result<Vec<Value>, McpError> {
     let raw_roles = args
         .get("roles")
         .and_then(Value::as_array)
@@ -1022,6 +1113,16 @@ async fn assign_user_realm_roles(
         }
         resolved.push(json!({ "id": looked_up_id, "name": name }));
     }
+    Ok(resolved)
+}
+
+async fn assign_user_realm_roles(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let realm = req_segment(args, "realm")?;
+    let user_id = req_segment(args, "userId")?;
+    let resolved = resolve_realm_roles(client, &realm, args).await?;
 
     client
         .post_json(
@@ -1030,6 +1131,145 @@ async fn assign_user_realm_roles(
             Some(Value::Array(resolved)),
         )
         .await
+}
+
+async fn remove_user_realm_roles(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let realm = req_segment(args, "realm")?;
+    let user_id = req_segment(args, "userId")?;
+    let resolved = resolve_realm_roles(client, &realm, args).await?;
+
+    client
+        .delete_json_with_body(
+            &format!("/admin/realms/{realm}/users/{user_id}/role-mappings/realm"),
+            &[],
+            Value::Array(resolved),
+        )
+        .await
+}
+
+async fn update_identity_provider(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let realm = req_segment(args, "realm")?;
+    let raw_alias = req_str(args, "alias")?;
+    let alias = validate_path_segment("alias", raw_alias)?;
+
+    let mut body = merged_extra(args)?;
+    body.insert("alias".into(), Value::String(raw_alias.into()));
+    copy_opt_str(args, &mut body, "providerId")?;
+    copy_opt_str(args, &mut body, "displayName")?;
+    copy_opt_bool(args, &mut body, "enabled")?;
+    if let Some(config) = opt_object(args, "config")? {
+        body.insert("config".into(), Value::Object(config.clone()));
+    }
+
+    // Collect any clientSecret supplied in config so it is scrubbed from errors/outputs.
+    let secret_to_scrub: Option<String> = body
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("clientSecret"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "**********")
+        .map(str::to_string);
+
+    let result = client
+        .put_json(
+            &format!("/admin/realms/{realm}/identity-provider/instances/{alias}"),
+            &[],
+            Some(Value::Object(body)),
+        )
+        .await;
+
+    match result {
+        Ok(mut val) => {
+            if let Some(cfg) = val.get_mut("config").and_then(Value::as_object_mut) {
+                if cfg
+                    .get("clientSecret")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty() && s != "**********")
+                {
+                    cfg.insert("clientSecret".into(), Value::String("[REDACTED]".into()));
+                }
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            if let Some(ref secret) = secret_to_scrub {
+                let scrubbed = redact_secrets(&err.to_string(), &[secret.as_str()]);
+                Err(match err {
+                    McpError::Api { status, .. } => McpError::Api {
+                        status,
+                        message: scrubbed,
+                    },
+                    McpError::Transport(_) => McpError::Transport(scrubbed),
+                    other => other,
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+const MAX_EXECUTE_ACTIONS_LIFESPAN_SECS: i64 = 2_592_000;
+
+async fn send_execute_actions_email(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let realm = req_segment(args, "realm")?;
+    let user_id = req_segment(args, "userId")?;
+    let actions = opt_str_array(args, "actions")?;
+    if actions.is_empty() {
+        return Err(McpError::InvalidArgument {
+            field: "actions".into(),
+            reason: "required non-empty array of required action aliases".into(),
+        });
+    }
+
+    let mut query: Vec<(&'static str, String)> = Vec::new();
+    if let Some(lifespan) = opt_i64(args, "lifespan")? {
+        if !(1..=MAX_EXECUTE_ACTIONS_LIFESPAN_SECS).contains(&lifespan) {
+            return Err(McpError::InvalidArgument {
+                field: "lifespan".into(),
+                reason: format!(
+                    "must be between 1 and {MAX_EXECUTE_ACTIONS_LIFESPAN_SECS} seconds"
+                ),
+            });
+        }
+        query.push(("lifespan", lifespan.to_string()));
+    }
+    push_opt_str(args, "clientId", "client_id", &mut query)?;
+    push_opt_str(args, "redirectUri", "redirect_uri", &mut query)?;
+
+    client
+        .put_json(
+            &format!("/admin/realms/{realm}/users/{user_id}/execute-actions-email"),
+            &query,
+            Some(json!(actions)),
+        )
+        .await
+}
+
+/// Defensively strip any secret-bearing fields from credential representations.
+fn redact_credential_secrets(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                redact_credential_secrets(item);
+            }
+        }
+        Value::Object(map) => {
+            for secret_key in ["secretData", "value", "hashedSaltedValue", "salt"] {
+                map.remove(secret_key);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn req_object<'a>(

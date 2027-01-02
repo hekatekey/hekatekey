@@ -1,6 +1,6 @@
 # Hekatekey MCP Server (`hekatekey mcp`)
 
-Hekatekey ships an official **Model Context Protocol (MCP)** server built directly into the `hekatekey` binary (`hekatekey mcp`) and library crate (`hekatekey-mcp`). It speaks line-delimited **JSON-RPC 2.0 over `stdio`** (MCP `2025-11-25`, `2025-06-18`, and `2024-11-05`) and exposes **63 administrative, AI agent lifecycle, offline PQC/JWT inspection, federation, authentication flow, UMA 2.0, and audit tools (`v0.9.1+`)**, plus MCP resources and prompts.
+Hekatekey ships an official **Model Context Protocol (MCP)** server built directly into the `hekatekey` binary (`hekatekey mcp`) and library crate (`hekatekey-mcp`). It speaks line-delimited **JSON-RPC 2.0 over `stdio`** (MCP `2025-11-25`, `2025-06-18`, and `2024-11-05`) and exposes **73 administrative, AI agent lifecycle, offline PQC/JWT inspection, federation, authentication flow, UMA 2.0, and audit tools (`v0.9.1+`)**, plus MCP resources and prompts.
 
 All diagnostic logs are written exclusively to `stderr`, keeping `stdout` strictly reserved for JSON-RPC 2.0 frames.
 
@@ -16,7 +16,7 @@ The MCP server is an authenticated API client, never a bypass around Hekatekey a
 - **Pure-Rust TLS (`rustls`):** Uses the workspace `rustls` stack backed by `aws-lc-rs` (TLS 1.3 with post-quantum hybrid `X25519MLKEM768` key exchange; zero `openssl-sys`).
 - **HTTPS Enforcement:** Refuses plain `http://` for any non-loopback host by default. Loopback addresses (`localhost`, `127.0.0.1`, `::1`) are allowed over `http://` for local development; non-loopback `http://` requires explicitly opting in with `--allow-insecure-http`.
 - **No Automatic Redirects:** HTTP redirects are disabled (`redirect::Policy::none()`) to prevent redirect-based SSRF and `Authorization` header leakage.
-- **Strict Path-Segment Validation:** Every identifier interpolated into a URL path (`realm`, `userId`, `clientUuid`, `agentId`, `scopeId`, `alias`, `flowAlias`, `groupId`, `role_name`) is validated against path traversal (`..`, `.`), separators (`/`, `\`), query/fragment delimiters (`?`, `#`), raw `%` double-encoding attempts, NUL bytes, and ASCII control characters before RFC 3986 percent-encoding.
+- **Strict Path-Segment Validation:** Every identifier interpolated into a URL path (`realm`, `userId`, `clientUuid`, `agentId`, `scopeId`, `alias`, `mapperId`, `credentialId`, `flowAlias`, `groupId`, `roleName`) is validated against path traversal (`..`, `.`), separators (`/`, `\`), query/fragment delimiters (`?`, `#`), raw `%` double-encoding attempts, NUL bytes, and ASCII control characters before RFC 3986 percent-encoding.
 - **No Private Key Material in JWKs:** `hekatekey_compute_jwk_thumbprint` and `hekatekey_register_agent` strictly reject any JWK carrying private or symmetric key members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, `priv`, `seed`) before computing or transmitting anything, and never echo private member values in errors.
 - **No Arbitrary SSRF:** `hekatekey_check_discovery` always targets the configured `HEKATEKEY_URL` base URL (plus optional validated `realm` path segment) rather than arbitrary caller-supplied hosts.
 - **Bounded Memory:** Incoming JSON-RPC frames, upstream HTTP responses, and compact JSON tool outputs are each capped at **4 MiB**.
@@ -119,7 +119,7 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 
 ---
 
-## Tool Catalog (63 Tools, `v0.9.1+`)
+## Tool Catalog (73 Tools, `v0.9.1+`)
 
 ### 1. Health, Discovery, PQC & Global Settings
 
@@ -167,6 +167,9 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | `hekatekey_update_user` | `destructive` | Update a user (`enabled: true` also clears temporary brute-force lockouts). |
 | `hekatekey_delete_user` | `destructive` | Permanently delete a user. |
 | `hekatekey_reset_user_password` | `destructive` | Set or reset a user's password (permanent or temporary). |
+| `hekatekey_send_execute_actions_email` | `mutating` | Send an execute-actions email (`UPDATE_PASSWORD`, `VERIFY_EMAIL`, etc.) with optional `lifespan`, `clientId`, and `redirectUri`. |
+| `hekatekey_list_user_credentials` | `read-only` | List a user's credential metadata (password, TOTP, passkeys, recovery codes — never secrets or hashes). |
+| `hekatekey_delete_user_credential` | `destructive` | Permanently remove a single credential from a user by credential UUID. |
 | `hekatekey_list_user_sessions` | `read-only` | List active sessions for a user. |
 | `hekatekey_logout_user` | `destructive` | Revoke all active sessions for a user. |
 | `hekatekey_brute_force_status` | `read-only` | Inspect brute-force failure counts and lockout status for a user. |
@@ -193,10 +196,14 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | --- | --- | --- |
 | `hekatekey_list_realm_roles` | `read-only` | List realm-level roles. |
 | `hekatekey_create_realm_role` | `mutating` | Create a realm-level role. |
+| `hekatekey_delete_realm_role` | `destructive` | Permanently delete a realm-level role by name. |
 | `hekatekey_assign_user_realm_roles` | `destructive` | Assign realm roles to a user (resolves role UUIDs by name and rejects mismatched IDs). |
+| `hekatekey_remove_user_realm_roles` | `destructive` | Remove realm roles from a user (resolves role UUIDs by name and rejects mismatched IDs). |
 | `hekatekey_list_groups` | `read-only` | List groups in a realm. |
 | `hekatekey_create_group` | `mutating` | Create a top-level group in a realm. |
+| `hekatekey_delete_group` | `destructive` | Permanently delete a group from a realm. |
 | `hekatekey_add_user_to_group` | `mutating` | Add a user to a group. |
+| `hekatekey_remove_user_from_group` | `destructive` | Remove a user from a group. |
 | `hekatekey_list_default_groups` | `read-only` | List default groups automatically assigned to new users in a realm. |
 | `hekatekey_add_default_group` | `mutating` | Add a group to a realm's default groups. |
 | `hekatekey_remove_default_group` | `destructive` | Remove a group from a realm's default groups. |
@@ -209,8 +216,11 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | `hekatekey_create_organization` | `mutating` | Create an Organization with optional verified email domains. |
 | `hekatekey_list_identity_providers` | `read-only` | List configured external OIDC, SAML, and social identity providers. |
 | `hekatekey_create_identity_provider` | `mutating` | Create an OIDC, SAML, or social identity provider preset. |
+| `hekatekey_update_identity_provider` | `mutating` | Update an existing OIDC, SAML, or social identity provider (client secrets are scrubbed from errors and outputs). |
 | `hekatekey_delete_identity_provider` | `destructive` | Permanently delete an OIDC or SAML identity provider and its mappers. |
 | `hekatekey_list_idp_mappers` | `read-only` | List attribute/claim/role mappers attached to an identity provider. |
+| `hekatekey_create_idp_mapper` | `mutating` | Create an attribute, claim, or role mapper on an identity provider. |
+| `hekatekey_delete_idp_mapper` | `destructive` | Permanently delete an identity provider mapper by UUID. |
 
 ### 8. Authentication Flows & UMA 2.0 Authorization Services
 

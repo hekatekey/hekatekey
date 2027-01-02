@@ -275,7 +275,7 @@ mod tests {
     fn catalog_has_unique_names_and_strict_schemas() {
         let registry = ToolRegistry::new(false);
         let tools = registry.list();
-        assert_eq!(tools.len(), 63, "expected 63 registered MCP tools");
+        assert_eq!(tools.len(), 73, "expected 73 registered MCP tools");
 
         let mut names = HashSet::new();
         for tool in &tools {
@@ -370,6 +370,7 @@ mod tests {
             "hekatekey_list_agents",
             "hekatekey_whoami",
             "hekatekey_list_default_groups",
+            "hekatekey_list_user_credentials",
         ] {
             assert!(
                 ro.list().iter().any(|t| t.name == ro_tool),
@@ -387,6 +388,15 @@ mod tests {
             "hekatekey_delete_client_scope",
             "hekatekey_delete_identity_provider",
             "hekatekey_rotate_client_secret",
+            "hekatekey_remove_user_realm_roles",
+            "hekatekey_remove_user_from_group",
+            "hekatekey_delete_group",
+            "hekatekey_delete_realm_role",
+            "hekatekey_update_identity_provider",
+            "hekatekey_create_idp_mapper",
+            "hekatekey_delete_idp_mapper",
+            "hekatekey_send_execute_actions_email",
+            "hekatekey_delete_user_credential",
         ] {
             assert!(
                 !ro.list().iter().any(|t| t.name == mutating_tool),

@@ -219,7 +219,32 @@ async fn start_mock_server() -> (String, Arc<Captured>) {
         )
         .route(
             "/admin/realms/{realm}/identity-provider/instances/{alias}",
-            delete({
+            put({
+                let cap = cap.clone();
+                move |Path((realm, alias)): Path<(String, String)>, Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "PUT".into(),
+                            format!("/admin/realms/{realm}/identity-provider/instances/{alias}"),
+                            Some(body.clone()),
+                        ));
+                        if alias == "fail-idp" {
+                            let sec = body
+                                .get("config")
+                                .and_then(|c| c.get("clientSecret"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("invalid idp config for secret {sec}") })),
+                            );
+                        }
+                        (StatusCode::OK, Json(body))
+                    }
+                }
+            })
+            .delete({
                 let cap = cap.clone();
                 move |Path((realm, alias)): Path<(String, String)>| {
                     let cap = cap.clone();
@@ -227,6 +252,166 @@ async fn start_mock_server() -> (String, Arc<Captured>) {
                         cap.requests.lock().unwrap().push((
                             "DELETE".into(),
                             format!("/admin/realms/{realm}/identity-provider/instances/{alias}"),
+                            None,
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers",
+            post({
+                let cap = cap.clone();
+                move |Path((realm, alias)): Path<(String, String)>, Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "POST".into(),
+                            format!(
+                                "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers"
+                            ),
+                            Some(body.clone()),
+                        ));
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({ "id": "map-1", "name": body["name"], "identityProviderAlias": body["identityProviderAlias"] })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mid}",
+            delete({
+                let cap = cap.clone();
+                move |Path((realm, alias, mid)): Path<(String, String, String)>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "DELETE".into(),
+                            format!(
+                                "/admin/realms/{realm}/identity-provider/instances/{alias}/mappers/{mid}"
+                            ),
+                            None,
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/roles/{name}",
+            get(|Path((_realm, name)): Path<(String, String)>| async move {
+                Json(json!({ "id": format!("role-id-{name}"), "name": name }))
+            })
+            .delete({
+                let cap = cap.clone();
+                move |Path((realm, name)): Path<(String, String)>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "DELETE".into(),
+                            format!("/admin/realms/{realm}/roles/{name}"),
+                            None,
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/users/{uid}/role-mappings/realm",
+            delete({
+                let cap = cap.clone();
+                move |Path((realm, uid)): Path<(String, String)>, Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "DELETE".into(),
+                            format!("/admin/realms/{realm}/users/{uid}/role-mappings/realm"),
+                            Some(body),
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/users/{uid}/groups/{gid}",
+            delete({
+                let cap = cap.clone();
+                move |Path((realm, uid, gid)): Path<(String, String, String)>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "DELETE".into(),
+                            format!("/admin/realms/{realm}/users/{uid}/groups/{gid}"),
+                            None,
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/groups/{gid}",
+            delete({
+                let cap = cap.clone();
+                move |Path((realm, gid)): Path<(String, String)>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "DELETE".into(),
+                            format!("/admin/realms/{realm}/groups/{gid}"),
+                            None,
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/users/{uid}/execute-actions-email",
+            put({
+                let cap = cap.clone();
+                move |Path((realm, uid)): Path<(String, String)>,
+                      Query(params): Query<std::collections::HashMap<String, String>>,
+                      Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "PUT".into(),
+                            format!("/admin/realms/{realm}/users/{uid}/execute-actions-email"),
+                            Some(json!({ "query": params, "actions": body })),
+                        ));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/users/{uid}/credentials",
+            get(|| async {
+                Json(json!([{
+                    "id": "cred-1",
+                    "type": "password",
+                    "createdDate": 1700000000000i64,
+                    "secretData": "MUST_BE_STRIPPED",
+                    "value": "MUST_ALSO_BE_STRIPPED"
+                }]))
+            }),
+        )
+        .route(
+            "/admin/realms/{realm}/users/{uid}/credentials/{cid}",
+            delete({
+                let cap = cap.clone();
+                move |Path((realm, uid, cid)): Path<(String, String, String)>| {
+                    let cap = cap.clone();
+                    async move {
+                        cap.requests.lock().unwrap().push((
+                            "DELETE".into(),
+                            format!("/admin/realms/{realm}/users/{uid}/credentials/{cid}"),
                             None,
                         ));
                         StatusCode::NO_CONTENT
@@ -629,6 +814,181 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
         )
         .await,
     );
+
+    // 10. Complementary Admin REST lifecycle tools (10 tools)
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_remove_user_realm_roles",
+            json!({
+                "realm": "acme",
+                "userId": "u-1",
+                "roles": [{ "name": "editor" }]
+            }),
+        )
+        .await,
+    );
+    assert!(captured.requests.lock().unwrap().iter().any(|(m, p, b)| {
+        m == "DELETE"
+            && p == "/admin/realms/acme/users/u-1/role-mappings/realm"
+            && b.as_ref().and_then(|v| v[0]["id"].as_str()) == Some("role-id-editor")
+    }));
+
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_remove_user_from_group",
+            json!({ "realm": "acme", "userId": "u-1", "groupId": "grp-1" }),
+        )
+        .await,
+    );
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_delete_group",
+            json!({ "realm": "acme", "groupId": "grp-1" }),
+        )
+        .await,
+    );
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_delete_realm_role",
+            json!({ "realm": "acme", "roleName": "editor" }),
+        )
+        .await,
+    );
+
+    // Update IdP: secret scrubbed from response AND from error body!
+    let idp_secret = "idp-client-secret-777";
+    let updated_idp = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_update_identity_provider",
+            json!({
+                "realm": "acme",
+                "alias": "okta-idp",
+                "displayName": "Okta Updated",
+                "config": { "clientId": "c1", "clientSecret": idp_secret }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated_idp["displayName"], "Okta Updated");
+    assert!(
+        !updated_idp.to_string().contains(idp_secret),
+        "clientSecret must be redacted in response: {updated_idp}"
+    );
+
+    let failed_idp = call_tool(
+        &server,
+        "hekatekey_update_identity_provider",
+        json!({
+            "realm": "acme",
+            "alias": "fail-idp",
+            "config": { "clientSecret": idp_secret }
+        }),
+    )
+    .await;
+    assert_eq!(failed_idp["result"]["isError"], true);
+    assert!(
+        !failed_idp.to_string().contains(idp_secret),
+        "clientSecret must be scrubbed from error: {failed_idp}"
+    );
+    assert!(
+        failed_idp.to_string().contains("[REDACTED]"),
+        "{failed_idp}"
+    );
+
+    // IdP mapper create & delete
+    let created_mapper = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_create_idp_mapper",
+            json!({
+                "realm": "acme",
+                "alias": "okta-idp",
+                "name": "admin-role-map",
+                "identityProviderMapper": "oidc-hardcoded-role-idp-mapper",
+                "config": { "role": "admin", "syncMode": "INHERIT" }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(created_mapper["id"], "map-1");
+
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_delete_idp_mapper",
+            json!({ "realm": "acme", "alias": "okta-idp", "mapperId": "map-1" }),
+        )
+        .await,
+    );
+
+    // Execute actions email (URL-encoded query params + lifespan validation)
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_send_execute_actions_email",
+            json!({
+                "realm": "acme",
+                "userId": "u-1",
+                "actions": ["UPDATE_PASSWORD"],
+                "lifespan": 3600,
+                "clientId": "app-web",
+                "redirectUri": "https://app.example.test/cb?x=1&y=2"
+            }),
+        )
+        .await,
+    );
+    assert!(captured.requests.lock().unwrap().iter().any(|(m, p, b)| {
+        m == "PUT"
+            && p == "/admin/realms/acme/users/u-1/execute-actions-email"
+            && b.as_ref().and_then(|v| v["query"]["lifespan"].as_str()) == Some("3600")
+            && b.as_ref().and_then(|v| v["query"]["redirect_uri"].as_str())
+                == Some("https://app.example.test/cb?x=1&y=2")
+    }));
+
+    for bad_lifespan in [0, -10, 3_000_000] {
+        let resp = call_tool(
+            &server,
+            "hekatekey_send_execute_actions_email",
+            json!({
+                "realm": "acme",
+                "userId": "u-1",
+                "actions": ["UPDATE_PASSWORD"],
+                "lifespan": bad_lifespan
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "bad lifespan {bad_lifespan}: {resp}"
+        );
+    }
+
+    // List user credentials (defensively strips secretData/value) + delete credential
+    let creds = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_list_user_credentials",
+            json!({ "realm": "acme", "userId": "u-1" }),
+        )
+        .await,
+    );
+    assert_eq!(creds[0]["id"], "cred-1");
+    assert!(!creds.to_string().contains("MUST_BE_STRIPPED"));
+    assert!(!creds.to_string().contains("MUST_ALSO_BE_STRIPPED"));
+
+    let _ = parsed_result(
+        &call_tool(
+            &server,
+            "hekatekey_delete_user_credential",
+            json!({ "realm": "acme", "userId": "u-1", "credentialId": "cred-1" }),
+        )
+        .await,
+    );
 }
 
 #[tokio::test]
@@ -675,6 +1035,47 @@ async fn read_only_and_path_traversal_guards_cover_all_new_tools() {
         (
             "hekatekey_rotate_client_secret",
             json!({ "realm": "acme", "clientUuid": "c1" }),
+        ),
+        (
+            "hekatekey_remove_user_realm_roles",
+            json!({ "realm": "acme", "userId": "u1", "roles": [{ "name": "editor" }] }),
+        ),
+        (
+            "hekatekey_remove_user_from_group",
+            json!({ "realm": "acme", "userId": "u1", "groupId": "g1" }),
+        ),
+        (
+            "hekatekey_delete_group",
+            json!({ "realm": "acme", "groupId": "g1" }),
+        ),
+        (
+            "hekatekey_delete_realm_role",
+            json!({ "realm": "acme", "roleName": "editor" }),
+        ),
+        (
+            "hekatekey_update_identity_provider",
+            json!({ "realm": "acme", "alias": "okta" }),
+        ),
+        (
+            "hekatekey_create_idp_mapper",
+            json!({
+                "realm": "acme",
+                "alias": "okta",
+                "name": "m1",
+                "identityProviderMapper": "oidc-hardcoded-role-idp-mapper"
+            }),
+        ),
+        (
+            "hekatekey_delete_idp_mapper",
+            json!({ "realm": "acme", "alias": "okta", "mapperId": "m1" }),
+        ),
+        (
+            "hekatekey_send_execute_actions_email",
+            json!({ "realm": "acme", "userId": "u1", "actions": ["UPDATE_PASSWORD"] }),
+        ),
+        (
+            "hekatekey_delete_user_credential",
+            json!({ "realm": "acme", "userId": "u1", "credentialId": "c1" }),
         ),
     ] {
         let resp = call_tool(&ro, name, args).await;
@@ -723,6 +1124,51 @@ async fn read_only_and_path_traversal_guards_cover_all_new_tools() {
         (
             "hekatekey_rotate_client_secret",
             json!({ "realm": "acme", "clientUuid": "c\0d" }),
+        ),
+        (
+            "hekatekey_remove_user_realm_roles",
+            json!({ "realm": "acme", "userId": "../u", "roles": [{ "name": "editor" }] }),
+        ),
+        (
+            "hekatekey_remove_user_from_group",
+            json!({ "realm": "acme", "userId": "u1", "groupId": "g/1" }),
+        ),
+        (
+            "hekatekey_delete_group",
+            json!({ "realm": "acme", "groupId": "g%2f1" }),
+        ),
+        (
+            "hekatekey_delete_realm_role",
+            json!({ "realm": "acme", "roleName": "r?x=1" }),
+        ),
+        (
+            "hekatekey_update_identity_provider",
+            json!({ "realm": "acme", "alias": "../idp" }),
+        ),
+        (
+            "hekatekey_create_idp_mapper",
+            json!({
+                "realm": "acme",
+                "alias": "okta#x",
+                "name": "m1",
+                "identityProviderMapper": "oidc-hardcoded-role-idp-mapper"
+            }),
+        ),
+        (
+            "hekatekey_delete_idp_mapper",
+            json!({ "realm": "acme", "alias": "okta", "mapperId": "m\x001" }),
+        ),
+        (
+            "hekatekey_send_execute_actions_email",
+            json!({ "realm": "../master", "userId": "u1", "actions": ["UPDATE_PASSWORD"] }),
+        ),
+        (
+            "hekatekey_list_user_credentials",
+            json!({ "realm": "acme", "userId": "u/1" }),
+        ),
+        (
+            "hekatekey_delete_user_credential",
+            json!({ "realm": "acme", "userId": "u1", "credentialId": "../c1" }),
         ),
     ] {
         let resp = call_tool(&rw, name, args).await;
