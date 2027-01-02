@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1](https://github.com/hekatekey/hekatekey/compare/v0.9.0...v0.9.1) - 2027-01-01
+
+### Added
+- **Unified Pure-Rust MCP Server (73 Tools, Registry Manifests & OCI Label)**: Expanded the embedded `hekatekey mcp` server (`crates/hekatekey-mcp`) from 47 to **73 tools** by unifying AI agent management (`list_agents`, `register_agent`, `disable_agent`), offline PQC/OAuth diagnostics (`inspect_token`, `compute_jwk_thumbprint`, `check_discovery`), `v0.9.0` Admin REST operations (`whoami`, `/default-groups`, `testSMTPConnection`, `partialImport`, rotated client secrets, client-scopes CRUD, IdP deletion), and 10 complementary lifecycle & credential tools (`remove_user_realm_roles`, `remove_user_from_group`, `delete_group`, `delete_realm_role`, `update_identity_provider`, `create/delete_idp_mapper`, `send_execute_actions_email`, `list/delete_user_credentials`). Added `glama.json`, Official MCP Registry `server.json`, MCP resource `hekatekey://docs/agent-auth-quickstart`, prompt `audit_agent_token`, and OCI label `io.modelcontextprotocol.server.name="io.github.hekatekey/hekatekey-mcp"` ([#548](https://github.com/hekatekey/hekatekey/pull/548), [#551](https://github.com/hekatekey/hekatekey/pull/551)).
+- **DynamoDB `RequiredActionStore` & `DirectoryStore` (Full 4-Backend Parity)**: Implemented single-table `RequiredActionStore` and LDAP `DirectoryStore` in `crates/hekatekey-dynamodb` with zero `dynamodb:Scan`, bottom-up resumable deletion, transactional username/email guards, and full `keycloak_import` rollback — closing the remaining AWS Lambda `501` gaps ([#552](https://github.com/hekatekey/hekatekey/pull/552)).
+- **Interactive Keycloak 26.8.4 Parity Matrix Page (`tools/parity-page`)**: Added a zero-dependency `std`-only Rust generator (`#![forbid(unsafe_code)]`) producing `docs/keycloak-parity.html` and `docs/keycloak-parity.js` with inline SVG icons, proportional stacked progress bars, sticky live implementation filters (Status, Open Gaps, Priority, Effort, Area, search, deep-linked filter URLs), and third-party trademark notice ([#546](https://github.com/hekatekey/hekatekey/pull/546), [#549](https://github.com/hekatekey/hekatekey/pull/549), [#550](https://github.com/hekatekey/hekatekey/pull/550), [#553](https://github.com/hekatekey/hekatekey/pull/553)).
+
+### Changed
+- **MCP Protocol Version Negotiation**: Negotiates `2025-11-25`, `2025-06-18`, and `2024-11-05` cleanly; removed `2025-03-26` from the advertised list since JSON-RPC batch arrays are not accepted (clients requesting `2025-03-26` negotiate to `2025-11-25`) ([#548](https://github.com/hekatekey/hekatekey/pull/548)).
+- **Firestore Native Cold Bootstrap Optimization**: Skips empty-collection promoted-field backfills when initializing a fresh empty database (`stored == 0`) while keeping full idempotent backfill on upgrades (`stored > 0`) ([#552](https://github.com/hekatekey/hekatekey/pull/552)).
+- **Keycloak Parity Matrix Classification**: Reclassified 35 Keycloak-deprecated and intentionally refused items (post-quantum cut, OAuth 2.1, legacy Java/JBoss adapters) from open `P1`/`P2` gaps to `different` (`508` closed / `611` active remaining / `0` Open P0) and aligned UMA 2.0 `uma-ticket` / `claim_token` rows with the current implementation ([#550](https://github.com/hekatekey/hekatekey/pull/550), [#553](https://github.com/hekatekey/hekatekey/pull/553)).
+
+### Fixed
+- **MCP Security Hardening**: Fail-closed recursive secret redaction across token headers, JWK/JWKS inputs, credential listings, and IdP responses (with depth cap 32), sanitized status-only SMTP/IdP error paths, UTF-8-safe prefix/algorithm slicing, and saturating timestamp arithmetic ([#548](https://github.com/hekatekey/hekatekey/pull/548), [#551](https://github.com/hekatekey/hekatekey/pull/551)).
+- **CI Coverage Runner Disk Space**: Expanded disk cleanup and switched coverage builds to `line-tables-only` debug info to prevent `No space left on device` during linking ([#552](https://github.com/hekatekey/hekatekey/pull/552)).
+
 ## [0.9.0](https://github.com/hekatekey/hekatekey/compare/v0.8.0...v0.9.0) - 2027-01-01
 
 ### Added

@@ -65,7 +65,16 @@ jobs:
           if not v_tag or v_tag.group(1) != ver:
               sys.exit(f"values.yaml image.tag mismatch: expected {ver}, got {v_tag.group(1) if v_tag else None}")
 
-          print(f"Verified tag v{ver} matches Cargo.toml, Chart.yaml, and values.yaml")
+          import json
+          mcp = json.loads(pathlib.Path("server.json").read_text())
+          if mcp.get("version") != ver:
+              sys.exit(f"server.json version mismatch: expected {ver}, got {mcp.get('version')}")
+          expected_oci = f"ghcr.io/hekatekey/hekatekey:{ver}"
+          oci_ids = [p.get("identifier") for p in mcp.get("packages", []) if p.get("registryType") == "oci"]
+          if expected_oci not in oci_ids:
+              sys.exit(f"server.json OCI identifier mismatch: expected {expected_oci}, got {oci_ids}")
+
+          print(f"Verified tag v{ver} matches Cargo.toml, Chart.yaml, values.yaml, and server.json")
           PY
 
   build:
@@ -347,3 +356,30 @@ jobs:
           subject-name: ghcr.io/hekatekey/charts/hekatekey
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+  publish-mcp-registry:
+    name: Publish MCP Server (Official MCP Registry OIDC)
+    needs: [verify-version, docker-merge]
+    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install verified mcp-publisher (v1.8.65)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/mcp-publisher.tar.gz" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.65/mcp-publisher_linux_amd64.tar.gz"
+          echo "6c243e09dbc35d5d217dd93fd11e39f3ec9aacbcbe2f32a1a436017720e4e12f  ${RUNNER_TEMP}/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/mcp-publisher.tar.gz" -C "${RUNNER_TEMP}" mcp-publisher
+          chmod +x "${RUNNER_TEMP}/mcp-publisher"
+      - name: Validate and publish server.json via GitHub OIDC
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/mcp-publisher" validate server.json
+          "${RUNNER_TEMP}/mcp-publisher" login github-oidc
+          "${RUNNER_TEMP}/mcp-publisher" publish --skip-existing server.json

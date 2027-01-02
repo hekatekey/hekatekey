@@ -23,7 +23,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF & Keycloak Interop'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+',
+      overview_k: 'HekateKey v0.9.1+',
       overview_h: 'Overview & Architectural Guarantees',
       overview_p: 'HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>, plus native ARM64 <code>hekatekey-lambda</code>) over PostgreSQL, MongoDB, Amazon DynamoDB, or Google Cloud Firestore Native — 100% pure <code>rustls</code> + <code>aws-lc-rs</code> with zero OpenSSL: Keycloak 26.8.4 parity (41 locales, Account Console, UMA 2.0), Hexagonal OTP (SMTP, official Meta WhatsApp Cloud API, official Telegram Gateway/Bot API), WebAuthn Passkeys, OAuth 2.1, FAPI 2.0, AI agent delegation &amp; MCP, and end-to-end NIST post-quantum crypto.',
       overview_th1: 'Guarantee', overview_th2: 'Enforcement',
@@ -51,7 +51,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_p: 'At <code>hekatekey init</code>, a random 256-bit root key is wrapped with AES-256-GCM under Argon2id (or hybrid <strong>ML-KEM-768 + Argon2id</strong> via <code>--unseal-ml-kem-seed-file</code> or <code>HEKATEKEY_ROOT_KEY_PROVIDER</code> set to <code>hybrid-ml-kem-768</code>). Signing keys, TOTP seeds, and OIDC/SAML broker secrets stay AES-256-GCM encrypted at rest under this root key.',
       seal_callout: '<strong>Operational behavior while sealed:</strong> sign-in, sessions, API keys, OIDC discovery, <code>/.well-known/jwks.json</code>, introspection, and revocation stay available immediately. Token issuance and key rotation answer <code>503</code> until unsealed via <code>--unseal-passphrase-file</code> (+ optional <code>--unseal-ml-kem-seed-file</code>) or <code>POST /admin/unseal</code>.',
 
-      pqc_k: 'Cryptography · v0.9.0+',
+      pqc_k: 'Cryptography · v0.9.1+',
       pqc_h: 'Post-Quantum Cryptography (FIPS 203 & 204)',
       pqc_li1: '<strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203) &amp; <code>--tls-pqc-only</code>:</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF, Meta/Telegram OTP), SMTP, and database connections run exclusively on pure <code>rustls</code> + <code>aws-lc-rs</code> with zero OpenSSL. Pass <code>--tls-pqc-only</code> to require <code>X25519MLKEM768</code> exclusively.',
       pqc_li2: '<strong>Post-Quantum Token Signing (<code>ML-DSA-65</code> / <code>ML-DSA-87</code>, FIPS 204) &amp; <code>tokens.pqcOnly</code>:</strong> Native <code>SigningAlgorithm::MlDsa65</code> and <code>MlDsa87</code> emit <code>kty: "AKP"</code> JWKs with <code>SHAKE256</code> <code>at_hash</code>/<code>c_hash</code>. Enabling <code>tokens.pqcOnly: true</code> restricts discovery and client registration to <code>ML-DSA-65</code>/<code>ML-DSA-87</code> only.',
@@ -129,7 +129,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF e Interop Keycloak'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+',
+      overview_k: 'HekateKey v0.9.1+',
       overview_h: 'Visão Geral e Garantias Arquiteturais',
       overview_p: 'HekateKey substitui servidores JVM pesados e faturas por MAU por um único binário Rust Apache-2.0 (<code>hekatekey</code> e <code>hekatekey-lambda</code> ARM64 nativo) sobre PostgreSQL, MongoDB, Amazon DynamoDB ou Google Cloud Firestore Native — 100% <code>rustls</code> + <code>aws-lc-rs</code> puro e zero OpenSSL: paridade Keycloak 26.8.4 (41 idiomas, Account Console, UMA 2.0), OTP Hexagonal (SMTP, Meta WhatsApp Cloud API oficial, Telegram Gateway/Bot API oficial), Passkeys WebAuthn, OAuth 2.1, FAPI 2.0, delegação para agentes de IA + MCP e criptografia pós-quântica NIST.',
       overview_th1: 'Garantia', overview_th2: 'Aplicação',
@@ -157,7 +157,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_p: 'No <code>hekatekey init</code>, uma chave raiz de 256 bits é cifrada em AES-256-GCM sob Argon2id (ou híbrido <strong>ML-KEM-768 + Argon2id</strong> via <code>--unseal-ml-kem-seed-file</code> ou <code>HEKATEKEY_ROOT_KEY_PROVIDER</code> como <code>hybrid-ml-kem-768</code>). Chaves de assinatura, sementes TOTP e segredos de broker ficam cifrados em repouso sob essa chave raiz.',
       seal_callout: '<strong>Comportamento enquanto selado:</strong> login, sessões, chaves de API, descoberta OIDC, <code>/.well-known/jwks.json</code>, introspecção e revogação continuam disponíveis imediatamente. Emissão de tokens e rotação respondem <code>503</code> até desbloquear via <code>--unseal-passphrase-file</code> (+ <code>--unseal-ml-kem-seed-file</code> opcional) ou <code>POST /admin/unseal</code>.',
 
-      pqc_k: 'Criptografia · v0.9.0+',
+      pqc_k: 'Criptografia · v0.9.1+',
       pqc_h: 'Criptografia Pós-Quântica (FIPS 203 e 204)',
       pqc_li1: '<strong>Troca Híbrida TLS 1.3 (<code>X25519MLKEM768</code>) e <code>--tls-pqc-only</code>:</strong> Terminação TLS nativa, HTTP de saída, SMTP e bancos rodam 100% em <code>rustls</code> + <code>aws-lc-rs</code> sem OpenSSL. Use <code>--tls-pqc-only</code> para exigir apenas <code>X25519MLKEM768</code>.',
       pqc_li2: '<strong>Assinatura Pós-Quântica (<code>ML-DSA-65</code> / <code>ML-DSA-87</code>) e <code>tokens.pqcOnly</code>:</strong> JWKs <code>kty: "AKP"</code> com <code>SHAKE256</code> em <code>at_hash</code>/<code>c_hash</code>. Ativar <code>tokens.pqcOnly: true</code> restringe discovery e registro de clientes somente a <code>ML-DSA-65/87</code>.',
@@ -235,7 +235,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF e Interop Keycloak'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+',
+      overview_k: 'HekateKey v0.9.1+',
       overview_h: 'Resumen y Garantías Arquitectónicas',
       overview_p: 'HekateKey es un servidor open-source de identidad poscuántico en Rust (<code>hekatekey</code> y <code>hekatekey-lambda</code> ARM64) sobre PostgreSQL, MongoDB, Amazon DynamoDB o Google Cloud Firestore Native — 100% <code>rustls</code> + <code>aws-lc-rs</code> sin OpenSSL, con paridad Keycloak 26.8.4 (41 idiomas, Account Console, UMA 2.0), OTP Hexagonal (SMTP, Meta WhatsApp Cloud API oficial, Telegram Gateway/Bot API oficial) y MCP.',
       overview_th1: 'Garantía', overview_th2: 'Aplicación',
@@ -256,7 +256,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_k: 'Custodia de Claves', seal_h: 'Arranque Sellado y Unseal',
       seal_p: 'En <code>hekatekey init</code>, una clave raíz de 256 bits se envuelve con Argon2id + AES-256-GCM o modo híbrido <strong>ML-KEM-768 + Argon2id</strong> en CLI y AWS Lambda.',
       seal_callout: '<strong>Comportamiento sellado:</strong> login, sesiones, claves API, discovery, JWKS, introspección y revocación siguen activos. Emisión y rotación devuelven <code>503</code> hasta desbloquear con <code>POST /admin/unseal</code>.',
-      pqc_k: 'Criptografía · v0.9.0+', pqc_h: 'Criptografía Poscuántica (FIPS 203 y 204)',
+      pqc_k: 'Criptografía · v0.9.1+', pqc_h: 'Criptografía Poscuántica (FIPS 203 y 204)',
       pqc_li1: '<strong>TLS 1.3 Híbrido (<code>X25519MLKEM768</code>) y <code>--tls-pqc-only</code>:</strong> TLS nativo, HTTP saliente, SMTP y bases de datos corren en <code>rustls</code> + <code>aws-lc-rs</code> sin OpenSSL.',
       pqc_li2: '<strong>Firma Poscuántica (<code>ML-DSA-65/87</code>) y <code>tokens.pqcOnly</code>:</strong> Emite JWKs <code>kty: "AKP"</code> con <code>SHAKE256</code> y modo estricto solo-PQC.',
       pqc_li3: '<strong>Sellado Híbrido (<code>HybridMlKem768KeyProvider</code>, CLI y Lambda):</strong> Combina Argon2id y ML-KEM-768 vía SHA-256 con separación de dominio antes de AES-256-GCM.',
@@ -317,7 +317,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF & Interop Keycloak'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+', overview_h: 'Vue d’ensemble et Garanties Architecturales',
+      overview_k: 'HekateKey v0.9.1+', overview_h: 'Vue d’ensemble et Garanties Architecturales',
       overview_p: 'HekateKey est un serveur d’identité open-source post-quantique en Rust (<code>hekatekey</code> et <code>hekatekey-lambda</code> ARM64) sur PostgreSQL, MongoDB, Amazon DynamoDB ou Google Cloud Firestore Native — 100% <code>rustls</code> + <code>aws-lc-rs</code> sans OpenSSL, avec parité Keycloak 26.8.4 (41 langues, Account Console, UMA 2.0), OTP Hexagonal (SMTP, Meta WhatsApp Cloud API officielle, Telegram Gateway/Bot API officielle) et MCP.',
       overview_th1: 'Garantie', overview_th2: 'Mise en œuvre',
       overview_r1k: 'Zéro variable d’environnement (CLI)', overview_r1v: 'Le binaire CLI <code>hekatekey</code> ne lit aucune env var au runtime ; <code>hekatekey-lambda</code> lit des variables explicites <code>HEKATEKEY_*</code>.',
@@ -333,7 +333,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_k: 'Garde des Clés', seal_h: 'Démarrage Scellé & Descellement',
       seal_p: 'Lors de <code>hekatekey init</code>, une clé racine 256 bits est enveloppée via Argon2id + AES-256-GCM ou hybride <strong>ML-KEM-768 + Argon2id</strong> (CLI et AWS Lambda).',
       seal_callout: '<strong>État scellé :</strong> connexion, sessions, discovery, JWKS et révocation restent disponibles. L’émission renvoie <code>503</code> jusqu’à <code>POST /admin/unseal</code>.',
-      pqc_k: 'Cryptographie · v0.9.0+', pqc_h: 'Cryptographie Post-Quantique (FIPS 203 & 204)',
+      pqc_k: 'Cryptographie · v0.9.1+', pqc_h: 'Cryptographie Post-Quantique (FIPS 203 & 204)',
       pqc_li1: '<strong>TLS 1.3 Hybride (<code>X25519MLKEM768</code>) &amp; <code>--tls-pqc-only</code> :</strong> TLS natif, HTTP sortant, SMTP et bases de données tournent sur <code>rustls</code> + <code>aws-lc-rs</code> sans OpenSSL.',
       pqc_li2: '<strong>Signature Post-Quantique (<code>ML-DSA-65/87</code>) &amp; <code>tokens.pqcOnly</code> :</strong> Émet des JWK <code>kty: "AKP"</code> avec <code>SHAKE256</code> et mode strict PQC-Only.',
       pqc_li3: '<strong>Scellement Hybride (<code>HybridMlKem768KeyProvider</code>, CLI &amp; Lambda) :</strong> Combine Argon2id et ML-KEM-768 via SHA-256 avant AES-256-GCM.',
@@ -394,7 +394,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF & Keycloak-Interop'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+', overview_h: 'Überblick & Architekturgarantien',
+      overview_k: 'HekateKey v0.9.1+', overview_h: 'Überblick & Architekturgarantien',
       overview_p: 'HekateKey ist ein post-quantenfähiger Open-Source-Identitätsserver in Rust (<code>hekatekey</code> &amp; ARM64 <code>hekatekey-lambda</code>) über PostgreSQL, MongoDB, Amazon DynamoDB oder Google Cloud Firestore Native — 100% <code>rustls</code> + <code>aws-lc-rs</code> ohne OpenSSL, mit Keycloak-26.8.4-Parität (41 Sprachen, Account Console, UMA 2.0), Hexagonal OTP (SMTP, offizielle Meta WhatsApp Cloud API, offizielle Telegram Gateway/Bot API) und MCP.',
       overview_th1: 'Garantie', overview_th2: 'Durchsetzung',
       overview_r1k: 'Null Umgebungsvariablen (CLI)', overview_r1v: 'Die CLI-Binary liest keine Env-Vars zur Laufzeit; <code>hekatekey-lambda</code> nutzt explizite <code>HEKATEKEY_*</code>-Variablen.',
@@ -410,7 +410,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_k: 'Schlüsselverwaltung', seal_h: 'Versiegelter Start & Unseal',
       seal_p: 'Bei <code>hekatekey init</code> wird der 256-Bit-Root-Key über Argon2id + AES-256-GCM oder hybrid mit <strong>ML-KEM-768 + Argon2id</strong> versiegelt (CLI und AWS Lambda).',
       seal_callout: '<strong>Versiegelter Zustand:</strong> Login, Sessions, Discovery, JWKS und Widerruf bleiben sofort verfügbar. Token-Ausgabe liefert <code>503</code> bis zum <code>POST /admin/unseal</code>.',
-      pqc_k: 'Kryptographie · v0.9.0+', pqc_h: 'Post-Quanten-Kryptographie (FIPS 203 & 204)',
+      pqc_k: 'Kryptographie · v0.9.1+', pqc_h: 'Post-Quanten-Kryptographie (FIPS 203 & 204)',
       pqc_li1: '<strong>TLS 1.3 Hybrid (<code>X25519MLKEM768</code>) &amp; <code>--tls-pqc-only</code>:</strong> TLS, HTTP-Clients, SMTP und Datenbanken nutzen <code>rustls</code> + <code>aws-lc-rs</code> ohne OpenSSL.',
       pqc_li2: '<strong>Post-Quanten-Signaturen (<code>ML-DSA-65/87</code>) &amp; <code>tokens.pqcOnly</code>:</strong> <code>kty: "AKP"</code> JWKs mit <code>SHAKE256</code> und striktem PQC-Only-Modus.',
       pqc_li3: '<strong>Hybride Versiegelung (<code>HybridMlKem768KeyProvider</code>, CLI &amp; Lambda):</strong> Kombiniert Argon2id und ML-KEM-768 via SHA-256 vor AES-256-GCM.',
@@ -471,7 +471,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF・Keycloak互換検証'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+', overview_h: '概要とアーキテクチャ保証',
+      overview_k: 'HekateKey v0.9.1+', overview_h: '概要とアーキテクチャ保証',
       overview_p: 'HekateKeyはPostgreSQL・MongoDB・Amazon DynamoDB（ARM64 AWS Lambda Web Functions対応）・Google Cloud Firestore Native上で動作する純粋<code>rustls</code> + <code>aws-lc-rs</code>（OpenSSLゼロ）のRust製耐量子認証サーバーです。Keycloak 26.8.4互換（41言語・Account Console・UMA 2.0）、ヘキサゴナルOTP（SMTP・公式Meta WhatsApp Cloud API・公式Telegram Gateway/Bot API）、MCPに対応。',
       overview_th1: '保証項目', overview_th2: '実装',
       overview_r1k: '環境変数ゼロ (CLI)', overview_r1v: '単体<code>hekatekey</code> CLIは実行時に環境変数を読み込みません。<code>hekatekey-lambda</code>は明示的な<code>HEKATEKEY_*</code>環境変数を使用します。',
@@ -487,7 +487,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_k: '鍵管理', seal_h: 'シール起動とアンシール',
       seal_p: '<code>hekatekey init</code>で生成された256ビットルート鍵はArgon2id + AES-256-GCM、またはCLI・Lambda対応のハイブリッド<strong>ML-KEM-768 + Argon2id</strong>で保護されます。',
       seal_callout: '<strong>シール中の挙動：</strong>ログイン・セッション・Discovery・JWKS・失効は即座に利用可能。トークン発行と鍵回転はアンシールまで<code>503</code>を返します。',
-      pqc_k: '暗号技術 · v0.9.0+', pqc_h: '耐量子暗号 (FIPS 203 & 204)',
+      pqc_k: '暗号技術 · v0.9.1+', pqc_h: '耐量子暗号 (FIPS 203 & 204)',
       pqc_li1: '<strong>TLS 1.3ハイブリッド (<code>X25519MLKEM768</code>)＆<code>--tls-pqc-only</code>：</strong>全通信が純粋<code>rustls</code> + <code>aws-lc-rs</code>（OpenSSLゼロ）で動作。',
       pqc_li2: '<strong>耐量子トークン署名 (<code>ML-DSA-65/87</code>)＆<code>tokens.pqcOnly</code>：</strong><code>kty: "AKP"</code> JWKと<code>SHAKE256</code>、厳格PQC-Onlyモードを提供。',
       pqc_li3: '<strong>ハイブリッドルート鍵シール (CLI・Lambda)：</strong>Argon2idとML-KEM-768共有秘密をSHA-256ドメイン分離結合してAES-256-GCMでラップ。',
@@ -548,7 +548,7 @@ window.HEKATEKEY_DOCS_I18N = {
       conformance: 'OIDF 与 Keycloak 互操作'
     },
     s: {
-      overview_k: 'HekateKey v0.9.0+', overview_h: '概览与架构保证',
+      overview_k: 'HekateKey v0.9.1+', overview_h: '概览与架构保证',
       overview_p: 'HekateKey 是基于纯 <code>rustls</code> + <code>aws-lc-rs</code>（零 OpenSSL）的 Rust 后量子开源身份服务器（<code>hekatekey</code> 与原生 ARM64 <code>hekatekey-lambda</code>），支持 PostgreSQL、MongoDB、Amazon DynamoDB 与 Google Cloud Firestore Native，提供 Keycloak 26.8.4 兼容（41 语言、Account Console、UMA 2.0）、六边形 OTP（SMTP、官方 Meta WhatsApp Cloud API、官方 Telegram Gateway/Bot API）与 MCP。',
       overview_th1: '核心保证', overview_th2: '实现机制',
       overview_r1k: '零环境变量 (CLI)', overview_r1v: '独立 <code>hekatekey</code> CLI 运行时不读环境变量；<code>hekatekey-lambda</code> 使用显式 <code>HEKATEKEY_*</code> 变量与 <code>Zeroizing</code> 保护。',
@@ -564,7 +564,7 @@ window.HEKATEKEY_DOCS_I18N = {
       seal_k: '密钥托管', seal_h: '封装启动与解封 (Unseal)',
       seal_p: '在 <code>hekatekey init</code> 阶段使用 Argon2id + AES-256-GCM 或混合 <strong>ML-KEM-768 + Argon2id</strong>（CLI 与 AWS Lambda 均支持）封装 256 位根密钥。',
       seal_callout: '<strong>封装状态行为：</strong>登录、会话、Discovery、JWKS、内省与吊销立即可用；令牌签发与密钥轮换返回 <code>503</code>，直至通过 <code>POST /admin/unseal</code> 解封。',
-      pqc_k: '密码学 · v0.9.0+', pqc_h: '后量子密码学 (FIPS 203 & 204)',
+      pqc_k: '密码学 · v0.9.1+', pqc_h: '后量子密码学 (FIPS 203 & 204)',
       pqc_li1: '<strong>TLS 1.3 混合 (<code>X25519MLKEM768</code>) 与 <code>--tls-pqc-only</code>：</strong>全链路基于纯 <code>rustls</code> + <code>aws-lc-rs</code>，零 OpenSSL。',
       pqc_li2: '<strong>后量子令牌签名 (<code>ML-DSA-65/87</code>) 与 <code>tokens.pqcOnly</code>：</strong>输出 <code>kty: "AKP"</code> JWK、<code>SHAKE256</code> 及严格 PQC-Only 模式。',
       pqc_li3: '<strong>混合根密钥封装 (CLI 与 Lambda)：</strong>结合 Argon2id 与 ML-KEM-768 共享密钥后经 AES-256-GCM 封装。',

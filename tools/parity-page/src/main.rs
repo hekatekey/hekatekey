@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const VERSION: &str = "v0.9.0";
+const VERSION: &str = "v0.9.1";
 const KEYCLOAK_VERSION: &str = "26.8.4";
 const GITHUB_BLOB_BASE: &str = "https://github.com/hekatekey/hekatekey/blob/main/docs";
 

@@ -74,11 +74,11 @@
 
 ## Status
 
-HekateKey **`v0.9.0`** (pre-1.0) is distributed on
-[GitHub Releases](https://github.com/hekatekey/hekatekey/releases/tag/v0.9.0),
-as the container image `ghcr.io/hekatekey/hekatekey:0.9.0`, and on
+HekateKey **`v0.9.1`** (pre-1.0) is distributed on
+[GitHub Releases](https://github.com/hekatekey/hekatekey/releases/tag/v0.9.1),
+as the container image `ghcr.io/hekatekey/hekatekey:0.9.1`, and on
 [crates.io](https://crates.io/crates/hekatekey).
-Version 0.9.0 reaches **0 Open P0** across all 10 Keycloak 26.8.4 parity
+Version 0.9.1 ships **0 Open P0** across all 10 Keycloak 26.8.4 parity
 domains, adding X.509 user and client authentication, `/default-groups` and
 full 4-backend realm import parity, `whoAmI` and expanded Node/Java Admin REST
 interop suites, SAML realm import and dynamic OIDC scopes, URL `clientId`
@@ -324,8 +324,8 @@ with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
 # Install from crates.io:
 cargo install --locked hekatekey
 
-# Or install v0.9.0 from its Git tag:
-cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.9.0 hekatekey
+# Or install v0.9.1 from its Git tag:
+cargo install --locked --git https://github.com/hekatekey/hekatekey --tag v0.9.1 hekatekey
 
 # Or build from a checkout of this repository:
 cargo build --release -p hekatekey
