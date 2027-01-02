@@ -381,12 +381,18 @@ impl MfaStore for PgMfaStore {
 
     #[tracing::instrument(skip(self), fields(%user_id, count))]
     async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
-        if !self.is_totp_enabled(user_id).await? {
-            return Err(Error::Validation {
-                field: "mfa".to_string(),
-                message: "backup codes require an active TOTP enrollment".to_string(),
-            });
-        }
+        let inactive = || Error::Validation {
+            field: "mfa".to_string(),
+            message: "backup codes require an active TOTP enrollment".to_string(),
+        };
+        let active = "SELECT secret_base32 FROM hekatekey_mfa \
+                      WHERE user_id = $1 AND confirmed_at IS NOT NULL";
+        let asked_for: Option<String> = sqlx::query_scalar(active)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let asked_for = asked_for.ok_or_else(inactive)?;
 
         let plaintext_codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
@@ -408,6 +414,15 @@ impl MfaStore for PgMfaStore {
         // Before what refers to it, as whoever deletes the account does.
         let account = crate::session_store::SignInsOf::Account(user_id);
         account.lock(&mut tx).await.map_err(db_err)?;
+        // The enrollment they were asked for, not a later one.
+        let current: Option<String> = sqlx::query_scalar(&format!("{active} FOR UPDATE"))
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if current != Some(asked_for) {
+            return Err(inactive());
+        }
         // Regenerating REPLACES the whole set outright — see the trait doc
         // comment.
         sqlx::query("DELETE FROM hekatekey_mfa_backup_codes WHERE user_id = $1")

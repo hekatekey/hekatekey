@@ -572,6 +572,28 @@ pub(crate) fn recovery_secret(codes: &[&str]) -> String {
     json!({ "codes": codes }).to_string()
 }
 
+/// Backup codes take a while to hash. If the enrollment they were asked for is
+/// gone by then, they do not become those of the one that came after it.
+pub async fn backup_codes_are_only_of_the_enrollment_they_were_asked_for(stores: &Stores) {
+    let (user_id, org_id) = user_in_org(stores, "codes-race@acme.test").await;
+    let mfa = &stores.mfa;
+    let enroll = async || {
+        let enrolled = mfa.enroll_totp(org_id, user_id).await.unwrap();
+        let code = generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap();
+        mfa.confirm_totp_enrollment(user_id, &code).await.unwrap();
+    };
+    enroll().await;
+    let asked = {
+        let mfa = mfa.clone();
+        tokio::spawn(async move { mfa.generate_backup_codes(user_id, 20).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    mfa.disable_totp(user_id).await.unwrap();
+    enroll().await;
+    let _ = asked.await.unwrap();
+    assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 0);
+}
+
 pub async fn a_second_factor_of_another_server_is_stored_once(stores: &Stores) {
     let (ada, org_id) = user_in_org(stores, "imported@acme.test").await;
     let mfa = stores.mfa.clone();

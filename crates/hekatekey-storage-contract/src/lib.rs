@@ -231,6 +231,7 @@ macro_rules! identity_contract {
             login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
             login_hardening::audit_events_are_recorded_sanitized_filtered_and_paginated,
             login_hardening::unused_backup_codes_are_counted,
+            login_hardening::backup_codes_are_only_of_the_enrollment_they_were_asked_for,
             login_hardening::a_second_factor_of_another_server_is_stored_once,
             login_hardening::recovery_codes_without_totp_outlive_enrolling_one,
             password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,

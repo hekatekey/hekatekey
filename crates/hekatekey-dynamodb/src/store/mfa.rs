@@ -199,6 +199,11 @@ impl MfaStore for DynamoMfaStore {
             }
             let pending = self.enrollment(user_id, false).await?;
             let pending = pending.ok_or_else(|| no_mfa(user_id))?;
+            // Begun by a sign-in that has not ended since.
+            let since = user.as_ref().map(|user| user.opt_time("sign_ins_since"));
+            if pending.opt_time("sign_ins_since")? != since.transpose()?.flatten() {
+                return Err(no_mfa(user_id));
+            }
             let secret = pending.str("secret_base32")?;
             let seed = self.seeds.open(user_id, secret)?;
             let counter = check_totp_code(&seed, code, Utc::now())?
@@ -288,9 +293,9 @@ impl MfaStore for DynamoMfaStore {
     async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
         let inactive = || invalid("backup codes require an active TOTP enrollment");
         // Asked first only to not hash for nothing; the transaction decides.
-        if !self.is_totp_enabled(user_id).await? {
-            return Err(inactive());
-        }
+        let asked_for = self.enrollment(user_id, true).await?;
+        let asked_for = asked_for.ok_or_else(inactive)?;
+        let secret = asked_for.str("secret_base32")?;
         let codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
             .collect();
@@ -306,7 +311,9 @@ impl MfaStore for DynamoMfaStore {
         .map_err(|e| Error::Internal(e.to_string()))??;
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
-            let active = Expr::new("attribute_exists(confirmed_at)");
+            // The enrollment they were asked for, not a later one.
+            let active = Expr::new("attribute_exists(confirmed_at) AND secret_base32 = :secret")
+                .value(":secret", secret);
             let active = tx.check(&self.table, mfa_key(user_id), active);
             let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
             tx.put(&self.table, item, None);

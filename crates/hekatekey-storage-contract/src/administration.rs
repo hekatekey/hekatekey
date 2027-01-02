@@ -356,6 +356,13 @@ pub async fn a_second_factor_is_confirmed_by_the_sign_in_that_began_it(stores: &
         assert!(refused.unwrap_err().is_not_found(), "{event}");
         assert!(!mfa.is_totp_enabled(user).await.unwrap(), "{event}");
     }
+    // Nor can a new sign-in confirm what an ended one began.
+    let code = begin().await;
+    stores.sessions.end_sign_ins(user, None).await.unwrap();
+    let proof = proof_now(stores, user).await;
+    let refused = mfa.confirm_totp_enrollment_with_proof(org.org_id, user, &code, proof);
+    assert!(refused.await.unwrap_err().is_not_found());
+    assert!(!mfa.is_totp_enabled(user).await.unwrap());
     // One begun after it counts, and what ends elsewhere leaves it alone.
     let code = begin().await;
     let ended = stores.sessions.end_sign_ins(user, Some(org.org_id)).await;
