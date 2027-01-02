@@ -56,6 +56,7 @@ use crate::auth::federated::{
     is_impersonated, is_impersonated_session, is_restricted, is_restricted_session,
 };
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::mfa_routes::{confirm_enrollment, Confirmed};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::required_actions;
 use crate::auth::HekatekeyState;
@@ -71,9 +72,6 @@ use crate::ApiError;
 
 /// Keycloak's `Constants.KC_ACTION_MAX_AGE`, in seconds.
 pub const KC_ACTION_MAX_AGE: i64 = 300;
-
-/// Tries an account has in an hour at the first code of a new authenticator.
-const TOTP_TRIES: u32 = 10;
 
 /// The page's path.
 const PATH: &str = "/login/action";
@@ -970,22 +968,11 @@ async fn configure_totp(
     let Some(evidence) = evidence_of(state, interaction, user_id, org_id, session_id).await? else {
         return Ok(Done::Ended);
     };
-    // Of the account: another sign-in does not give it more tries.
-    let account = user_id.to_string();
-    let limit = email_code::an_hour(TOTP_TRIES);
-    let counted = login_hardening::count_request(state, "totp_enroll", &account, client_ctx, limit);
-    if counted.await.is_err() {
-        return Ok(Done::Again("login.error.rate_limited"));
-    }
-    match state
-        .hardening
-        .mfa
-        .confirm_totp_enrollment_with_proof(org_id, user_id, code, evidence.proof())
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return Ok(Done::Ended),
-        Err(e) if e.status_code() == 404 => {
+    let account = (user_id, org_id);
+    match confirm_enrollment(state, client_ctx, account, code, evidence.proof()).await? {
+        Confirmed::Done => {}
+        Confirmed::Wrong => return Ok(Done::Again("action.error.totp")),
+        Confirmed::NotStarted => {
             if evidence_of(state, interaction, user_id, org_id, session_id)
                 .await?
                 .is_none()
@@ -994,8 +981,8 @@ async fn configure_totp(
             }
             return Ok(Done::Again("action.error.totp"));
         }
-        Err(e) if e.status_code() == 403 => return Ok(Done::Again("action.error.totp")),
-        Err(e) => return Err(crate::internal_error("confirming MFA enrollment", e)),
+        Confirmed::SignInEnded => return Ok(Done::Ended),
+        Confirmed::TooManyTries => return Ok(Done::Again("login.error.rate_limited")),
     }
     crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
     second_factor_added(state, client_ctx, interaction, user_id, org_id, session_id).await

@@ -33,6 +33,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::session::Proof;
 use hekatekey_identity::webauthn::{
     build_authentication_options, generate_challenge, verify_authentication,
     AuthenticationResponse, WebAuthnChallengeKind,
@@ -45,12 +46,13 @@ use hekatekey_identity::lockout::FailedFactor;
 
 use super::evidence::{self, Evidence, Held};
 use super::login_hardening::{
-    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in, turn,
-    ClientContext,
+    count_request, enforce_rate_limit, is_account_locked, record, record_credential_failure,
+    record_sign_in, turn, ClientContext,
 };
 use super::routes::{me_response, require_same_origin, start_session, with_session, SignedIn};
 use super::{CurrentUser, HekatekeyState};
 use crate::ldap::password::{self, Turn};
+use crate::ui::email_code::an_hour;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 // ── wire types ───────────────────────────────────────────────────────────
@@ -828,8 +830,9 @@ pub async fn enroll_mfa(
     responses(
         (status = 200, description = "MFA is on; the backup codes", body = BackupCodes),
         (status = 400, description = "Wrong code", body = ErrorResponse),
-        (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
+        (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor, or with the code `sign_in_again` the sign-in has ended", body = ErrorResponse),
         (status = 404, description = "No enrollment in progress", body = ErrorResponse),
+        (status = 429, description = "Too many tries", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
@@ -838,8 +841,11 @@ pub async fn confirm_mfa(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<MfaCodeRequest>,
-) -> Result<Json<BackupCodes>, ApiError> {
+) -> Result<Response, ApiError> {
     let auth = &state;
+    if let Some(refusal) = enforce_rate_limit(auth, "mfa", &client).await {
+        return Ok(refusal);
+    }
     super::federated::require_own_second_factor(auth, &user).await?;
     let classified = SecondFactorCode::classify(&body.code);
     let code = match &classified {
@@ -851,24 +857,82 @@ pub async fn confirm_mfa(
             ))
         }
     };
-    auth.hardening
-        .mfa
-        .confirm_totp_enrollment(user.user_id, code)
-        .await
-        .map_err(|e| match e.status_code() {
-            404 => ApiError::new(
-                StatusCode::NOT_FOUND,
-                "no MFA enrollment in progress; start one first".to_string(),
-            ),
-            403 => ApiError::new(
+    let evidence = Evidence::by_session(auth, user.user_id, user.session_id, Some(user.org_id));
+    let Some(evidence) = evidence.await? else {
+        return Err(evidence::ended());
+    };
+    let account = (user.user_id, user.org_id);
+    match confirm_enrollment(auth, &client, account, code, evidence.proof()).await? {
+        Confirmed::Done => {}
+        Confirmed::Wrong => {
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "that code is not valid".to_string(),
-            ),
-            _ => mfa_error(auth, "confirming MFA enrollment", e),
-        })?;
+            ))
+        }
+        Confirmed::NotStarted => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no MFA enrollment in progress; start one first".to_string(),
+            ))
+        }
+        Confirmed::SignInEnded => return Err(evidence::ended()),
+        Confirmed::TooManyTries => return Err(too_many_attempts()),
+    }
     let backup_codes = fresh_backup_codes(auth, &user).await?;
     enrolled(auth, &client, user.user_id, user.org_id, backup_codes.len()).await;
-    Ok(Json(BackupCodes { backup_codes }))
+    Ok(Json(BackupCodes { backup_codes }).into_response())
+}
+
+/// Tries an account has in an hour at the first code of a new authenticator,
+/// wherever it is typed.
+const ENROLLMENT_TRIES: u32 = 10;
+
+/// How a first code ended.
+pub(crate) enum Confirmed {
+    Done,
+    Wrong,
+    /// There is nothing to confirm.
+    NotStarted,
+    /// What the sign-in proved holds no more.
+    SignInEnded,
+    TooManyTries,
+}
+
+/// Turn on the authenticator app `user_id` is setting up in `org_id`, if
+/// `code` is its first one and `proof` still holds. The tries are counted for
+/// the account: another sign-in or another address does not give more.
+pub(crate) async fn confirm_enrollment(
+    auth: &HekatekeyState,
+    client: &ClientContext,
+    (user_id, org_id): (Uuid, Uuid),
+    code: &str,
+    proof: Proof,
+) -> Result<Confirmed, ApiError> {
+    let _turn = turn(auth, user_id).await;
+    if is_account_locked(auth, user_id, Some(org_id)).await? {
+        return Ok(Confirmed::TooManyTries);
+    }
+    let account = user_id.to_string();
+    let limit = an_hour(ENROLLMENT_TRIES);
+    if count_request(auth, "totp_enroll", &account, client, limit)
+        .await
+        .is_err()
+    {
+        return Ok(Confirmed::TooManyTries);
+    }
+    let confirmed = auth
+        .hardening
+        .mfa
+        .confirm_totp_enrollment_with_proof(org_id, user_id, code, proof)
+        .await;
+    match confirmed {
+        Ok(true) => Ok(Confirmed::Done),
+        Ok(false) => Ok(Confirmed::SignInEnded),
+        Err(e) if e.status_code() == 403 => Ok(Confirmed::Wrong),
+        Err(e) if e.status_code() == 404 => Ok(Confirmed::NotStarted),
+        Err(e) => Err(mfa_error(auth, "confirming MFA enrollment", e)),
+    }
 }
 
 /// Tell the audit log and the event streams that `user_id` turned on an

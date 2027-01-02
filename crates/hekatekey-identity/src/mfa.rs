@@ -376,11 +376,7 @@ pub trait MfaStore: Send + Sync {
         user_id: Uuid,
         code: &str,
         proof: crate::session::Proof,
-    ) -> Result<bool, Error> {
-        let _ = (org_id, proof);
-        self.confirm_totp_enrollment(user_id, code).await?;
-        Ok(true)
-    }
+    ) -> Result<bool, Error>;
 
     /// The normal login-time check, once TOTP is active. `Ok(false)` — not
     /// an error — both for a wrong code AND for a user with no ACTIVE TOTP

@@ -473,7 +473,7 @@ async fn a_session_that_proves_no_more_changes_no_credential() {
     }
     let confirm = json!({ "code": code });
     let refused = ann.post("/auth/mfa/confirm", confirm).await;
-    assert_eq!(refused.status, 404, "{}", refused.text);
+    assert_eq!(refused.status, 403, "{}", refused.text);
     assert!(!storage.mfa.is_totp_enabled(user).await.unwrap());
     let now = storage.credentials.get_password_hash(user).await.unwrap();
     assert_eq!(now, password);

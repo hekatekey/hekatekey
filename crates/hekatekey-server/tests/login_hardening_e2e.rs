@@ -886,3 +886,62 @@ async fn unknown_api_keys_are_limited_per_address_and_known_ones_go_on() {
     assert_eq!(ask(wrong, "203.0.113.8").await.0, 401);
     db.cleanup().await;
 }
+
+/// Whoever holds a session does not guess the first code of an authenticator
+/// its owner is setting up: the tries are the account's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_code_is_not_guessed_without_limit() {
+    let Some(db) = database("mfa_confirm_tries").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let (ada, me) = signup(&app, "ada@example.com", "Ada").await;
+    let enroll = async || {
+        let enroll = ada.post(app.url("/auth/mfa/enroll"));
+        let (status, body) = call(enroll.json(&json!({ "password": PASSWORD }))).await;
+        assert_eq!(status, 200, "{body}");
+        body["secret"].as_str().unwrap().to_string()
+    };
+    let confirm = async |code: &str| {
+        let confirm = ada.post(app.url("/auth/mfa/confirm"));
+        call(confirm.json(&json!({ "code": code }))).await
+    };
+    let user = me["user"]["userId"].as_str().unwrap().parse().unwrap();
+    let storage = db.storage();
+
+    // The sign-in ended since: the session goes on, without this power.
+    let secret = enroll().await;
+    storage.sessions.end_sign_ins(user, None).await.unwrap();
+    let code = generate_current_totp_code(&secret, Utc::now()).unwrap();
+    let (status, body) = confirm(&code).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "sign_in_again", "{body}");
+    assert!(!storage.mfa.is_totp_enabled(user).await.unwrap());
+
+    let (ada, _) = {
+        let again = browser();
+        let login = again.post(app.url("/auth/login"));
+        let body = json!({ "email": "ada@example.com", "password": PASSWORD });
+        (again.clone(), call(login.json(&body)).await)
+    };
+    let enroll = ada.post(app.url("/auth/mfa/enroll"));
+    let (_, body) = call(enroll.json(&json!({ "password": PASSWORD }))).await;
+    let secret = body["secret"].as_str().unwrap().to_string();
+    let confirm = async |code: &str| {
+        let confirm = ada.post(app.url("/auth/mfa/confirm"));
+        call(confirm.json(&json!({ "code": code }))).await
+    };
+    let far = generate_current_totp_code(&secret, Utc::now() + Duration::hours(1)).unwrap();
+    let mut wrong = 0;
+    while confirm(&far).await.0 == 400 {
+        wrong += 1;
+        assert!(wrong <= 10, "more tries than an account has");
+    }
+    let code = generate_current_totp_code(&secret, Utc::now()).unwrap();
+    let (status, body) = confirm(&code).await;
+    assert_eq!(status, 429, "{body}");
+    assert!(body.get("backupCodes").is_none(), "{body}");
+    assert!(!storage.mfa.is_totp_enabled(user).await.unwrap());
+
+    db.cleanup().await;
+}

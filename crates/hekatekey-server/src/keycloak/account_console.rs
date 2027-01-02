@@ -45,6 +45,7 @@ use crate::auth::argon2_pool;
 use crate::auth::evidence::Evidence;
 use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::mfa_routes::{confirm_enrollment, Confirmed};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::routes::{require_same_origin, try_start_session, SignedIn};
 use crate::auth::sign_in_name;
@@ -1982,30 +1983,34 @@ async fn post_confirm_totp(
         Ok(None) => return redirect_to_login(realm, "/signing-in", ""),
         Err(e) => return e.into_response(),
     };
-    match state
-        .hardening
-        .mfa
-        .confirm_totp_enrollment_with_proof(realm.org_id, session.user_id, code, evidence.proof())
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return redirect_to_login(realm, "/signing-in", ""),
-        Err(e) if matches!(e.status_code(), 403 | 404) => {
-            return render_console(
-                state,
-                realm,
-                session,
-                locale,
-                "signing-in",
-                referrer,
-                csrf,
-                Some("mfa.error.code"),
-                None,
-                StatusCode::BAD_REQUEST,
-            )
-            .await;
-        }
-        Err(e) => return crate::internal_error("confirming MFA enrollment", e).into_response(),
+    let account = (session.user_id, realm.org_id);
+    let (error, status) =
+        match confirm_enrollment(state, client_ctx, account, code, evidence.proof()).await {
+            Ok(Confirmed::Done) => (None, StatusCode::OK),
+            Ok(Confirmed::SignInEnded) => return redirect_to_login(realm, "/signing-in", ""),
+            Ok(Confirmed::Wrong | Confirmed::NotStarted) => {
+                (Some("mfa.error.code"), StatusCode::BAD_REQUEST)
+            }
+            Ok(Confirmed::TooManyTries) => (
+                Some("login.error.rate_limited"),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            Err(e) => return e.into_response(),
+        };
+    if error.is_some() {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            error,
+            None,
+            status,
+        )
+        .await;
     }
     crate::auth::mfa_routes::enrolled(state, client_ctx, session.user_id, realm.org_id, 0).await;
     render_console(
