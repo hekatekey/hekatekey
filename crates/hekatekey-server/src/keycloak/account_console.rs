@@ -47,7 +47,7 @@ use crate::auth::argon2_pool;
 use crate::auth::evidence::Evidence;
 use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::mfa_routes::{amr_after, confirm_enrollment, Confirmed};
+use crate::auth::mfa_routes::{self, amr_after, confirm_enrollment, Confirmed};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::routes::{require_same_origin, try_start_session, SignedIn};
 use crate::auth::sign_in_name;
@@ -2086,21 +2086,12 @@ async fn post_disable_totp(
         )
         .await;
     }
-    let mandatory =
-        match super::admin::authentication_flows::mfa_required(state, realm.org_id).await {
-            Ok(required) => required,
-            Err(e) => return e.into_response(),
-        };
-    let passkeys = match state
-        .storage
-        .webauthn
-        .list_credentials_for_account(session.user_id)
-        .await
-    {
-        Ok(list) => list,
-        Err(e) => return crate::internal_error("listing passkeys", e).into_response(),
+    let must_keep = mfa_routes::must_keep_app(state, session.user_id, realm.org_id).await;
+    let must_keep = match must_keep {
+        Ok(must_keep) => must_keep,
+        Err(e) => return e.into_response(),
     };
-    if mandatory && passkeys.is_empty() {
+    if must_keep {
         return render_console(
             state,
             realm,

@@ -1147,3 +1147,42 @@ async fn an_old_session_enrolls_no_authenticator() {
 
     world.done().await;
 }
+
+/// Nor does the API remove the only second factor of a realm that requires one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_that_requires_a_second_factor_keeps_the_only_one() {
+    let Some(world) = world("kc_account_mfa_kept").await else {
+        return;
+    };
+    let token = world.owner.api.post(world.app.url("/auth/token"));
+    let token: Value = token.send().await.unwrap().json().await.unwrap();
+    let token = token["access_token"].as_str().unwrap().to_string();
+    let post = async |path: &str, body: Value| {
+        let request = world.owner.api.post(world.app.url(path)).json(&body);
+        let answer = request.send().await.unwrap();
+        let status = answer.status().as_u16();
+        (status, answer.json::<Value>().await.unwrap_or_default())
+    };
+    let (_, enrolled) = post("/auth/mfa/enroll", json!({ "password": PASSWORD })).await;
+    let secret = enrolled["secret"].as_str().unwrap();
+    let code = generate_current_totp_code(secret, chrono::Utc::now()).unwrap();
+    let (status, confirmed) = post("/auth/mfa/confirm", json!({ "code": code })).await;
+    assert_eq!(status, 200, "{confirmed}");
+    let codes = &confirmed["backupCodes"];
+
+    set_browser_execution_requirement(&world, &token, "auth-otp-form", "REQUIRED").await;
+    let (status, refused) = post("/auth/mfa/disable", json!({ "code": codes[0] })).await;
+    assert_eq!(status, 400, "{refused}");
+    let status = world.owner.api.get(world.app.url("/auth/mfa"));
+    let status: Value = status.send().await.unwrap().json().await.unwrap();
+    // Nor was the code used.
+    assert_eq!(
+        status,
+        json!({ "enabled": true, "backupCodesRemaining": 12 })
+    );
+
+    set_browser_execution_requirement(&world, &token, "auth-otp-form", "ALTERNATIVE").await;
+    let (status, _) = post("/auth/mfa/disable", json!({ "code": codes[0] })).await;
+    assert_eq!(status, 204);
+    world.done().await;
+}

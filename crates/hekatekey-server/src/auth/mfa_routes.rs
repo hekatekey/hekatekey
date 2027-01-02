@@ -201,6 +201,22 @@ pub(crate) async fn check_second_factor(
     Ok(ok.then(|| code.method()))
 }
 
+/// Whether `org_id` requires a second factor and the authenticator app is the
+/// only one `user_id` has: then it is replaced, not removed.
+pub(crate) async fn must_keep_app(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<bool, ApiError> {
+    if !crate::keycloak::admin::authentication_flows::mfa_required(auth, org_id).await? {
+        return Ok(false);
+    }
+    let passkeys = auth.storage.webauthn.list_credentials_for_account(user_id);
+    let passkeys = passkeys.await;
+    let passkeys = passkeys.map_err(|e| internal_error("listing passkeys", e))?;
+    Ok(passkeys.is_empty())
+}
+
 /// Whether the second step of a sign-in takes a code: with TOTP on, or from a
 /// user who `has_passkeys` and recovery codes left (which an import brought).
 /// Codes alone are not a second factor: nobody is asked for one then.
@@ -1042,7 +1058,7 @@ pub(crate) async fn enrolled(
     request_body = MfaStepUpRequest,
     responses(
         (status = 204, description = "MFA is off; the secret and backup codes are deleted"),
-        (status = 400, description = "A current TOTP or backup code is required when MFA is active", body = ErrorResponse),
+        (status = 400, description = "A current TOTP or backup code is required when MFA is active, or the organization requires MFA and this is the only second factor", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
@@ -1071,6 +1087,12 @@ pub async fn disable_mfa(
     } else {
         StepUpFactor::PasswordOnly
     };
+    if enabled && must_keep_app(auth, user.user_id, user.org_id).await? {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "the organization requires two-factor authentication".to_string(),
+        ));
+    }
     require_step_up(auth, &user, &body, &client, required).await?;
     auth.hardening
         .mfa
