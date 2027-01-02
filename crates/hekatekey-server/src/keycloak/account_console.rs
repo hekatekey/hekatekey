@@ -63,6 +63,9 @@ const MAX_FORM_BODY: usize = 32 * 1024;
 /// Maximum age of a passwordless session to allow deleting a passkey without
 /// re-authenticating (matches Keycloak's recent sign-in window).
 const RECENT_SIGN_IN_SECONDS: i64 = 300;
+
+/// How long after a recent sign-in a new authenticator may be confirmed.
+const ENROLLMENT_SECONDS: i64 = 900;
 /// Maximum length of a local `return_to` path.
 const MAX_RETURN_TO_LEN: usize = 512;
 /// Prefix bound into the SHA-256 hash of an Account Console MFA challenge token
@@ -481,6 +484,12 @@ fn safe_return_to(realm_name: &str, raw: Option<&str>) -> String {
         }
         _ => default,
     }
+}
+
+/// Whether the user of `session` signed in at most `seconds` ago: a session
+/// alone does not change how its account signs in.
+fn signed_in_within(session: &BrowserSession, seconds: i64) -> bool {
+    Utc::now() - session.auth_time <= Duration::seconds(seconds)
 }
 
 fn redirect_to_login(realm: &Realm, path: &str, query: &str) -> Response {
@@ -1850,6 +1859,9 @@ async fn post_setup_totp(
         )
         .await;
     }
+    if !signed_in_within(session, RECENT_SIGN_IN_SECONDS) {
+        return redirect_to_login(realm, "/signing-in", "");
+    }
     match Evidence::by_session(
         state,
         session.user_id,
@@ -1953,6 +1965,10 @@ async fn post_confirm_totp(
             StatusCode::FORBIDDEN,
         )
         .await;
+    }
+    // The sign-in that set it up was recent, and had this long to finish.
+    if !signed_in_within(session, RECENT_SIGN_IN_SECONDS + ENROLLMENT_SECONDS) {
+        return redirect_to_login(realm, "/signing-in", "");
     }
     let typed = params.get("code").ok().flatten().unwrap_or_default();
     let classified = SecondFactorCode::classify(typed);
@@ -2294,7 +2310,7 @@ async fn post_delete_passkey(
             }
             Err(e) => return e.into_response(),
         }
-    } else if Utc::now() - session.auth_time > Duration::seconds(RECENT_SIGN_IN_SECONDS) {
+    } else if !signed_in_within(session, RECENT_SIGN_IN_SECONDS) {
         return redirect_to_login(realm, "/signing-in", "");
     }
 

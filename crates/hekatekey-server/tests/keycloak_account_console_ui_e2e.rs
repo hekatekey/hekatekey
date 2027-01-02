@@ -1066,3 +1066,61 @@ async fn account_console_login_blocks_mandatory_mfa_unverified_email_and_require
 
     world.done().await;
 }
+
+/// A session alone, old or stolen, sets up no authenticator app: the sign-in
+/// must be recent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_session_enrolls_no_authenticator() {
+    let Some(world) = world("kc_account_totp_recent").await else {
+        return;
+    };
+    create_member(&world, "ada", "ada@example.com", "Ada", "Lovelace", true).await;
+    let browser = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &browser, "ada@example.com", PASSWORD).await;
+    let page = browser.get("/realms/acme/account/signing-in").await;
+    let csrf = page
+        .attr("#password-change-form input[name=csrf]", "value")
+        .unwrap();
+    let signed_in = async |ago: &str| {
+        let aged = format!("UPDATE hekatekey_sessions SET auth_time = now() - interval '{ago}'");
+        sqlx::query(&aged).execute(&world.db.pool()).await.unwrap();
+    };
+    let post = async |step: &str, code: &str| {
+        let form = [
+            ("csrf".to_string(), csrf.clone()),
+            ("code".to_string(), code.to_string()),
+        ];
+        let path = format!("/realms/acme/account/signing-in/totp/{step}");
+        browser.post_form(&path, &form).await
+    };
+    let enrolled = async || {
+        let pending = "SELECT count(*) FROM hekatekey_mfa";
+        let count: i64 = sqlx::query_scalar(pending)
+            .fetch_one(&world.db.pool())
+            .await
+            .unwrap();
+        count
+    };
+
+    signed_in("6 minutes").await;
+    let refused = post("setup", "").await;
+    assert_eq!(refused.status, 303, "{}", refused.body);
+    assert_eq!(enrolled().await, 0);
+
+    signed_in("1 second").await;
+    let shown = post("setup", "").await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let secret = shown.text("#account-totp-secret").expect("a secret");
+    let code = generate_current_totp_code(secret.trim(), chrono::Utc::now()).unwrap();
+
+    // Nor does it confirm the one a recent sign-in began.
+    signed_in("21 minutes").await;
+    let refused = post("confirm", &code).await;
+    assert_eq!(refused.status, 303, "{}", refused.body);
+    signed_in("10 minutes").await;
+    let confirmed = post("confirm", &code).await;
+    assert_eq!(confirmed.status, 200, "{}", confirmed.body);
+    assert!(confirmed.has("#account-notice"), "{}", confirmed.body);
+
+    world.done().await;
+}
