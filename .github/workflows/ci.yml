@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -20,8 +21,164 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      docs_or_parity: ${{ steps.filter.outputs.docs_or_parity }}
+      helm: ${{ steps.filter.outputs.helm }}
+      bench: ${{ steps.filter.outputs.bench }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          # On push to main, schedule, workflow_dispatch, or any non-PR event,
+          # always run the entire suite.
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "rust=true" >> "${GITHUB_OUTPUT}"
+            echo "docs_or_parity=true" >> "${GITHUB_OUTPUT}"
+            echo "helm=true" >> "${GITHUB_OUTPUT}"
+            echo "bench=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [ -n "${BASE_SHA}" ] && [ -n "${HEAD_SHA}" ] \
+            && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
+            && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${BASE_SHA}...${HEAD_SHA}"
+          else
+            git fetch --no-tags origin "${BASE_REF}"
+            RANGE="FETCH_HEAD...HEAD"
+          fi
+
+          mapfile -t FILES < <(git -c core.quotepath=false diff --name-only "${RANGE}")
+          echo "Changed files (${#FILES[@]}):"
+          printf '  %s\n' "${FILES[@]}"
+
+          # Fail-safe: if no files are reported, run everything.
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "rust=true" >> "${GITHUB_OUTPUT}"
+            echo "docs_or_parity=true" >> "${GITHUB_OUTPUT}"
+            echo "helm=true" >> "${GITHUB_OUTPUT}"
+            echo "bench=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          rust="false"
+          docs_or_parity="false"
+          helm="false"
+          bench="false"
+
+          for f in "${FILES[@]}"; do
+            # Strictly fail-safe allowlist of non-Rust paths. Any path outside
+            # this allowlist (crates/**, Cargo.*, deny.toml, openapi.json,
+            # docs/openapi.json, tools/release/**, Dockerfile, .cargo/**,
+            # .config/**, .github/workflows/ci.yml, interop/**, or any
+            # unrecognized root file) forces rust=true.
+            case "${f}" in
+              .github/workflows/ci.yml)
+                rust="true"
+                docs_or_parity="true"
+                helm="true"
+                bench="true"
+                ;;
+              crates/*)
+                rust="true"
+                ;;
+              docs/openapi.json)
+                rust="true"
+                docs_or_parity="true"
+                ;;
+              docs/* | tools/parity-page/* | README.md | TRADEMARK.md)
+                docs_or_parity="true"
+                ;;
+              deploy/helm/*)
+                helm="true"
+                ;;
+              bench/* | deploy/bench/*)
+                bench="true"
+                ;;
+              CHANGELOG.md | CODE_OF_CONDUCT.md | CONTRIBUTING.md | SECURITY.md | THIRD_PARTY_NOTICES.md)
+                ;;
+              assets/* | glama.json | server.json | LICENSE | NOTICE | .gitleaksignore)
+                ;;
+              .github/workflows/coverage.yml | .github/workflows/release.yml | .github/workflows/publish-crates.yml | .github/workflows/release-plz.yml)
+                ;;
+              *)
+                rust="true"
+                ;;
+            esac
+          done
+
+          if [ "${rust}" = "true" ]; then
+            docs_or_parity="true"
+          fi
+
+          echo "rust=${rust}" >> "${GITHUB_OUTPUT}"
+          echo "docs_or_parity=${docs_or_parity}" >> "${GITHUB_OUTPUT}"
+          echo "helm=${helm}" >> "${GITHUB_OUTPUT}"
+          echo "bench=${bench}" >> "${GITHUB_OUTPUT}"
+          echo "Outputs: rust=${rust} docs_or_parity=${docs_or_parity} helm=${helm} bench=${bench}"
+
+  docs-checks:
+    name: Docs & Parity Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check JS syntax (Console & Docs)
+        run: |
+          node --check crates/hekatekey-server/static/console/console.js
+          node --check docs/site-state.js
+          node --check docs/site-ui.js
+          node --check docs/i18n.js
+          node --check docs/docs-i18n.js
+          node --check docs/hekatekey-architecture.js
+          node --check docs/keycloak-parity.js
+
+      - name: Verify GitHub Pages assets and parity-page generator
+        run: |
+          test -f docs/index.html
+          test -f docs/docs.html
+          test -f docs/keycloak-parity.html
+          test -f docs/keycloak-parity.js
+          test -f docs/token-check.html
+          test -f docs/architecture.html
+          test -f docs/site-state.js
+          test -f docs/i18n.js
+          test -f docs/hekatekey-architecture.js
+          test -f docs/openapi.json
+          test -f docs/logo-mark.svg
+          test -f docs/og-card.png
+          test -f docs/robots.txt
+          test -f docs/sitemap.xml
+          test -f docs/llms.txt
+          cargo fmt --manifest-path tools/parity-page/Cargo.toml -- --check
+          cargo clippy --manifest-path tools/parity-page/Cargo.toml --all-targets -- -D warnings
+          cargo test --quiet --manifest-path tools/parity-page/Cargo.toml
+          cargo run --quiet --manifest-path tools/parity-page/Cargo.toml -- --check
+
   rust-checks:
     name: Rust checks (fmt, clippy, OpenAPI)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -43,16 +200,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check JS syntax (Console & Docs)
-        run: |
-          node --check crates/hekatekey-server/static/console/console.js
-          node --check docs/site-state.js
-          node --check docs/site-ui.js
-          node --check docs/i18n.js
-          node --check docs/docs-i18n.js
-          node --check docs/hekatekey-architecture.js
-          node --check docs/keycloak-parity.js
-
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -70,28 +217,10 @@ jobs:
       - name: Doctests (workspace)
         run: cargo test --doc --workspace
 
-      - name: Verify GitHub Pages assets
-        run: |
-          test -f docs/index.html
-          test -f docs/docs.html
-          test -f docs/keycloak-parity.html
-          test -f docs/keycloak-parity.js
-          test -f docs/token-check.html
-          test -f docs/architecture.html
-          test -f docs/site-state.js
-          test -f docs/i18n.js
-          test -f docs/hekatekey-architecture.js
-          test -f docs/openapi.json
-          test -f docs/logo-mark.svg
-          test -f docs/og-card.png
-          test -f docs/robots.txt
-          test -f docs/sitemap.xml
-          test -f docs/llms.txt
-          cargo test --quiet --manifest-path tools/parity-page/Cargo.toml
-          cargo run --quiet --manifest-path tools/parity-page/Cargo.toml -- --check
-
   rust-test-backends:
     name: Rust tests (core & storage backends)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -171,13 +300,15 @@ jobs:
           docker logs mongodb --tail 200 || true
 
   rust-test-server:
-    name: Rust tests (server ${{ matrix.shard }}/2)
+    name: Rust tests (server ${{ matrix.shard }}/4)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     env:
       RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     services:
@@ -220,13 +351,15 @@ jobs:
           shared-key: rust-test-server
           cache-on-failure: true
 
-      - name: Test server (shard ${{ matrix.shard }}/2)
+      - name: Test server (shard ${{ matrix.shard }}/4)
         env:
           HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
-        run: cargo nextest run --profile ci -p hekatekey-server --partition "count:${{ matrix.shard }}/2"
+        run: cargo nextest run --profile ci -p hekatekey-server --partition "count:${{ matrix.shard }}/4"
 
   browser:
     name: Hosted pages in Chrome
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -277,6 +410,8 @@ jobs:
 
   supply-chain:
     name: Supply chain (cargo-deny, cargo-audit)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -292,6 +427,8 @@ jobs:
 
   helm:
     name: Helm chart (lint and template)
+    needs: changes
+    if: needs.changes.outputs.helm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -324,6 +461,8 @@ jobs:
 
   bench:
     name: Benchmark on AWS (types, synth, syntax)
+    needs: changes
+    if: needs.changes.outputs.bench == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
