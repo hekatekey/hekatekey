@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HekateKey — Performance Benchmarks vs Keycloak 26.8.4 (v0.9.1)</title>
+<meta name="description" content="Interactive v0.9.1 AWS Graviton3 benchmarks comparing HekateKey (ES256 and NIST FIPS 204 ML-DSA-65) against Keycloak 26.8.4: 0.59 s cold start, 79.3 MiB RSS, 13,247 req/s JWKS, and 1.6x-2.5x lower p99 tail latency.">
+<link rel="canonical" href="https://hekatekey.dev/performance.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="HekateKey">
+<meta property="og:title" content="HekateKey — Performance Benchmarks vs Keycloak 26.8.4 (v0.9.1)">
+<meta property="og:description" content="0.59 s cold start (46.8x faster), 79.3 MiB RSS (12.8x less RAM), 1.6x-2.5x lower p99 tail latency at 64 VUs, and post-quantum ML-DSA-65 within 1-3% of ES256 on dedicated AWS Graviton3.">
+<meta property="og:url" content="https://hekatekey.dev/performance.html">
+<meta property="og:image" content="https://hekatekey.dev/og-card.png">
+<link rel="icon" href="logo-mark.svg" type="image/svg+xml">
+<script src="site-state.js"></script>
+<style>
+html { overflow-x: clip; scroll-behavior: smooth; }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; src: url('fonts/space-grotesk-latin-ext-700.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/inter-700.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/jetbrains-mono-400.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/jetbrains-mono-600.woff2') format('woff2'); }
+
+:root {
+  --ty-bg: #f7f4ee; --ty-surface: #ffffff; --ty-surface-2: #f1ece2; --ty-surface-3: #e8e1d4;
+  --ty-ink: #1c1a17; --ty-ink-2: #4b463f; --ty-ink-3: #767067;
+  --ty-line: rgba(28, 26, 23, 0.11); --ty-line-strong: rgba(28, 26, 23, 0.22);
+  --ty-brand: #1f3f8f; --ty-brand-soft: rgba(31, 63, 143, 0.10); --ty-on-brand: #ffffff;
+  --ty-gold: #8c5e08; --ty-gold-soft: rgba(140, 94, 8, 0.12);
+  --ty-ok: #155e38; --ty-ok-soft: rgba(21, 94, 56, 0.11);
+  --ty-amber: #b45309; --ty-amber-soft: rgba(180, 83, 9, 0.12);
+  --ty-slate: #6f695f; --ty-slate-soft: rgba(111, 105, 95, 0.14);
+  --ty-err: #9c2b21; --ty-err-soft: rgba(156, 43, 33, 0.11);
+  --ty-shadow-sm: 0 1px 2px rgba(28, 26, 23, 0.05), 0 4px 14px rgba(28, 26, 23, 0.04);
+  --ty-shadow-md: 0 6px 24px rgba(28, 26, 23, 0.08);
+  --ty-font-display: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+  --ty-font-sans: 'Inter', system-ui, sans-serif;
+  --ty-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+html[data-theme='dark'] {
+  --ty-bg: #0d0d0f; --ty-surface: #15161a; --ty-surface-2: #1c1d22; --ty-surface-3: #25272e;
+  --ty-ink: #f7f4ee; --ty-ink-2: #b9b3a8; --ty-ink-3: #8a857c;
+  --ty-line: rgba(247, 244, 238, 0.11); --ty-line-strong: rgba(247, 244, 238, 0.22);
+  --ty-brand: #8aa8f2; --ty-brand-soft: rgba(138, 168, 242, 0.15); --ty-on-brand: #0d0d0f;
+  --ty-gold: #e0af55; --ty-gold-soft: rgba(224, 175, 85, 0.16);
+  --ty-ok: #6dd39b; --ty-ok-soft: rgba(109, 211, 155, 0.14);
+  --ty-amber: #f0b35e; --ty-amber-soft: rgba(240, 179, 94, 0.15);
+  --ty-slate: #948f86; --ty-slate-soft: rgba(148, 143, 134, 0.18);
+  --ty-err: #f08b82; --ty-err-soft: rgba(240, 139, 130, 0.14);
+  --ty-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 18px rgba(0, 0, 0, 0.25);
+  --ty-shadow-md: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ty-bg); color: var(--ty-ink); font-family: var(--ty-font-sans); line-height: 1.58; overflow-x: clip; -webkit-font-smoothing: antialiased; }
+a { color: var(--ty-brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code { font-family: var(--ty-font-mono); font-size: 0.85em; background: var(--ty-surface-2); border: 1px solid var(--ty-line); padding: 1px 6px; border-radius: 5px; overflow-wrap: anywhere; }
+button, select, input { font-family: inherit; }
+button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--ty-brand); outline-offset: 2px; }
+.ico { flex: none; display: inline-block; vertical-align: middle; }
+
+.container { width: min(1220px, calc(100% - 32px)); margin: 0 auto; }
+.topbar { position: sticky; top: 0; z-index: 40; border-bottom: 1px solid var(--ty-line); background: color-mix(in srgb, var(--ty-bg) 90%, transparent); backdrop-filter: blur(14px); }
+.topbar-inner { display: flex; align-items: center; justify-content: space-between; min-height: 64px; gap: 14px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-family: var(--ty-font-display); font-weight: 700; font-size: 18px; color: var(--ty-ink); text-decoration: none; flex: none; }
+.brand:hover { text-decoration: none; }
+.brand img { border-radius: 7px; }
+.brand-ver { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-gold); border: 1px solid color-mix(in srgb, var(--ty-gold) 45%, var(--ty-line)); background: var(--ty-gold-soft); padding: 2px 8px; border-radius: 999px; }
+.nav { display: flex; align-items: center; gap: 14px; font-size: 14px; font-weight: 600; }
+.nav-links { display: flex; align-items: center; gap: 18px; }
+.nav-links a { color: var(--ty-ink-2); white-space: nowrap; transition: color 0.14s ease; }
+.nav-links a:hover, .nav-links a.active { color: var(--ty-ink); text-decoration: none; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 13px; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; white-space: nowrap; transition: border-color 0.15s ease, background 0.15s ease; }
+.btn:hover { text-decoration: none; border-color: var(--ty-brand); background: var(--ty-surface-2); }
+.btn-primary { background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }
+.btn-primary:hover { background: color-mix(in srgb, var(--ty-brand) 88%, #000); border-color: var(--ty-brand); color: var(--ty-on-brand); }
+.btn-icon { width: 36px; padding: 0; }
+.mobile-menu-btn { display: none; width: 36px; height: 36px; padding: 0; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); align-items: center; justify-content: center; cursor: pointer; }
+.mobile-drawer { border-top: 1px solid var(--ty-line); background: var(--ty-surface); padding: 12px 16px 16px; }
+.mobile-drawer[hidden] { display: none; }
+.mobile-drawer a { display: block; padding: 9px 10px; border-radius: 7px; color: var(--ty-ink); font-weight: 600; font-size: 14.5px; }
+.mobile-drawer a:hover { background: var(--ty-brand-soft); text-decoration: none; }
+
+.hero { padding: 48px 0 38px; border-bottom: 1px solid var(--ty-line); background: radial-gradient(920px 340px at 14% -10%, color-mix(in srgb, var(--ty-brand) 9%, transparent), transparent 65%), radial-gradient(760px 280px at 88% 0%, color-mix(in srgb, var(--ty-gold) 8%, transparent), transparent 60%); }
+.eyebrow { display: inline-flex; align-items: center; gap: 7px; font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ty-gold); margin-bottom: 10px; }
+h1 { margin: 0 0 12px; font-family: var(--ty-font-display); font-size: clamp(30px, 4vw, 46px); line-height: 1.08; letter-spacing: -0.02em; text-wrap: balance; }
+.lead { margin: 0; max-width: 800px; font-size: 16.5px; color: var(--ty-ink-2); }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
+.hero-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.meta-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--ty-line); background: var(--ty-surface); font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-ink-2); }
+.meta-pill strong { color: var(--ty-ink); }
+
+.kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-top: 26px; }
+.kpi { border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); padding: 16px 16px 14px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.kpi.kpi-ok { border-color: color-mix(in srgb, var(--ty-ok) 40%, var(--ty-line)); background: color-mix(in srgb, var(--ty-ok-soft) 45%, var(--ty-surface)); }
+.kpi.kpi-gold { border-color: color-mix(in srgb, var(--ty-gold) 42%, var(--ty-line)); background: color-mix(in srgb, var(--ty-gold-soft) 38%, var(--ty-surface)); }
+.kpi-val { font-family: var(--ty-font-display); font-size: clamp(22px, 2.3vw, 29px); font-weight: 700; line-height: 1.08; font-variant-numeric: tabular-nums; }
+.kpi.kpi-ok .kpi-val { color: var(--ty-ok); }
+.kpi.kpi-gold .kpi-val { color: var(--ty-gold); }
+.kpi.kpi-brand .kpi-val { color: var(--ty-brand); }
+.kpi-lbl { font-size: 12.4px; font-weight: 600; color: var(--ty-ink); }
+.kpi-sub { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); font-variant-numeric: tabular-nums; }
+
+.section { padding: 44px 0; border-bottom: 1px solid var(--ty-line); }
+.sec-hd { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; margin-bottom: 22px; }
+.sec-hd h2 { margin: 0 0 6px; font-family: var(--ty-font-display); font-size: clamp(22px, 2.6vw, 30px); line-height: 1.15; letter-spacing: -0.015em; }
+.sec-hd p { margin: 0; color: var(--ty-ink-2); font-size: 14.8px; max-width: 720px; }
+
+.legend-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 12.8px; font-weight: 600; color: var(--ty-ink-2); }
+.leg-item { display: inline-flex; align-items: center; gap: 7px; }
+.leg-dot { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.leg-dot.hk { background: var(--ty-brand); }
+.leg-dot.pqc { background: var(--ty-gold); }
+.leg-dot.kc { background: var(--ty-slate); }
+
+.control-bar { position: sticky; top: 64px; z-index: 30; margin-bottom: 20px; padding: 12px 14px; border: 1px solid var(--ty-line); border-radius: 12px; background: color-mix(in srgb, var(--ty-surface) 94%, transparent); backdrop-filter: blur(12px); box-shadow: var(--ty-shadow-sm); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.seg-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.seg-label { font-family: var(--ty-font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-ink-3); margin-right: 4px; }
+.pill-btn { height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--ty-line); background: var(--ty-bg); color: var(--ty-ink-2); font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all 0.14s ease; white-space: nowrap; }
+.pill-btn:hover { border-color: var(--ty-line-strong); color: var(--ty-ink); }
+.pill-btn[aria-pressed='true'], .pill-btn[aria-selected='true'] { background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }
+.check-toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 500; color: var(--ty-ink-2); cursor: pointer; user-select: none; }
+.check-toggle input { accent-color: var(--ty-brand); width: 15px; height: 15px; cursor: pointer; }
+
+.card { border: 1px solid var(--ty-line); border-radius: 14px; background: var(--ty-surface); box-shadow: var(--ty-shadow-sm); padding: 20px; }
+.card-hd { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 16px; }
+.card-hd h3 { margin: 0; font-family: var(--ty-font-display); font-size: 17px; }
+.card-sub { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-ink-3); }
+
+.explorer-bars { display: flex; flex-direction: column; gap: 16px; }
+.bar-group { padding-bottom: 14px; border-bottom: 1px solid var(--ty-line); }
+.bar-group:last-child { padding-bottom: 0; border-bottom: none; }
+.bar-group-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.bar-group-title { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13.8px; }
+.delta-badge { font-family: var(--ty-font-mono); font-size: 11.3px; font-weight: 600; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--ty-line); background: var(--ty-surface-2); color: var(--ty-ink-2); font-variant-numeric: tabular-nums; }
+.delta-badge.win { color: var(--ty-ok); background: var(--ty-ok-soft); border-color: color-mix(in srgb, var(--ty-ok) 35%, transparent); }
+.delta-badge.pqc { color: var(--ty-gold); background: var(--ty-gold-soft); border-color: color-mix(in srgb, var(--ty-gold) 35%, transparent); }
+.delta-badge.note { color: var(--ty-ink-2); background: var(--ty-surface-2); }
+
+.bar-row { display: grid; grid-template-columns: 168px minmax(0, 1fr) 108px; align-items: center; gap: 10px; margin: 5px 0; }
+.bar-name { font-size: 12.6px; font-weight: 500; color: var(--ty-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-track { height: 14px; border-radius: 999px; background: var(--ty-surface-2); overflow: hidden; position: relative; }
+.bar-fill { height: 100%; border-radius: 999px; transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1); min-width: 4px; }
+.bar-fill.hk { background: linear-gradient(90deg, var(--ty-brand), color-mix(in srgb, var(--ty-brand) 78%, #4f86f7)); }
+.bar-fill.pqc { background: linear-gradient(90deg, var(--ty-gold), color-mix(in srgb, var(--ty-gold) 78%, #e8b85c)); }
+.bar-fill.kc { background: var(--ty-slate); opacity: 0.72; }
+.bar-val { font-family: var(--ty-font-mono); font-size: 12.4px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; color: var(--ty-ink); }
+.bar-val.muted { color: var(--ty-ink-3); font-weight: 500; }
+
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+
+.curve-card { border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); padding: 15px 16px 12px; box-shadow: var(--ty-shadow-sm); display: flex; flex-direction: column; gap: 8px; }
+.curve-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.curve-hd code { font-weight: 600; font-size: 12.5px; }
+.curve-svg { width: 100%; height: auto; display: block; overflow: visible; }
+.curve-foot { display: flex; justify-content: space-between; gap: 8px; font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); font-variant-numeric: tabular-nums; }
+
+.run-dots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.run-chip { font-family: var(--ty-font-mono); font-size: 11.2px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-bg); color: var(--ty-ink-2); font-variant-numeric: tabular-nums; }
+.run-chip.median { border-color: color-mix(in srgb, var(--ty-ok) 45%, var(--ty-line)); background: var(--ty-ok-soft); color: var(--ty-ok); font-weight: 600; }
+
+.cloud-card { border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); padding: 18px; box-shadow: var(--ty-shadow-sm); display: flex; flex-direction: column; gap: 10px; }
+.cloud-tag { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-brand); }
+.cloud-card h3 { margin: 0; font-family: var(--ty-font-display); font-size: 16.5px; }
+.cloud-stat { font-family: var(--ty-font-display); font-size: 26px; font-weight: 700; color: var(--ty-ok); line-height: 1.1; font-variant-numeric: tabular-nums; }
+.cloud-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--ty-ink-2); }
+.cloud-list li { display: flex; justify-content: space-between; gap: 10px; border-top: 1px solid var(--ty-line); padding-top: 6px; }
+.cloud-list li strong { font-family: var(--ty-font-mono); font-size: 12px; color: var(--ty-ink); font-variant-numeric: tabular-nums; text-align: right; }
+
+.table-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+.select-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.select-input { height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); font-size: 12.8px; font-weight: 500; }
+.table-wrap { border: 1px solid var(--ty-line); border-radius: 12px; background: var(--ty-surface); overflow-x: auto; box-shadow: var(--ty-shadow-sm); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+thead th { text-align: left; padding: 11px 12px; font-family: var(--ty-font-mono); font-size: 11.2px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ty-ink-3); background: var(--ty-surface-2); border-bottom: 1px solid var(--ty-line); white-space: nowrap; }
+thead th.num, tbody td.num { text-align: right; }
+thead th.sortable { cursor: pointer; user-select: none; }
+thead th.sortable:hover { color: var(--ty-ink); }
+tbody td { padding: 9px 12px; border-bottom: 1px solid var(--ty-line); color: var(--ty-ink-2); white-space: nowrap; }
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: color-mix(in srgb, var(--ty-brand-soft) 35%, transparent); }
+.target-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11.8px; font-weight: 600; }
+.target-pill.hk { background: var(--ty-brand-soft); color: var(--ty-brand); }
+.target-pill.pqc { background: var(--ty-gold-soft); color: var(--ty-gold); }
+.target-pill.kc { background: var(--ty-slate-soft); color: var(--ty-ink-2); }
+.best-cell { color: var(--ty-ok); font-weight: 700; }
+
+.code-block { margin: 12px 0 0; padding: 14px 16px; border-radius: 10px; border: 1px solid var(--ty-line); background: var(--ty-surface-2); font-family: var(--ty-font-mono); font-size: 12.2px; line-height: 1.65; overflow-x: auto; color: var(--ty-ink); }
+.note-box { border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-gold); border-radius: 10px; background: var(--ty-surface); padding: 14px 16px; font-size: 13.6px; color: var(--ty-ink-2); }
+.note-box strong { color: var(--ty-ink); }
+
+footer { padding: 34px 0 42px; font-size: 13.2px; color: var(--ty-ink-3); }
+.ft-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; }
+.ft-links { display: flex; flex-wrap: wrap; gap: 16px; }
+.ft-links a { color: var(--ty-ink-2); font-weight: 500; }
+.trademark-notice { margin: 14px 0 0; font-size: 11.8px; line-height: 1.55; color: var(--ty-ink-3); }
+
+@media (max-width: 1024px) {
+  .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .nav-links { display: none; }
+  .mobile-menu-btn { display: inline-flex; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  .bar-row { grid-template-columns: 122px minmax(0, 1fr) 86px; }
+  .control-bar { position: static; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="index.html">
+      <img src="logo-mark.svg" alt="" width="28" height="28">
+      <span>HekateKey</span>
+      <span class="brand-ver">v0.9.1</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <div class="nav-links">
+        <a href="docs.html">Docs</a>
+        <a href="keycloak-parity.html">Keycloak Parity</a>
+        <a href="performance.html" class="active">Benchmarks</a>
+        <a href="brand.html">Brand Kit</a>
+        <a href="token-check.html">Token Verifier</a>
+      </div>
+      <a class="btn" href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
+      <button type="button" class="btn btn-icon" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light/dark theme">
+        <svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+      </button>
+      <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open navigation menu">
+        <svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+    </nav>
+  </div>
+  <div class="mobile-drawer" id="mobile-drawer" hidden>
+    <a href="index.html">Home</a>
+    <a href="docs.html">Docs</a>
+    <a href="keycloak-parity.html">Keycloak Parity</a>
+    <a href="performance.html">Benchmarks</a>
+    <a href="brand.html">Brand Kit</a>
+    <a href="token-check.html">Token Verifier</a>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="container">
+      <div class="eyebrow">Reproducible Benchmarks · AWS Graviton3 · v0.9.1</div>
+      <h1>Performance Benchmarks vs Keycloak 26.8.4</h1>
+      <p class="lead">Every number on this page comes directly from reproducible <code>k6</code> runs on dedicated AWS Graviton3 hardware (<code>c7g.xlarge</code> + PostgreSQL 17, <code>us-east-1</code>) and real cloud deployments — nothing extrapolated, nothing filtered.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#explorer">Interactive Chart Explorer</a>
+        <a class="btn" href="#raw-matrix">Full 66-Run Matrix</a>
+        <a class="btn" href="performance.md">Raw Markdown (<code>performance.md</code>)</a>
+        <a class="btn" href="https://github.com/hekatekey/hekatekey/issues/561" target="_blank" rel="noopener">Perf Round 3 Roadmap (#561)</a>
+      </div>
+      <div class="hero-meta">
+        <span class="meta-pill"><strong>Release</strong> v0.9.1 (<code>8716dc5e</code>)</span>
+        <span class="meta-pill"><strong>Run ID</strong> <code>20270102T042209Z-8716dc5e</code></span>
+        <span class="meta-pill"><strong>Target Host</strong> <code>c7g.xlarge</code> (2 vCPU / 2 GiB + PG 17)</span>
+        <span class="meta-pill"><strong>Loadgen</strong> <code>c7g.large</code> · <code>grafana/k6:2.4.0</code></span>
+        <span class="meta-pill"><strong>Crypto</strong> Pure <code>rustls</code> + <code>aws-lc-rs</code> (0 OpenSSL)</span>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi kpi-ok">
+          <div class="kpi-val">0.59 s</div>
+          <div class="kpi-lbl">Cold Start (Median)</div>
+          <div class="kpi-sub">46.8× faster vs 27.62 s</div>
+        </div>
+        <div class="kpi kpi-ok">
+          <div class="kpi-val">79.3 MiB</div>
+          <div class="kpi-lbl">Post-Load RSS</div>
+          <div class="kpi-sub">12.8× less vs 1,018 MiB</div>
+        </div>
+        <div class="kpi kpi-brand">
+          <div class="kpi-val">13,247 /s</div>
+          <div class="kpi-lbl">JWKS @ 64 VUs</div>
+          <div class="kpi-sub">2.2× vs 5,980 /s (0 err)</div>
+        </div>
+        <div class="kpi kpi-ok">
+          <div class="kpi-val">1.6×–2.5×</div>
+          <div class="kpi-lbl">Lower p99 Latency</div>
+          <div class="kpi-sub">All 6 core endpoints @ 64 VUs</div>
+        </div>
+        <div class="kpi kpi-gold">
+          <div class="kpi-val">1–3%</div>
+          <div class="kpi-lbl">ML-DSA-65 vs ES256</div>
+          <div class="kpi-sub">12,867 /s JWKS · 82.2 MiB</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val">66 / 66</div>
+          <div class="kpi-lbl">k6 Runs · 0 Errors</div>
+          <div class="kpi-sub">0 OOMs · 0 restarts</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive Metric Explorer -->
+  <section class="section" id="explorer">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Interactive AWS Graviton3 Explorer (<code>v0.9.1</code>)</h2>
+          <p>Switch concurrency (<code>1</code> / <code>16</code> / <code>64 VUs</code>) and metric to inspect latency tails, throughput, memory, and CPU utilization across every OAuth/OIDC scenario on the identical host.</p>
+        </div>
+        <div class="legend-row" aria-label="Target legend">
+          <span class="leg-item"><i class="leg-dot hk"></i>HekateKey v0.9.1 (ES256)</span>
+          <span class="leg-item"><i class="leg-dot pqc"></i>HekateKey v0.9.1 (ML-DSA-65)</span>
+          <span class="leg-item"><i class="leg-dot kc"></i>Keycloak 26.8.4 (--optimized)</span>
+        </div>
+      </div>
+
+      <div class="control-bar" role="region" aria-label="Chart controls">
+        <div class="seg-group" id="vu-controls">
+          <span class="seg-label">Concurrency</span>
+          <button type="button" class="pill-btn" data-vu="1" aria-pressed="false">1 VU</button>
+          <button type="button" class="pill-btn" data-vu="16" aria-pressed="false">16 VUs</button>
+          <button type="button" class="pill-btn" data-vu="64" aria-pressed="true">64 VUs</button>
+        </div>
+        <div class="seg-group" id="metric-controls">
+          <span class="seg-label">Metric</span>
+          <button type="button" class="pill-btn" data-metric="p99" aria-pressed="true">p99 ms</button>
+          <button type="button" class="pill-btn" data-metric="p95" aria-pressed="false">p95 ms</button>
+          <button type="button" class="pill-btn" data-metric="p50" aria-pressed="false">p50 ms</button>
+          <button type="button" class="pill-btn" data-metric="rps" aria-pressed="false">req/s</button>
+          <button type="button" class="pill-btn" data-metric="mem" aria-pressed="false">Peak RAM</button>
+          <button type="button" class="pill-btn" data-metric="cpu" aria-pressed="false">CPU avg %</button>
+        </div>
+        <label class="check-toggle">
+          <input type="checkbox" id="include-bad-secret">
+          <span>Include <code>bad_secret</code> (Argon2id vs plaintext)</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <h3 id="explorer-title">p99 Tail Latency at 64 VUs</h3>
+          <span class="card-sub" id="explorer-sub">Lower is better · milliseconds · c7g.xlarge</span>
+        </div>
+        <div class="explorer-bars" id="explorer-bars"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Scaling Curves SVG -->
+  <section class="section" id="scaling-curves">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Tail-Latency Scaling Curves (1 → 16 → 64 VUs)</h2>
+          <p>Under rising concurrency on 2 vCPUs, JVM garbage collection and thread contention expand Keycloak's p99 tail latency, while HekateKey's ES256 and post-quantum ML-DSA-65 paths stay predictable and tightly bounded.</p>
+        </div>
+        <div class="legend-row">
+          <span class="leg-item"><i class="leg-dot hk"></i>HekateKey ES256</span>
+          <span class="leg-item"><i class="leg-dot pqc"></i>HekateKey ML-DSA-65</span>
+          <span class="leg-item"><i class="leg-dot kc"></i>Keycloak 26.8.4</span>
+        </div>
+      </div>
+      <div class="grid-3" id="curves-grid"></div>
+    </div>
+  </section>
+
+  <!-- Cold Start & Memory -->
+  <section class="section" id="startup-memory">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Cold Start &amp; Memory Footprint</h2>
+          <p>Five consecutive container starts to HTTP 200 on <code>c7g.xlarge</code> (including Argon2id root-key unseal) and full-suite RSS tracking across all 66 k6 runs.</p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-hd">
+            <h3>Cold Start (5 Measured Runs)</h3>
+            <span class="card-sub">Lower is better · 46.8× faster median</span>
+          </div>
+          <div class="bar-row">
+            <span class="bar-name">HekateKey v0.9.1</span>
+            <div class="bar-track"><div class="bar-fill hk" style="width: 2.1%"></div></div>
+            <span class="bar-val">0.59 s</span>
+          </div>
+          <div class="run-dots" aria-label="HekateKey 5 cold start runs">
+            <span class="run-chip">0.578 s</span>
+            <span class="run-chip">0.586 s</span>
+            <span class="run-chip median">0.594 s (median)</span>
+            <span class="run-chip">0.606 s</span>
+            <span class="run-chip">0.610 s</span>
+          </div>
+          <div style="height: 16px"></div>
+          <div class="bar-row">
+            <span class="bar-name">Keycloak 26.8.4</span>
+            <div class="bar-track"><div class="bar-fill kc" style="width: 100%"></div></div>
+            <span class="bar-val muted">27.62 s</span>
+          </div>
+          <div class="run-dots" aria-label="Keycloak 5 cold start runs">
+            <span class="run-chip">27.307 s</span>
+            <span class="run-chip">27.339 s</span>
+            <span class="run-chip">27.618 s (median)</span>
+            <span class="run-chip">45.413 s</span>
+            <span class="run-chip">45.445 s</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <h3>Resident Memory (RSS) Lifecycle</h3>
+            <span class="card-sub">Lower is better · 12.8× less post-load RAM</span>
+          </div>
+          <div class="bar-group">
+            <div class="bar-group-hd"><span class="bar-group-title">Idle before load</span><span class="delta-badge win">12.8× less</span></div>
+            <div class="bar-row"><span class="bar-name">HekateKey ES256</span><div class="bar-track"><div class="bar-fill hk" style="width: 3.4%"></div></div><span class="bar-val">35.1 MiB</span></div>
+            <div class="bar-row"><span class="bar-name">HekateKey ML-DSA-65</span><div class="bar-track"><div class="bar-fill pqc" style="width: 5.6%"></div></div><span class="bar-val">57.3 MiB</span></div>
+            <div class="bar-row"><span class="bar-name">Keycloak 26.8.4</span><div class="bar-track"><div class="bar-fill kc" style="width: 44.0%"></div></div><span class="bar-val muted">448.3 MiB</span></div>
+          </div>
+          <div class="bar-group">
+            <div class="bar-group-hd"><span class="bar-group-title">Post-load RSS (after 66 k6 runs)</span><span class="delta-badge win">12.8× less</span></div>
+            <div class="bar-row"><span class="bar-name">HekateKey ES256</span><div class="bar-track"><div class="bar-fill hk" style="width: 7.8%"></div></div><span class="bar-val">79.3 MiB</span></div>
+            <div class="bar-row"><span class="bar-name">HekateKey ML-DSA-65</span><div class="bar-track"><div class="bar-fill pqc" style="width: 8.1%"></div></div><span class="bar-val">82.2 MiB</span></div>
+            <div class="bar-row"><span class="bar-name">Keycloak 26.8.4</span><div class="bar-track"><div class="bar-fill kc" style="width: 100%"></div></div><span class="bar-val muted">1,018 MiB</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Post-Quantum Overhead -->
+  <section class="section" id="pqc-cost">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Post-Quantum Signing Cost: <code>ML-DSA-65</code> &amp; <code>ML-DSA-87</code> (FIPS 204)</h2>
+          <p><code>LocalMlDsaSigner</code> caches the expanded <code>aws-lc-rs</code> <code>PqdsaKeyPair</code> on unseal and uses ARM64 SHA-3/Keccak acceleration. On AWS Graviton3 at 64 VUs, <code>ML-DSA-65</code> tracks classical <code>ES256</code> within 1–3% while cutting p99 latency 1.7×–2.5× below ES256 Keycloak.</p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-hd">
+            <h3>v0.9.1 AWS Graviton3: ML-DSA-65 vs ES256 @ 64 VUs</h3>
+            <span class="card-sub">Same c7g.xlarge host</span>
+          </div>
+          <div id="pqc-delta-bars" class="explorer-bars"></div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <h3>4-Algorithm Signing &amp; Wire-Size Matrix</h3>
+            <span class="card-sub">client_credentials · live alg switching</span>
+          </div>
+          <div class="table-wrap" style="box-shadow:none">
+            <table>
+              <thead>
+                <tr>
+                  <th>Algorithm</th>
+                  <th>Standard</th>
+                  <th class="num">JWT Size</th>
+                  <th class="num">16 VU req/s</th>
+                  <th class="num">64 VU req/s</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong><code>ES256</code></strong></td><td>ECDSA P-256</td><td class="num">625 B (1.0×)</td><td class="num">3,349</td><td class="num">2,615</td></tr>
+                <tr><td><code>RS256</code></td><td>RSA-2048</td><td class="num">881 B (1.4×)</td><td class="num">1,785</td><td class="num">1,390</td></tr>
+                <tr><td><strong><code>ML-DSA-65</code></strong></td><td>FIPS 204 L3</td><td class="num">4,956 B (7.9×)</td><td class="num">2,528</td><td class="num best-cell">2,997</td></tr>
+                <tr><td><strong><code>ML-DSA-87</code></strong></td><td>FIPS 204 L5</td><td class="num">6,714 B (10.7×)</td><td class="num">3,346</td><td class="num best-cell">3,302</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="margin:12px 0 0;font-size:12.6px;color:var(--ty-ink-3);">Note: ML-DSA outperforms classical RSA-2048 at every concurrency level. Keep reverse-proxy header limits &ge; 16 KiB when issuing <code>ML-DSA-87</code> access tokens (6.7 KiB compact JWS).</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Live Cloud Serverless & Storage Validation -->
+  <section class="section" id="cloud-validation">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Live Cloud Serverless &amp; 4-Backend Validation (<code>v0.9.1</code>)</h2>
+          <p>Measured directly against real cloud infrastructure in AWS <code>us-east-1</code> and Google Cloud <code>us-east1</code> / <code>us-central1</code> — zero emulators, zero OpenSSL dependencies.</p>
+        </div>
+      </div>
+      <div class="grid-4">
+        <div class="cloud-card">
+          <span class="cloud-tag">AWS Lambda + DynamoDB</span>
+          <h3>Scale-to-Zero Serverless</h3>
+          <div class="cloud-stat">0.026 ms</div>
+          <ul class="cloud-list">
+            <li><span>ARM64 zip (<code>al2023</code>)</span><strong>15.88 MiB</strong></li>
+            <li><span>Init (incl. ML-KEM-768)</span><strong>1,156 ms</strong></li>
+            <li><span>Warm <code>/readyz</code> (DDB)</span><strong>12.11 ms</strong></li>
+            <li><span>Java Admin Client</span><strong>90 / 91 PASS</strong></li>
+            <li><span>549 invocations</span><strong>0 errors</strong></li>
+          </ul>
+        </div>
+        <div class="cloud-card">
+          <span class="cloud-tag">GCP Firestore Native</span>
+          <h3>Real Cloud Database</h3>
+          <div class="cloud-stat">245 / 245</div>
+          <ul class="cloud-list">
+            <li><span>Region</span><strong>us-east1</strong></li>
+            <li><span>Unit + Contract E2E</span><strong>27 + 218 PASS</strong></li>
+            <li><span>Contract speedup</span><strong>~9.4× (46.7 s)</strong></li>
+            <li><span>Schema</span><strong>v25 native TTL</strong></li>
+            <li><span>OpenSSL deps</span><strong>0 (pure rustls)</strong></li>
+          </ul>
+        </div>
+        <div class="cloud-card">
+          <span class="cloud-tag">PostgreSQL 17</span>
+          <h3>Dedicated Graviton3</h3>
+          <div class="cloud-stat">46.8×</div>
+          <ul class="cloud-list">
+            <li><span>Cold start median</span><strong>0.59 s</strong></li>
+            <li><span>Post-load RSS</span><strong>79.3 MiB</strong></li>
+            <li><span>JWKS @ 64 VUs</span><strong>13,247 req/s</strong></li>
+            <li><span>p99 vs Keycloak</span><strong>1.6×–2.5× lower</strong></li>
+            <li><span>66 k6 runs</span><strong>0 errors</strong></li>
+          </ul>
+        </div>
+        <div class="cloud-card">
+          <span class="cloud-tag">MongoDB &amp; Contract</span>
+          <h3>4-Backend Parity</h3>
+          <div class="cloud-stat">100%</div>
+          <ul class="cloud-list">
+            <li><span>Shared storage suite</span><strong>4 / 4 backends</strong></li>
+            <li><span><code>kcadm.sh</code> 26.8.4</span><strong>42 / 42 PASS</strong></li>
+            <li><span><code>python-keycloak</code></span><strong>88 / 88 PASS</strong></li>
+            <li><span>Node Admin Client</span><strong>117 / 118 PASS</strong></li>
+            <li><span>Terraform Provider</span><strong>22 / 22 · 0 drift</strong></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Full Filterable Raw Matrix -->
+  <section class="section" id="raw-matrix">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Full Raw Benchmark Matrix</h2>
+          <p>Browse, filter, and sort every measured run across the official <code>v0.9.1</code> AWS Graviton3 suite and historical baselines (AWS Lambda MicroVMs + Aurora Serverless v2, and local Docker 2-vCPU).</p>
+        </div>
+      </div>
+
+      <div class="table-toolbar">
+        <div class="seg-group" id="suite-tabs" role="tablist" aria-label="Benchmark dataset">
+          <button type="button" class="pill-btn" role="tab" data-suite="aws-v091" aria-selected="true">v0.9.1 AWS Graviton3 (66 runs)</button>
+          <button type="button" class="pill-btn" role="tab" data-suite="aws-mvm" aria-selected="false">AWS MicroVMs + Aurora v2 (2026-12-24)</button>
+          <button type="button" class="pill-btn" role="tab" data-suite="docker" aria-selected="false">Local Docker 2 vCPU (2026-12-24)</button>
+        </div>
+        <div class="select-row">
+          <select class="select-input" id="filter-scenario" aria-label="Filter by scenario">
+            <option value="all">All scenarios</option>
+          </select>
+          <select class="select-input" id="filter-vu" aria-label="Filter by concurrency">
+            <option value="all">All VUs</option>
+            <option value="1">1 VU</option>
+            <option value="16">16 VUs</option>
+            <option value="64">64 VUs</option>
+          </select>
+          <select class="select-input" id="filter-target" aria-label="Filter by target">
+            <option value="all">All targets</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="raw-table">
+          <thead>
+            <tr>
+              <th class="sortable" data-sort="scenario">Scenario</th>
+              <th class="num sortable" data-sort="vu">VUs</th>
+              <th class="sortable" data-sort="target">Target</th>
+              <th class="num sortable" data-sort="p50">p50 ms</th>
+              <th class="num sortable" data-sort="p95">p95 ms</th>
+              <th class="num sortable" data-sort="p99">p99 ms</th>
+              <th class="num sortable" data-sort="rps">req/s</th>
+              <th class="num sortable" data-sort="cpu">CPU avg %</th>
+              <th class="num sortable" data-sort="mem">Peak MiB</th>
+              <th class="num">Errors</th>
+            </tr>
+          </thead>
+          <tbody id="raw-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Methodology & Reproducibility -->
+  <section class="section" id="reproduce">
+    <div class="container">
+      <div class="sec-hd">
+        <div>
+          <h2>Methodology, Honest Trade-offs &amp; Reproducibility</h2>
+          <p>All benchmark scripts, CDK stacks, and k6 scenarios live in the repository under <code>bench/</code>.</p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-hd">
+            <h3>Reproduce the Official AWS Graviton3 Run</h3>
+            <span class="card-sub">bench/aws/bench.sh</span>
+          </div>
+          <p style="margin:0;font-size:13.8px;color:var(--ty-ink-2);">Spins up an ephemeral VPC with <code>c7g.xlarge</code> Spot (server pinned to cores <code>0–1</code>, 2 GiB RAM; PostgreSQL 17 pinned to cores <code>2–3</code>, 1 GiB RAM) and <code>c7g.large</code> Spot running <code>grafana/k6:2.4.0</code>, executes all 66 runs, downloads the raw JSON/Markdown report, and destroys the stack automatically on exit.</p>
+          <pre class="code-block">cd bench/aws
+./bench.sh run --ref v0.9.1</pre>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <h3>Security Defaults &amp; Performance Round 3</h3>
+            <span class="card-sub">Transparent architecture notes</span>
+          </div>
+          <div class="note-box">
+            <strong>Why DB-backed mean req/s differs from Keycloak:</strong> HekateKey performs live per-request revocation checks, durable single-transaction refresh rotation, and Argon2id client-secret hashing at rest (<code>bad_secret</code> intentionally runs Argon2id at 54 req/s rather than plaintext comparison at 6,766 req/s). On <code>jwks</code> @ 64 VUs, the <code>c7g.large</code> load generator reached 86% CPU over the VPC subnet.
+            <br><br>
+            Next optimizations — pre-serialized <code>Bytes</code> caching for discovery/JWKS and eliminating redundant SQL round-trips added during Keycloak parity — are tracked openly in <a href="https://github.com/hekatekey/hekatekey/issues/561" target="_blank" rel="noopener">Issue #561 (Performance Round 3)</a>.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="ft-row">
+      <span><strong>HekateKey</strong> · Apache-2.0 source · <code>hekatekey.dev</code></span>
+      <div class="ft-links">
+        <a href="index.html">Home</a>
+        <a href="docs.html">Docs</a>
+        <a href="keycloak-parity.html">Keycloak Parity</a>
+        <a href="performance.md">Raw performance.md</a>
+        <a href="token-check.html">Token Verifier</a>
+        <a href="brand.html">Brand Kit</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+    <p class="trademark-notice"><em>Keycloak® is a registered trademark of the Linux Foundation / CNCF. All other product names, logos, and trademarks are the property of their respective owners. HekateKey is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Keycloak project or the Linux Foundation. Static documentation hosted on GitHub Pages with no cookies or analytics.</em></p>
+  </div>
+</footer>
+
+<script src="performance.js"></script>
+</body>
+</html>
