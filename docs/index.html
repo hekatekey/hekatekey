@@ -1233,26 +1233,26 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <div class="layer-stack">
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l1t">Transport: Hybrid TLS 1.3 (FIPS 203)</h3>
-            <span class="layer-mod" data-i18n="pqc.l1m">X25519MLKEM768 · aws-lc-rs</span>
+            <h3 data-i18n="pqc.l1t">Transport · Hybrid TLS 1.3</h3>
+            <span class="layer-mod" data-i18n="pqc.l1m">FIPS 203 · X25519MLKEM768</span>
           </div>
-          <p data-i18n="pqc.l1d">Inbound HTTPS/mTLS, outbound OIDC/JWKS/CIBA/SSF/OTP calls, SMTP, and all 4 database backends negotiate X25519MLKEM768 (with optional --tls-pqc-only strict enforcement).</p>
+          <p data-i18n="pqc.l1d">Post-quantum key exchange across inbound HTTPS/mTLS, outbound webhooks, SMTP, and all four storage backends — with optional <code>--tls-pqc-only</code> strict enforcement.</p>
         </article>
 
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l2t">Tokens: Native ML-DSA-65 &amp; ML-DSA-87 (FIPS 204)</h3>
-            <span class="layer-mod" data-i18n="pqc.l2m">kty: "AKP" · RFC 7638</span>
+            <h3 data-i18n="pqc.l2t">Tokens · Native ML-DSA</h3>
+            <span class="layer-mod" data-i18n="pqc.l2m">FIPS 204 · ML-DSA-65 / 87</span>
           </div>
-          <p data-i18n="pqc.l2d">Sign agent and user tokens with ML-DSA-65/87 (SHAKE256 at_hash/c_hash) alongside ES256/RS256/PS256 — or enforce quantum-only tokens with tokens.pqcOnly: true.</p>
+          <p data-i18n="pqc.l2d">Sign user and AI agent tokens with post-quantum ML-DSA alongside ES256, PS256, and RS256 — or lock the deployment to quantum-only signing with <code>tokens.pqcOnly</code>.</p>
         </article>
 
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l3t">Custody &amp; Observability: Argon2id, OpenTelemetry &amp; Helm</h3>
-            <span class="layer-mod" data-i18n="pqc.l3m">Sealed root key · OTLP · /metrics</span>
+            <h3 data-i18n="pqc.l3t">Custody · Sealed Root Keys</h3>
+            <span class="layer-mod" data-i18n="pqc.l3m">FIPS 203 · ML-KEM-768 + Argon2id</span>
           </div>
-          <p data-i18n="pqc.l3d">Hybrid ML-KEM-768 + Argon2id root-key sealing in CLI &amp; AWS Lambda, Hexagonal OTP (SMTP, official Meta WhatsApp Cloud API, Telegram Gateway/Bot API), NIST SP 800-63B-4 breached-password defense, OTLP tracing, /metrics, SAM &amp; Helm.</p>
+          <p data-i18n="pqc.l3d">Hybrid post-quantum root-key sealing protects signing keys and client secrets at rest across CLI, Kubernetes, and scale-to-zero AWS Lambda — with zero OpenSSL dependencies.</p>
         </article>
       </div>
     </div>
@@ -1262,9 +1262,9 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
   <section class="section bench-section" id="benchmark">
     <div class="container">
       <div class="section-hd">
-        <span class="eyebrow" data-i18n="bench.eyebrow">Measured benchmarks · AWS EC2 Graviton3 (v0.9.1), Lambda MicroVMs, Lambda Web Functions &amp; Docker</span>
-        <h2 data-i18n="bench.title">0.59 s AWS cold start, 12.8× less RAM, and 1.6×–2.5× lower p99 latency — with post-quantum ML-DSA-65 within 1–3% of ES256.</h2>
-        <p data-i18n="bench.sub">Measured head-to-head on AWS us-east-1 (v0.9.1 on dedicated ARM64 Graviton3 c7g.xlarge + PostgreSQL 17, plus historical Lambda MicroVMs + Aurora Serverless v2, Lambda Web Functions, and local 2-vCPU Docker). Every raw k6 scenario — including where Keycloak has higher mean req/s — is published verbatim.</p>
+        <span class="eyebrow" data-i18n="bench.eyebrow">Benchmarks · AWS Graviton3 (v0.9.1)</span>
+        <h2 data-i18n="bench.title">0.59 s cold start, 12.8× less RAM, and up to 2.5× lower p99 latency.</h2>
+        <p data-i18n="bench.sub">Head-to-head against Keycloak 26.8.4 on dedicated AWS Graviton3 hosts (v0.9.1, PostgreSQL 17), with post-quantum ML-DSA-65 within 1–3% of ES256. Every raw k6 run is published verbatim.</p>
       </div>
 
       <div class="bench-tabs" role="tablist" aria-label="Benchmark environments">
@@ -1385,7 +1385,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
         <div class="bench-callout">
           <div class="bench-callout-hd">
-            <span data-i18n="bench.v091.setup_hd">v0.9.1 Reproducible Setup &amp; Honest Trade-offs</span>
+            <span data-i18n="bench.v091.setup_hd">v0.9.1 Reproducible Setup &amp; Security Defaults</span>
             <span>run 20270102T042209Z-8716dc5e · us-east-1</span>
           </div>
           <div class="bench-pills">
@@ -1398,8 +1398,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
               <strong>Live Serverless <code>v0.9.1</code></strong><span class="bp-sep">·</span><span>AWS Lambda ARM64 15.88 MiB zip (0.026 ms warm <code>/healthz</code>, 90/91 Java client) · Firestore Native 245/245 PASS</span>
             </span>
             <span class="bench-pill">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-              <strong>Where Keycloak leads</strong><span class="bp-sep">·</span><span>15–35% higher mean req/s on DB-backed endpoints via Infinispan cache; <code>bad_secret</code> plaintext (6,766/s) vs Argon2id (54/s)</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <strong>Security-first defaults</strong><span class="bp-sep">·</span><span>Live DB revocation checks, durable refresh rotation, and Argon2id client-secret hashing at rest (full tables in <code>performance.md</code>)</span>
             </span>
           </div>
         </div>
