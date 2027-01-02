@@ -514,7 +514,16 @@ async fn may_run(
 
 /// Decide the next step, doing everything that needs no user input on the
 /// way (establishing the session, reading consent, issuing the code).
-pub(crate) async fn advance(
+pub(crate) fn advance<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    client_ctx: &'a ClientContext,
+    flow: &'a mut Flow,
+) -> crate::Boxed<'a, Result<Step, Rejection>> {
+    Box::pin(advance_future(state, headers, client_ctx, flow))
+}
+
+async fn advance_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,

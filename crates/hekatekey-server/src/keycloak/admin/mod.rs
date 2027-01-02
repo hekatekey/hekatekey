@@ -123,7 +123,8 @@ pub const COMPATIBLE_VERSION: &str = "26.0.0";
 /// Every route of this API (merged into the authenticated API router).
 pub fn router() -> OpenApiRouter<HekatekeyState> {
     let r = "/admin/realms/{realm}";
-    Routes(OpenApiRouter::new())
+    let mut routes = Routes(crate::Routes(OpenApiRouter::new()));
+    routes
         .at(
             "/realms/master/protocol/openid-connect/token",
             post(token::token),
@@ -961,8 +962,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/organizations/{{id}}/identity-providers/{{alias}}"),
             delete(organizations::remove_provider),
-        )
+        );
+    routes
         .0
+         .0
         // Many of the answers have a secret in them.
         .layer(axum::middleware::map_response(
             |mut response: Response| async {
@@ -974,19 +977,21 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
 
 /// Routes registered with and without a trailing slash (the admin
 /// client asks for collection paths either way).
-struct Routes(OpenApiRouter<HekatekeyState>);
+struct Routes(crate::Routes);
 
 impl Routes {
-    fn at(self, path: &str, method: axum::routing::MethodRouter<HekatekeyState>) -> Self {
-        Routes(
-            self.0
-                .route(path, method.clone())
-                .route(&format!("{path}/"), method),
-        )
+    fn at(&mut self, path: &str, method: axum::routing::MethodRouter<HekatekeyState>) -> &mut Self {
+        self.only(path, method.clone())
+            .only(&format!("{path}/"), method)
     }
 
-    fn only(self, path: &str, method: axum::routing::MethodRouter<HekatekeyState>) -> Self {
-        Routes(self.0.route(path, method))
+    fn only(
+        &mut self,
+        path: &str,
+        method: axum::routing::MethodRouter<HekatekeyState>,
+    ) -> &mut Self {
+        self.0.route(path, method);
+        self
     }
 }
 

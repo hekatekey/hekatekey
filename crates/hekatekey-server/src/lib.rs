@@ -59,8 +59,7 @@ use axum::{Json, Router};
 use serde::Serialize;
 use tower_http::timeout::TimeoutLayer;
 use utoipa::{OpenApi, ToSchema};
-use utoipa_axum::router::OpenApiRouter;
-use utoipa_axum::routes;
+use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
 
 pub use auth::{authenticate, middleware, CurrentUser, Principal, VerifiedToken};
 pub use state::{HekatekeyState, RootKeyConsumer, UnsealError};
@@ -148,6 +147,49 @@ impl utoipa::Modify for SecurityAddon {
     }
 }
 
+/// A future that lives on the heap, for what many handlers await: an
+/// unoptimized build keeps a copy of every future a function awaits in that
+/// function's stack frame.
+pub(crate) type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// `utoipa_axum::routes!` in a closure: what it makes on the way stays out of
+/// the stack frame of the function that lists the routes.
+macro_rules! routes {
+    ($($handler:tt)*) => {
+        (|| utoipa_axum::routes!($($handler)*))()
+    };
+}
+
+/// A router that is changed in place. `OpenApiRouter` is moved by each route
+/// it gets, and an unoptimized build keeps all those copies on the stack.
+pub(crate) struct Routes(pub(crate) OpenApiRouter<HekatekeyState>);
+
+impl Routes {
+    fn change(
+        &mut self,
+        add: impl FnOnce(OpenApiRouter<HekatekeyState>) -> OpenApiRouter<HekatekeyState>,
+    ) -> &mut Self {
+        self.0 = add(std::mem::take(&mut self.0));
+        self
+    }
+
+    pub(crate) fn route(
+        &mut self,
+        path: &str,
+        method: axum::routing::MethodRouter<HekatekeyState>,
+    ) -> &mut Self {
+        self.change(|router| router.route(path, method))
+    }
+
+    fn routes(&mut self, routes: UtoipaMethodRouter<HekatekeyState>) -> &mut Self {
+        self.change(|router| router.routes(routes))
+    }
+
+    fn merge(&mut self, other: OpenApiRouter<HekatekeyState>) -> &mut Self {
+        self.change(|router| router.merge(other))
+    }
+}
+
 /// Every route, with the OpenAPI document they generate. The only route
 /// list: [`router`] and [`openapi_spec`] both use it.
 fn api_routes() -> OpenApiRouter<HekatekeyState> {
@@ -155,8 +197,8 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         admin_routes, agent_routes, audit_routes, dpop, mfa_routes, password_reset_routes,
         routes as account, settings_routes, token_routes, webauthn_routes,
     };
-    OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .routes(routes!(account::auth_options))
+    let mut api = Routes(OpenApiRouter::with_openapi(ApiDoc::openapi()));
+    api.routes(routes!(account::auth_options))
         .routes(routes!(account::signup))
         .routes(routes!(account::login))
         .routes(routes!(account::logout))
@@ -357,7 +399,8 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::idp_routes::idp_slo_post
         ))
         .routes(routes!(saml::logout::continue_logout))
-        .merge(oauth_routes())
+        .merge(oauth_routes());
+    api.0
 }
 
 /// The OAuth / OpenID Connect provider's routes and the hosted UI's.
@@ -366,7 +409,8 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
         authorize, ciba, device, discovery, headless, pages, par, profile, resources, userinfo,
     };
     use ui::admin as ui_admin;
-    OpenApiRouter::new()
+    let mut oauth = Routes(OpenApiRouter::new());
+    oauth
         .routes(routes!(discovery::openid_configuration))
         .route(
             "/.well-known/openid-configuration/{*issuer_path}",
@@ -530,7 +574,8 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             "/ui/theme.css",
             axum::routing::get(ui::render::theme_stylesheet),
         )
-        .route("/ui/assets/{id}", axum::routing::get(ui::render::asset))
+        .route("/ui/assets/{id}", axum::routing::get(ui::render::asset));
+    oauth.0
 }
 
 /// The OpenAPI document for the whole API. Needs no state and opens no

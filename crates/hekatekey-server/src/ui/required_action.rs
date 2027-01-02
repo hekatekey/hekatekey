@@ -281,7 +281,16 @@ impl At {
 
 /// The action the interaction is at, or the response for wherever it is
 /// instead.
-async fn at_action(
+fn at_action<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    client_ctx: &'a ClientContext,
+    interaction: Interaction,
+) -> crate::Boxed<'a, Result<(At, Vec<axum::http::HeaderValue>), Response>> {
+    Box::pin(at_action_future(state, headers, client_ctx, interaction))
+}
+
+async fn at_action_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,
@@ -379,7 +388,17 @@ async fn done(
 }
 
 /// Record the outcome and continue the authorization.
-async fn finish(
+fn finish<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    client_ctx: &'a ClientContext,
+    at: At,
+    status: &'a str,
+) -> crate::Boxed<'a, Response> {
+    Box::pin(finish_future(state, headers, client_ctx, at, status))
+}
+
+async fn finish_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,
