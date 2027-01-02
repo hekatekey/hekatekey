@@ -133,6 +133,8 @@ code { font-family: var(--ty-font-mono); font-size: 0.87em; background: var(--ty
 .doc-main { padding: 36px 52px 96px; max-width: 920px; min-width: 0; }
 .doc-section { padding-bottom: 52px; margin-bottom: 52px; border-bottom: 1px solid var(--ty-line); }
 .doc-section:last-child { border-bottom: 0; }
+.doc-footer { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--ty-line); font-size: 12.2px; line-height: 1.6; color: var(--ty-ink-3); display: grid; gap: 4px; }
+.doc-footer p { margin: 0; }
 .doc-kicker { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-brand); margin-bottom: 6px; }
 .doc-section h1, .doc-section h2 { margin: 0 0 14px; font-family: var(--ty-font-display); font-weight: 700; letter-spacing: -0.02em; color: var(--ty-ink); line-height: 1.18; }
 .doc-section h1 { font-size: clamp(26px, 3vw, 34px); }
@@ -491,6 +493,11 @@ let router = axum::Router::new()
       </div>
       <p data-doc-html="conf_p">OIDF Suite 5.3.1 (882 runs, 0 failed; 296 passed, 550 with warnings — 532 only because the suite does not know ML-DSA keys yet; not an OpenID certification), plus 274/274 passing black-box security &amp; FIPS 204 probe checks on live AWS Lambda. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
     </section>
+
+    <footer class="doc-footer">
+      <p>Keycloak&reg; is a registered trademark of The Linux Foundation. Third-party names are trademarks of their respective owners; HekateKey is an independent open-source project and is not affiliated with or endorsed by them.</p>
+      <p>Static site hosted on GitHub Pages — zero cookies, zero analytics, zero third-party tracking.</p>
+    </footer>
   </main>
 </div>
 

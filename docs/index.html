@@ -684,6 +684,9 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .footer-links { display: flex; flex-wrap: wrap; gap: 18px; }
 .footer-links a { color: var(--ty-ink-2); font-size: 13.5px; }
 .footer-links a:hover { color: var(--ty-ink); }
+.footer-legal { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--ty-line); font-size: 12px; line-height: 1.6; color: var(--ty-ink-3); display: grid; gap: 4px; }
+.footer-legal p { margin: 0; }
+.metrics-footnote { margin: 18px auto 0; text-align: center; font-size: 12.2px; color: var(--ty-ink-3); }
 
 /* Mobile menu & toast */
 .mobile-menu-btn { display: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border-radius: 9999px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); }
@@ -973,7 +976,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <tr>
               <th data-i18n="cmp.th_cap">Capability</th>
               <th data-i18n="cmp.th_keys">Static API Keys</th>
-              <th data-i18n="cmp.th_iam">Legacy IAM (Auth0 / Okta / Keycloak)</th>
+              <th data-i18n="cmp.th_iam">General-Purpose IAM</th>
               <th class="ws-col">HekateKey v0.9.1+</th>
             </tr>
           </thead>
@@ -981,49 +984,49 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r1c">First-class Agent Principal + Human Sponsor</td>
               <td class="cmp-no" data-i18n="cmp.r1k">No (orphan keys outlive staff)</td>
-              <td class="cmp-no" data-i18n="cmp.r1i">Bolt-on M2M service accounts</td>
+              <td class="cmp-no" data-i18n="cmp.r1i">Standard M2M clients (no human sponsor binding)</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r1w">Native sponsor_user_id auto-cutoff (401 invalid_client)</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r2c">Nested act Delegation Chains (RFC 8693)</td>
               <td class="cmp-no" data-i18n="cmp.r2k">No audit trail</td>
-              <td class="cmp-no" data-i18n="cmp.r2i">Partial / silent impersonation</td>
+              <td class="cmp-no" data-i18n="cmp.r2i">Limited delegation or direct impersonation</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r2w">Nested user → agent → sub-agent, anti-impersonation default</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r3c">Hard Scope &amp; MCP Resource Ceilings (RFC 8707)</td>
               <td class="cmp-no" data-i18n="cmp.r3k">God-mode bearer access</td>
-              <td class="cmp-no" data-i18n="cmp.r3i">Fragile custom hooks / scripts</td>
+              <td class="cmp-no" data-i18n="cmp.r3i">Custom hooks or external policy logic</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r3w">Pure-domain monotonic narrowing</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r4c">Prompt-Injection Token Theft Defense</td>
               <td class="cmp-no" data-i18n="cmp.r4k">Bearer leaks work anywhere</td>
-              <td class="cmp-no" data-i18n="cmp.r4i">Enterprise add-on / complex setup</td>
+              <td class="cmp-no" data-i18n="cmp.r4i">Optional add-on or manual configuration</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r4w">private_key_jwt + DPoP by default</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r5c">High-Risk Human Approval (CIBA + RAR)</td>
               <td class="cmp-no" data-i18n="cmp.r5k">None</td>
-              <td class="cmp-no" data-i18n="cmp.r5i">Rare / paid enterprise tier</td>
+              <td class="cmp-no" data-i18n="cmp.r5i">Usually optional or enterprise-tier</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r5w">Built-in Zero-JS /approve/{id} UI</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r6c">One-Way Cascade Kill Switch</td>
               <td class="cmp-no" data-i18n="cmp.r6k">Manual key rotation</td>
-              <td class="cmp-no" data-i18n="cmp.r6i">Delayed until token expiry</td>
+              <td class="cmp-no" data-i18n="cmp.r6i">Token expiry or separate revocation plumbing</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r6w">Instant disable_agent + introspection + CAEP/RISC SSF (offline JWTs bounded by short exp)</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r7c">Cost at 10,000+ Agents &amp; Sub-Agents</td>
-              <td class="cmp-no" data-i18n="cmp.r7k">Free (catastrophically unsafe)</td>
-              <td class="cmp-no" data-i18n="cmp.r7i">Punitive M2M / MAU pricing</td>
+              <td class="cmp-no" data-i18n="cmp.r7k">Free (no expiry, delegation, or revocation)</td>
+              <td class="cmp-no" data-i18n="cmp.r7i">Per-M2M SaaS tiers or JVM cluster overhead</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r7w">$0 per-agent tax · 1 Rust binary (~25 MB RAM)</span></td>
             </tr>
             <tr>
               <td class="cmp-cap" data-i18n="cmp.r8c">Standards Conformance &amp; Post-Quantum Crypto</td>
               <td class="cmp-no" data-i18n="cmp.r8k">None</td>
-              <td class="cmp-no" data-i18n="cmp.r8i">Classical-only · JVM / cloud lock-in</td>
+              <td class="cmp-no" data-i18n="cmp.r8i">Typically classical crypto; SaaS or JVM runtime</td>
               <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r8w">OIDF: 882 runs, 0 failed · NIST FIPS 203 &amp; 204</span></td>
             </tr>
           </tbody>
@@ -1895,6 +1898,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         <div class="metric-sub">forbid(unsafe_code) · aws-lc-rs</div>
       </div>
     </div>
+    <p class="container metrics-footnote" data-i18n="m.oidf_note">Self-tested against the open-source OpenID Foundation conformance suite; not an official OpenID Certification.</p>
   </section>
 
   <!-- Section 8: 2-Minute Agent Auth Quickstart + Open-Source & Enterprise GTM -->
@@ -1993,6 +1997,10 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
       <a href="llms.txt">llms.txt</a>
     </div>
+  </div>
+  <div class="container footer-legal">
+    <p>Keycloak&reg; is a registered trademark of The Linux Foundation. Third-party names are trademarks of their respective owners; HekateKey is an independent open-source project and is not affiliated with or endorsed by them.</p>
+    <p>Static site hosted on GitHub Pages — zero cookies, zero analytics, zero third-party tracking.</p>
   </div>
 </footer>
 
