@@ -15,7 +15,9 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::lockout::FailedFactor;
 use hekatekey_identity::mailer::redact_email;
 use hekatekey_identity::mfa::SecondFactorCode;
-use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
+use hekatekey_identity::mfa_challenge::{
+    generate_challenge_token, hash_challenge_token, FirstFactor,
+};
 use hekatekey_identity::oidc::{amr_for, amr_for_otp, amr_for_otp_with_second_factor};
 use hekatekey_identity::otp_channel::{
     normalize_e164, redact_phone, OtpChallenge, OtpChannel, OtpDelivery, OtpPurpose,
@@ -730,8 +732,7 @@ pub(crate) async fn verify_login_otp(
                     .await?
                     .hardening
                     .mfa_challenge_ttl,
-                evidence.began_at(),
-                evidence.password().0,
+                evidence.first_step(FirstFactor::SentCode),
             )
             .await
             .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;

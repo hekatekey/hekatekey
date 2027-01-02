@@ -31,7 +31,12 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
-use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
+use hekatekey_identity::mfa_challenge::{
+    generate_challenge_token, hash_challenge_token, FirstFactor,
+};
+use hekatekey_identity::oidc::{
+    acr_for, amr_for, amr_for_otp_with_second_factor, amr_for_passkey_with_second_factor,
+};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::session::Proof;
 use hekatekey_identity::webauthn::{
@@ -323,7 +328,7 @@ pub(crate) async fn begin_mfa_challenge(
     org_id: Uuid,
     client: &ClientContext,
     evidence: &Evidence,
-    allow_webauthn: bool,
+    first: FirstFactor,
 ) -> Result<Option<Response>, ApiError> {
     let totp = auth
         .hardening
@@ -337,6 +342,7 @@ pub(crate) async fn begin_mfa_challenge(
         .list_credentials_for_account(user_id)
         .await
         .map_err(|e| internal_error("reading WebAuthn credentials", e))?;
+    let allow_webauthn = first.allows_passkey_next();
     if !totp && (!allow_webauthn || passkeys.is_empty()) {
         return Ok(None);
     }
@@ -349,8 +355,7 @@ pub(crate) async fn begin_mfa_challenge(
             org_id,
             &hash_challenge_token(&token),
             auth.org_settings(org_id).await?.hardening.mfa_challenge_ttl,
-            evidence.began_at(),
-            evidence.password().0,
+            evidence.first_step(first),
         )
         .await
         .map_err(|e| internal_error("starting an MFA challenge", e))?;
@@ -378,6 +383,42 @@ pub(crate) async fn begin_mfa_challenge(
         methods,
     };
     Ok(Some((StatusCode::ACCEPTED, Json(body)).into_response()))
+}
+
+/// What signed a user in, told by the `amr` of that.
+pub(crate) fn first_factor_of(amr: &[String]) -> FirstFactor {
+    let has = |method: &str| amr.iter().any(|m| m == method);
+    if super::federated::is_by_directory(amr) {
+        FirstFactor::Directory
+    } else if super::federated::is_federated(amr) {
+        FirstFactor::IdentityProvider
+    } else if has("pwd") {
+        FirstFactor::Password
+    } else if has("x509") {
+        FirstFactor::Certificate
+    } else if has("hwk") {
+        FirstFactor::Passkey
+    } else {
+        FirstFactor::SentCode
+    }
+}
+
+/// The `amr` of a sign-in that `first` began and `second` completed.
+pub(crate) fn amr_after(first: FirstFactor, second: &str) -> Vec<String> {
+    use super::federated::{vouched_by_directory, AMR_FEDERATED};
+    match first {
+        FirstFactor::Password => amr_for(Some(second)),
+        FirstFactor::Directory => vouched_by_directory(amr_for(Some(second))),
+        FirstFactor::IdentityProvider => {
+            let second = amr_for(Some(second)).into_iter().skip(1);
+            std::iter::once(AMR_FEDERATED.to_string())
+                .chain(second)
+                .collect()
+        }
+        FirstFactor::Passkey => amr_for_passkey_with_second_factor(second),
+        FirstFactor::SentCode => amr_for_otp_with_second_factor(second),
+        FirstFactor::Certificate => crate::mtls::x509_user::amr_for_x509(Some(second)),
+    }
 }
 
 // ── sign-in, second step ─────────────────────────────────────────────────
@@ -420,6 +461,9 @@ pub async fn start_webauthn_mfa(
         .map_err(|e| internal_error("reading an MFA challenge", e))?
         .filter(|open| open.user_id == user_id)
         .ok_or_else(invalid)?;
+    if !challenge.first_factor.allows_passkey_next() {
+        return Err(unauthorized("a passkey was the first factor; use another"));
+    }
     if Held::by_challenge(&state, &challenge).await?.is_none() {
         evidence::record_ended(&state, &client, user_id, Some(challenge.org_id)).await;
         return Err(invalid());
@@ -618,6 +662,7 @@ pub async fn verify_mfa(
     }
 
     let checked = match &body.webauthn {
+        Some(_) if !challenge.first_factor.allows_passkey_next() => None,
         Some(assertion) => check_webauthn_second_factor(auth, &challenge, assertion).await?,
         None => check_second_factor(auth, user_id, &body.code).await?,
     };
@@ -662,7 +707,10 @@ pub async fn verify_mfa(
         Ok(()) if super::admin_routes::access_blocked(auth, Some(user_id), org_id).await? => Some(
             ApiError::new(StatusCode::FORBIDDEN, "organization access is suspended"),
         ),
-        Ok(()) if super::new_password::expired(auth, org_id, user_id).await? => {
+        Ok(())
+            if challenge.first_factor == FirstFactor::Password
+                && super::new_password::expired(auth, org_id, user_id).await? =>
+        {
             Some(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "your password has expired; reset it to sign in",
@@ -717,15 +765,23 @@ pub async fn verify_mfa(
             .metadata(verified_meta),
     )
     .await;
-    let signed_in = SignedIn::by_password(Some(method), held);
+    let amr = amr_after(challenge.first_factor, method);
+    let acr = acr_for(&amr).to_string();
+    let signed_in = SignedIn {
+        auth_time: Utc::now(),
+        amr: amr.clone(),
+        remember_me: false,
+        proof: held,
+    };
     let session = start_session(auth, user_id, org_id, &client, &signed_in).await?;
     record_sign_in(auth, user_id, org_id, &client, method).await;
-    crate::ssf::events::session_established(
+    crate::ssf::events::session_established_with_amr(
         auth,
         user_id,
         org_id,
         session.session_id,
-        Some(method),
+        amr,
+        Some(acr),
     )
     .await;
     let me = me_response(auth, user_id, org_id).await?;
@@ -1083,4 +1139,26 @@ pub async fn regenerate_backup_codes(
     )
     .await;
     Ok(Json(BackupCodes { backup_codes }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_in_two_steps_says_what_both_were() {
+        for (first, amr) in [
+            (FirstFactor::Password, &["pwd", "otp", "mfa"][..]),
+            (FirstFactor::Directory, &["pwd", "otp", "mfa", "fed"]),
+            (FirstFactor::IdentityProvider, &["fed", "otp", "mfa"]),
+            (FirstFactor::Passkey, &["hwk", "otp", "mfa"]),
+            (FirstFactor::SentCode, &["otp", "mfa"]),
+            (FirstFactor::Certificate, &["x509", "hwk", "otp", "mfa"]),
+        ] {
+            let completed = amr_after(first, "totp");
+            assert_eq!(completed, amr);
+            // A later step-up of that session starts from the same factor.
+            assert_eq!(first_factor_of(&completed), first);
+        }
+    }
 }

@@ -599,7 +599,7 @@ async fn reads_that_authorize_are_linearizable() {
     w.second_factor(org, ada).await;
     let minute = Duration::minutes(1);
     let (challenges, now) = (&w.challenges, Utc::now());
-    let challenge = challenges.create_challenge(ada, org, "challenge", minute, now, None);
+    let challenge = challenges.create_challenge(ada, org, "challenge", minute, by_password(now));
     challenge.await.unwrap();
     w.client(org, "client").await;
     w.agent(org, ada, "client").await.unwrap();
@@ -750,7 +750,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let now = Utc::now();
     let challenge = w
         .challenges
-        .create_challenge(ada, org, "mfa-live-hash", Duration::minutes(5), now, None)
+        .create_challenge(
+            ada,
+            org,
+            "mfa-live-hash",
+            Duration::minutes(5),
+            by_password(now),
+        )
         .await
         .unwrap();
     let expired = w
@@ -760,8 +766,7 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
             org,
             "mfa-expired-hash",
             Duration::seconds(-10),
-            now,
-            None,
+            by_password(now),
         )
         .await
         .unwrap();
@@ -812,7 +817,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
 
     assert!(w
         .challenges
-        .create_challenge(ada, org, "mfa-after-org", Duration::minutes(5), now, None)
+        .create_challenge(
+            ada,
+            org,
+            "mfa-after-org",
+            Duration::minutes(5),
+            by_password(now)
+        )
         .await
         .unwrap_err()
         .is_not_found());
@@ -1010,4 +1021,12 @@ async fn client_writes_check_org_liveness_and_secret_rotation_tracks_secret_rev(
         .is_not_found());
 
     w.test.drop().await;
+}
+
+fn by_password(began_at: chrono::DateTime<Utc>) -> hekatekey_identity::mfa_challenge::FirstStep {
+    hekatekey_identity::mfa_challenge::FirstStep {
+        factor: hekatekey_identity::mfa_challenge::FirstFactor::Password,
+        began_at,
+        password_set_at: None,
+    }
 }

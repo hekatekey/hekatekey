@@ -30,7 +30,9 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::lockout::FailedFactor;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
-use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
+use hekatekey_identity::mfa_challenge::{
+    generate_challenge_token, hash_challenge_token, FirstFactor,
+};
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -45,7 +47,7 @@ use crate::auth::argon2_pool;
 use crate::auth::evidence::Evidence;
 use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::mfa_routes::{confirm_enrollment, Confirmed};
+use crate::auth::mfa_routes::{amr_after, confirm_enrollment, Confirmed};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::routes::{require_same_origin, try_start_session, SignedIn};
 use crate::auth::sign_in_name;
@@ -68,10 +70,6 @@ const RECENT_SIGN_IN_SECONDS: i64 = 300;
 const ENROLLMENT_SECONDS: i64 = 900;
 /// Maximum length of a local `return_to` path.
 const MAX_RETURN_TO_LEN: usize = 512;
-/// Prefix bound into the SHA-256 hash of an Account Console MFA challenge token
-/// when the first factor was verified by an external directory (LDAP), so the
-/// completed session always preserves `amr` containing `"fed"`.
-const FEDERATED_CHALLENGE_PREFIX: &str = "fed.";
 
 /// Validated `referrer` and `referrer_uri` pair for the "Back to {client}"
 /// link (strictly checked against registered client redirect URIs).
@@ -811,17 +809,9 @@ async fn login_submit(
             }
             Err(e) => return e.into_response(),
         };
-        let federated = challenge_token
-            .trim()
-            .starts_with(FEDERATED_CHALLENGE_PREFIX);
-        let amr = if federated {
-            crate::auth::federated::vouched_by_directory(amr_for(Some(method)))
-        } else {
-            amr_for(Some(method))
-        };
         let signed_in = SignedIn {
             auth_time: Utc::now(),
-            amr,
+            amr: amr_after(challenge.first_factor, method),
             remember_me: false,
             proof,
         };
@@ -1003,12 +993,7 @@ async fn login_submit(
         .await;
     }
     if totp {
-        let raw_token = generate_challenge_token();
-        let token = if federated_org.is_some() {
-            format!("{FEDERATED_CHALLENGE_PREFIX}{raw_token}")
-        } else {
-            raw_token
-        };
+        let token = generate_challenge_token();
         let hash = hash_challenge_token(&token);
         let ttl = match state.org_settings(realm.org_id).await {
             Ok(s) => s.hardening.mfa_challenge_ttl,
@@ -1022,8 +1007,10 @@ async fn login_submit(
                 realm.org_id,
                 &hash,
                 ttl,
-                evidence.began_at(),
-                evidence.password().0,
+                evidence.first_step(match federated_org {
+                    Some(_) => FirstFactor::Directory,
+                    None => FirstFactor::Password,
+                }),
             )
             .await
         {

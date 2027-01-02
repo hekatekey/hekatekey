@@ -51,6 +51,71 @@ pub const DEFAULT_MFA_CHALLENGE_TTL_SECS: i64 = 5 * 60;
 /// Wrong codes one challenge tolerates before it is burned.
 pub const MAX_MFA_CHALLENGE_ATTEMPTS: u32 = 5;
 
+/// What the first step of a sign-in was. The second step must be something
+/// else, and the session says what both were.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstFactor {
+    /// The password kept here.
+    Password,
+    /// A password the organization's directory (LDAP) verified.
+    Directory,
+    /// An identity provider's word.
+    IdentityProvider,
+    /// A passkey that did not verify its user.
+    Passkey,
+    /// A code sent to the user.
+    SentCode,
+    /// An X.509 client certificate.
+    Certificate,
+}
+
+impl FirstFactor {
+    pub const ALL: [Self; 6] = [
+        Self::Password,
+        Self::Directory,
+        Self::IdentityProvider,
+        Self::Passkey,
+        Self::SentCode,
+        Self::Certificate,
+    ];
+
+    /// As it is stored.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Directory => "directory",
+            Self::IdentityProvider => "identity_provider",
+            Self::Passkey => "passkey",
+            Self::SentCode => "sent_code",
+            Self::Certificate => "certificate",
+        }
+    }
+
+    /// An unknown one is an error, never a password.
+    pub fn parse(stored: &str) -> Result<Self, Error> {
+        Self::ALL
+            .into_iter()
+            .find(|factor| factor.as_str() == stored)
+            .ok_or_else(|| Error::Database(format!("unknown first factor {stored:?}")))
+    }
+
+    /// Whether a passkey may be the second step: after a passkey it is the
+    /// same factor again.
+    pub fn allows_passkey_next(self) -> bool {
+        self != Self::Passkey
+    }
+}
+
+/// What the first step of a sign-in proved: the sign-in rests on it to its
+/// end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstStep {
+    pub factor: FirstFactor,
+    pub began_at: DateTime<Utc>,
+    pub password_set_at: Option<DateTime<Utc>>,
+}
+
 /// A stored challenge. The token itself is never part of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MfaChallenge {
@@ -63,7 +128,8 @@ pub struct MfaChallenge {
     pub failed_attempts: u32,
     /// Set once — by a successful completion or by burning.
     pub consumed_at: Option<DateTime<Utc>>,
-    /// What the first factor proved: the sign-in rests on it to its end.
+    /// The [`FirstStep`].
+    pub first_factor: FirstFactor,
     pub began_at: DateTime<Utc>,
     pub password_set_at: Option<DateTime<Utc>>,
 }
@@ -104,16 +170,16 @@ pub fn hash_challenge_token(token: &str) -> String {
 #[async_trait]
 pub trait MfaChallengeStore: Send + Sync {
     /// Persist a new open challenge for `user_id` signing into `org_id`,
-    /// identified by `token_hash`, expiring `ttl` from now. The first factor
-    /// began at `began_at` and found a password set at `password_set_at`.
+    /// identified by `token_hash`, expiring `ttl` from now by this host's
+    /// clock, the one [`find_open_challenge`](Self::find_open_challenge) is
+    /// asked with.
     async fn create_challenge(
         &self,
         user_id: Uuid,
         org_id: Uuid,
         token_hash: &str,
         ttl: Duration,
-        began_at: DateTime<Utc>,
-        password_set_at: Option<DateTime<Utc>>,
+        first: FirstStep,
     ) -> Result<MfaChallenge, Error>;
 
     /// The challenge `token_hash` names, if it is still open at `now`
@@ -153,6 +219,7 @@ mod tests {
             expires_at: now + Duration::seconds(DEFAULT_MFA_CHALLENGE_TTL_SECS),
             failed_attempts: 0,
             consumed_at: None,
+            first_factor: FirstFactor::Password,
             began_at: now,
             password_set_at: None,
         }
@@ -177,6 +244,16 @@ mod tests {
             ..open
         };
         assert!(!is_challenge_open(&burned, now));
+    }
+
+    #[test]
+    fn a_first_factor_is_stored_by_name_and_an_unknown_one_is_refused() {
+        for factor in FirstFactor::ALL {
+            assert_eq!(FirstFactor::parse(factor.as_str()).unwrap(), factor);
+            assert_eq!(factor.allows_passkey_next(), factor != FirstFactor::Passkey);
+        }
+        assert!(FirstFactor::parse("").is_err());
+        assert!(FirstFactor::parse("Password").is_err());
     }
 
     #[test]

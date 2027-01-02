@@ -1198,6 +1198,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Which passkeys sign in without a password",
         sql: crate::webauthn_store::PASSWORDLESS_MIGRATION,
     },
+    Migration {
+        version: "0042_mfa_first_factor",
+        description: "What the first step of a sign-in waiting for its second was",
+        sql: crate::mfa_challenge_store::FIRST_FACTOR_MIGRATION,
+    },
 ];
 
 const VERIFIED_PHONE_UNIQUE_VERSION: &str = "0040_verified_phone_unique";

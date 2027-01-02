@@ -842,9 +842,15 @@ pub async fn login_passkey_finish(
 
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {
-        if let Some(challenge) =
-            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client, &evidence, false)
-                .await?
+        if let Some(challenge) = super::mfa_routes::begin_mfa_challenge(
+            auth,
+            user_id,
+            chosen,
+            &client,
+            &evidence,
+            hekatekey_identity::mfa_challenge::FirstFactor::Passkey,
+        )
+        .await?
         {
             return Ok(challenge);
         }

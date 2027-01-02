@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::mfa_challenge::{
-    is_challenge_open, MfaChallenge, MfaChallengeStore, MAX_MFA_CHALLENGE_ATTEMPTS,
+    is_challenge_open, FirstFactor, FirstStep, MfaChallenge, MfaChallengeStore,
+    MAX_MFA_CHALLENGE_ATTEMPTS,
 };
 use hekatekey_identity::storage::MfaChallengeStorage;
 use uuid::Uuid;
@@ -33,6 +34,7 @@ fn challenge_from(item: &Item) -> Result<MfaChallenge, Error> {
         expires_at: item.time("expires_at")?,
         failed_attempts: u32::try_from(item.int("failed_attempts")?).unwrap_or(0),
         consumed_at: item.opt_time("consumed_at")?,
+        first_factor: FirstFactor::parse(item.str("first_factor")?)?,
         began_at: item.time("began_at")?,
         password_set_at: item.opt_time("password_set_at")?,
     })
@@ -46,8 +48,7 @@ impl MfaChallengeStore for DynamoMfaChallengeStore {
         org_id: Uuid,
         token_hash: &str,
         ttl: Duration,
-        began_at: DateTime<Utc>,
-        password_set_at: Option<DateTime<Utc>>,
+        first: FirstStep,
     ) -> Result<MfaChallenge, Error> {
         let challenge_id = Uuid::now_v7();
         let created_at = now();
@@ -60,8 +61,9 @@ impl MfaChallengeStore for DynamoMfaChallengeStore {
             .with("created_at", created_at)
             .with("expires_at", expires_at)
             .with("failed_attempts", 0)
-            .with("began_at", began_at)
-            .with_opt("password_set_at", password_set_at)
+            .with("first_factor", first.factor.as_str())
+            .with("began_at", first.began_at)
+            .with_opt("password_set_at", first.password_set_at)
             .with_ttl(garbage_at);
         let challenge = challenge_from(&item)?;
         let pointer = Item::new(token_key(token_hash), "mfa_token")

@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::mfa_challenge::{
-    is_challenge_open, MfaChallenge, MfaChallengeStore, MAX_MFA_CHALLENGE_ATTEMPTS,
+    is_challenge_open, FirstFactor, FirstStep, MfaChallenge, MfaChallengeStore,
+    MAX_MFA_CHALLENGE_ATTEMPTS,
 };
 use hekatekey_identity::storage::MfaChallengeStorage;
 use mongodb::bson::{doc, Document};
@@ -31,6 +32,7 @@ fn challenge_from(document: &Document) -> Result<MfaChallenge, Error> {
         expires_at: document.at("expires_at")?,
         failed_attempts: document.count("failed_attempts")?,
         consumed_at: document.opt_at("consumed_at")?,
+        first_factor: FirstFactor::parse(&document.text("first_factor")?)?,
         began_at: document.at("began_at")?,
         password_set_at: document.opt_at("password_set_at")?,
     })
@@ -51,8 +53,7 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
         org_id: Uuid,
         token_hash: &str,
         ttl: Duration,
-        began_at: DateTime<Utc>,
-        password_set_at: Option<DateTime<Utc>>,
+        first: FirstStep,
     ) -> Result<MfaChallenge, Error> {
         let created_at = now();
         let expires_at = created_at + ttl;
@@ -65,8 +66,9 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
             "expires_at": micros(expires_at),
             "failed_attempts": 0_i64,
             "consumed_at": null,
-            "began_at": micros(began_at),
-            "password_set_at": password_set_at.map(micros),
+            "first_factor": first.factor.as_str(),
+            "began_at": micros(first.began_at),
+            "password_set_at": first.password_set_at.map(micros),
             "ttl": date(expires_at),
         };
         let challenge = challenge_from(&document)?;

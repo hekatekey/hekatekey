@@ -25,10 +25,12 @@ use base64::Engine;
 use chrono::Utc;
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, AuditStore};
 use hekatekey_identity::lockout::{FailedFactor, LockoutPolicy, LockoutStore};
+use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::oidc::{acr_for, ACR_TWO_FACTOR};
 use hekatekey_identity::webauthn::{
-    cbor, encode_cose_public_key, CoseAlgorithm, CosePublicKey, FLAG_ATTESTED_CREDENTIAL_DATA,
-    FLAG_BACKUP_ELIGIBLE, FLAG_BACKUP_STATE, FLAG_USER_PRESENT, FLAG_USER_VERIFIED,
+    cbor, encode_cose_public_key, generate_challenge, CoseAlgorithm, CosePublicKey,
+    WebAuthnChallengeKind, FLAG_ATTESTED_CREDENTIAL_DATA, FLAG_BACKUP_ELIGIBLE, FLAG_BACKUP_STATE,
+    FLAG_USER_PRESENT, FLAG_USER_VERIFIED,
 };
 use hekatekey_postgres::{PgAuditStore, PgLockoutStore, PgOidcStore};
 use hekatekey_server::testing::{isolated_pool, spawn};
@@ -768,13 +770,15 @@ async fn a_passkey_sign_in_starts_the_same_for_everyone_and_needs_no_challenge_i
 
     // With TOTP on, a passkey used without user verification is only the
     // first factor; one that verified the user signs in by itself.
-    sqlx::query(
-        "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
-         SELECT user_id, org_id, 'JBSWY3DPEHPK3PXP', now() FROM hekatekey_memberships",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (user_id, org_id): (Uuid, Uuid) =
+        sqlx::query_as("SELECT user_id, org_id FROM hekatekey_memberships")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mfa = &app.state.storage().mfa;
+    let imported = mfa.import_second_factor(org_id, user_id, Some(secret), &[]);
+    assert!(imported.await.unwrap());
     for (flags, status) in [
         (FLAG_USER_PRESENT, 202),
         (FLAG_USER_PRESENT | FLAG_USER_VERIFIED, 200),
@@ -809,6 +813,70 @@ async fn a_passkey_sign_in_starts_the_same_for_everyone_and_needs_no_challenge_i
             .unwrap();
         assert_eq!(finished.status().as_u16(), status);
         assert_eq!(finished.headers().contains_key(SET_COOKIE), status == 200);
+        if status == 200 {
+            continue;
+        }
+
+        // The passkey again is no second factor.
+        let waiting: Value = finished.json().await.unwrap();
+        assert_eq!(waiting["methods"], json!(["totp", "backup_code"]));
+        let token = &waiting["challengeToken"];
+        let options = browser
+            .post(app.url("/auth/mfa/webauthn/start"))
+            .json(&json!({ "challengeToken": token }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(options.status().as_u16(), 401);
+        let ceremony = app
+            .state
+            .storage()
+            .webauthn
+            .create_challenge(
+                &generate_challenge(),
+                WebAuthnChallengeKind::Authentication,
+                Some(user_id),
+                Some(org_id),
+                false,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+        let (id, cdj, ad, sig) =
+            passkey.build_assertion(&rp_id, &origin, &ceremony.challenge, 0, flags);
+        let twice = browser
+            .post(app.url("/auth/mfa/verify"))
+            .json(&json!({
+                "challengeToken": token,
+                "webauthn": {
+                    "challengeId": ceremony.id,
+                    "id": id,
+                    "clientDataJson": cdj,
+                    "authenticatorData": ad,
+                    "signature": sig,
+                },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(twice.status().as_u16(), 401);
+        assert!(!twice.headers().contains_key(SET_COOKIE));
+
+        // A code is, and the session claims no password.
+        let code = generate_current_totp_code(secret, chrono::Utc::now()).unwrap();
+        let signed_in = browser
+            .post(app.url("/auth/mfa/verify"))
+            .json(&json!({ "challengeToken": token, "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(signed_in.status().as_u16(), 200);
+        let amr: Vec<String> =
+            sqlx::query_scalar("SELECT amr FROM hekatekey_sessions WHERE 'otp' = ANY(amr)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(amr, ["hwk", "otp", "mfa"]);
     }
 
     db.cleanup().await;

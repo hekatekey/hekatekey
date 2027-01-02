@@ -23,7 +23,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa_challenge::{
-    generate_challenge_token, hash_challenge_token, MfaChallenge,
+    generate_challenge_token, hash_challenge_token, FirstFactor, MfaChallenge,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::{amr_for, amr_for_passkey};
@@ -241,8 +241,10 @@ pub(crate) async fn login(
                     .await?
                     .hardening
                     .mfa_challenge_ttl,
-                evidence.began_at(),
-                evidence.password().0,
+                evidence.first_step(match federated_org {
+                    Some(_) => FirstFactor::Directory,
+                    None => FirstFactor::Password,
+                }),
             )
             .await
             .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;
@@ -723,8 +725,7 @@ async fn complete_x509_sign_in(
                     .await?
                     .hardening
                     .mfa_challenge_ttl,
-                verified.evidence.began_at(),
-                verified.evidence.password().0,
+                verified.evidence.first_step(FirstFactor::Certificate),
             )
             .await
             .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;
@@ -1888,8 +1889,7 @@ async fn login_passkey(
                     .await?
                     .hardening
                     .mfa_challenge_ttl,
-                evidence.began_at(),
-                evidence.password().0,
+                evidence.first_step(FirstFactor::Passkey),
             )
             .await
             .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;

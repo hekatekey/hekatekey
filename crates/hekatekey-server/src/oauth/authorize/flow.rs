@@ -1095,8 +1095,7 @@ pub(crate) async fn advance(
                     org_id,
                     &hash,
                     challenge_ttl,
-                    evidence.began_at(),
-                    evidence.password().0,
+                    evidence.first_step(crate::auth::mfa_routes::first_factor_of(&identity.amr)),
                 )
                 .await
                 .map_err(|e| crate::internal_error("starting a step-up MFA challenge", e))?;

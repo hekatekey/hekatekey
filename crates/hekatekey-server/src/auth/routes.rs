@@ -26,6 +26,7 @@ use hekatekey_identity::invitation::{
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
 use hekatekey_identity::lockout::{Cleared, FailedFactor};
+use hekatekey_identity::mfa_challenge::FirstFactor;
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::org_store::{usable_email, Membership};
 use hekatekey_identity::password_policy::{
@@ -1004,8 +1005,14 @@ pub async fn login(
     if super::new_password::expired(auth, chosen, user.user_id).await? {
         return Err(forbidden("your password has expired; reset it to sign in"));
     }
-    let challenge =
-        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before, true);
+    let challenge = super::mfa_routes::begin_mfa_challenge(
+        auth,
+        user.user_id,
+        chosen,
+        &client,
+        &before,
+        FirstFactor::Password,
+    );
     if let Some(challenge) = challenge.await? {
         return Ok(challenge);
     }
@@ -2174,7 +2181,7 @@ pub async fn accept_invitation(
                 invitation.org_id,
                 &client,
                 &before,
-                true,
+                FirstFactor::Password,
             );
             if let Some(challenge) = challenge.await? {
                 return Ok(challenge);

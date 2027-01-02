@@ -327,14 +327,9 @@ async fn account_console_ldap_login_preserves_federated_amr_direct_and_post_totp
     let challenge = step1
         .attr("input[name=mfa_challenge]", "value")
         .expect("TOTP challenge input must be rendered");
-    assert!(
-        challenge.starts_with("fed."),
-        "federated MFA challenge token must carry bound prefix"
-    );
     let step2_csrf = step1.attr("input[name=csrf]", "value").unwrap();
 
-    // Stripping the `fed.` prefix must invalidate the challenge (SHA-256 bound).
-    let tampered = challenge.strip_prefix("fed.").unwrap().to_string();
+    let tampered = format!("fed.{challenge}");
     // Advance by one 30s TOTP step so replay protection does not reject the
     // enrollment confirmation code within the same window.
     let fresh_code =
@@ -377,6 +372,34 @@ async fn account_console_ldap_login_preserves_federated_amr_direct_and_post_totp
         "post-TOTP LDAP Account Console session must be refused on /admin/settings: {}",
         admin_check_mfa.text
     );
+
+    // Redeemed at the API, a challenge of the console is the directory's too.
+    let mfa = &app.state.storage().mfa;
+    let codes = mfa.generate_backup_codes(opuser_id, 1).await.unwrap();
+    let browser = Browser::new(&app);
+    let login = app.url("/realms/acme/account/login");
+    let csrf = browser.open(&login).await.page();
+    let csrf = csrf.attr("input[name=csrf]", "value").unwrap();
+    let typed = [
+        ("csrf".into(), csrf),
+        ("email".into(), "opuser".into()),
+        ("password".into(), LDAP_SECRET.into()),
+    ];
+    let waiting = browser.post_form(&login, &typed).await;
+    let challenge = waiting.attr("input[name=mfa_challenge]", "value").unwrap();
+    let api = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let redeemed = send(
+        api.post(app.url("/auth/mfa/verify"))
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({ "challengeToken": challenge, "code": codes[0] })),
+    )
+    .await;
+    assert_eq!(redeemed.status, 200, "{}", redeemed.text);
+    let refused = send(api.get(app.url("/admin/settings"))).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
 }
 
 // ── A3 & M3: UMA token claims/scopes, downscoped tokens & decision mode ──

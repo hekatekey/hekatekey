@@ -13,7 +13,7 @@
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::mfa_challenge::MfaChallenge;
+use hekatekey_identity::mfa_challenge::{FirstFactor, FirstStep, MfaChallenge};
 use hekatekey_identity::password_reset::PasswordReset;
 use hekatekey_identity::session::{PasswordSeen, Proof, Session, SignInsEnded};
 use serde::{Deserialize, Serialize};
@@ -203,8 +203,13 @@ impl Evidence {
         }
     }
 
-    pub(crate) fn began_at(&self) -> DateTime<Utc> {
-        self.began_at
+    /// Of a sign-in that goes on with a second factor.
+    pub(crate) fn first_step(&self, factor: FirstFactor) -> FirstStep {
+        FirstStep {
+            factor,
+            began_at: self.began_at,
+            password_set_at: self.password_set_at,
+        }
     }
 
     pub(crate) fn proof(&self) -> Proof {

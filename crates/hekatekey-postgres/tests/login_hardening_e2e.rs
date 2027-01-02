@@ -168,8 +168,7 @@ async fn expired_mfa_challenges_are_purged() {
                 org.org_id,
                 hash,
                 Duration::minutes(minutes),
-                Utc::now(),
-                None,
+                by_password(Utc::now()),
             )
             .await
             .unwrap();
@@ -178,4 +177,12 @@ async fn expired_mfa_challenges_are_purged() {
     let open = store.find_open_challenge("open", Utc::now()).await.unwrap();
     assert!(open.is_some());
     db.cleanup().await;
+}
+
+fn by_password(began_at: chrono::DateTime<Utc>) -> hekatekey_identity::mfa_challenge::FirstStep {
+    hekatekey_identity::mfa_challenge::FirstStep {
+        factor: hekatekey_identity::mfa_challenge::FirstFactor::Password,
+        began_at,
+        password_set_at: None,
+    }
 }

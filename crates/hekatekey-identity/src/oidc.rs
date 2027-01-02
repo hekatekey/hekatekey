@@ -171,6 +171,14 @@ pub fn amr_for_passkey(user_verified: bool) -> Vec<String> {
     }
 }
 
+/// RFC 8176 `amr` of a passkey that did not verify its user and the second
+/// factor, something else than a passkey, used after it. Never `"pwd"`.
+pub fn amr_for_passkey_with_second_factor(second_factor: &str) -> Vec<String> {
+    let mut amr = amr_for_passkey(false);
+    amr.extend(amr_for(Some(second_factor)).into_iter().skip(1));
+    amr
+}
+
 /// The `acr` an `amr` earns.
 pub fn acr_for(amr: &[String]) -> &'static str {
     if amr.iter().any(|method| method == "mfa") {

@@ -2,7 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::keycloak_import::CredentialExport;
 use hekatekey_identity::keycloak_second_factors::recovery_codes_from_keycloak;
@@ -11,7 +11,8 @@ use hekatekey_identity::lockout::{
 };
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::mfa_challenge::{
-    generate_challenge_token, hash_challenge_token, MAX_MFA_CHALLENGE_ATTEMPTS,
+    generate_challenge_token, hash_challenge_token, FirstFactor, FirstStep,
+    MAX_MFA_CHALLENGE_ATTEMPTS,
 };
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy};
 use serde_json::json;
@@ -258,6 +259,14 @@ pub async fn rate_limit_counts_exactly_under_concurrency(stores: &Stores) {
     );
 }
 
+fn by_password(began_at: DateTime<Utc>) -> FirstStep {
+    FirstStep {
+        factor: FirstFactor::Password,
+        began_at,
+        password_set_at: None,
+    }
+}
+
 pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes(
     stores: &Stores,
 ) {
@@ -272,8 +281,7 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
             org_id,
             &hash_challenge_token(&token),
             Duration::minutes(5),
-            crate::after_all(),
-            None,
+            by_password(crate::after_all()),
         )
         .await
         .unwrap();
@@ -313,6 +321,23 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
         .unwrap()
         .is_none());
 
+    // What the first step was is kept: it decides what the second may be.
+    for factor in FirstFactor::ALL {
+        let hash = hash_challenge_token(&generate_challenge_token());
+        let first = FirstStep {
+            factor,
+            began_at: crate::after_all(),
+            password_set_at: None,
+        };
+        let kept = store
+            .create_challenge(user_id, org_id, &hash, Duration::minutes(5), first)
+            .await
+            .unwrap();
+        assert_eq!(kept.first_factor, factor);
+        let found = store.find_open_challenge(&hash, Utc::now()).await.unwrap();
+        assert_eq!(found.unwrap().first_factor, factor);
+    }
+
     // Expired: not found, not consumable.
     let expired_token = generate_challenge_token();
     let expired = store
@@ -321,8 +346,7 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
             org_id,
             &hash_challenge_token(&expired_token),
             Duration::minutes(5),
-            crate::after_all(),
-            None,
+            by_password(crate::after_all()),
         )
         .await
         .unwrap();
@@ -345,8 +369,7 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
             org_id,
             &hash_challenge_token(&burn_token),
             Duration::minutes(5),
-            crate::after_all(),
-            None,
+            by_password(crate::after_all()),
         )
         .await
         .unwrap();
