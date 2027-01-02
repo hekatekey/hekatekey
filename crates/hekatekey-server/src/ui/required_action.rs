@@ -1,5 +1,5 @@
-//! Keycloak's application-initiated actions: `kc_action` on a realm's
-//! authorization request (`KC:server-spi-private/src/main/java/org/keycloak/models/Constants.java:119`)
+//! Keycloak's application-initiated actions: `kc_action` on an
+//! authorization request, a realm's or the root issuer's (`KC:server-spi-private/src/main/java/org/keycloak/models/Constants.java:119`)
 //! runs one required action once the user is signed in, and the client
 //! learns the outcome from `kc_action` and `kc_action_status` on the
 //! redirect (`OIDCLoginProtocol.java:277-284`).
