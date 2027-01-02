@@ -945,3 +945,29 @@ async fn the_first_code_is_not_guessed_without_limit() {
 
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managing_the_second_factor_is_rate_limited_per_address() {
+    let Some(db) = database("mfa_manage_limit").await else {
+        return;
+    };
+    let app = spawn(&db, behind_proxy(3)).await;
+    let (ada, _) = signup(&app, "ada@example.com", "Ada").await;
+    for (path, address) in [
+        ("enroll", "203.0.113.7"),
+        ("disable", "203.0.113.8"),
+        ("backup-codes", "203.0.113.9"),
+    ] {
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            let asked = ada.post(app.url(&format!("/auth/mfa/{path}")));
+            let asked = asked.header("x-forwarded-for", address);
+            // Nothing that is checked: only the limit can refuse the fourth.
+            let asked = asked.json(&json!({ "password": "" }));
+            statuses.push(call(asked).await.0);
+        }
+        assert!(!statuses[..3].contains(&429), "{path}: {statuses:?}");
+        assert_eq!(statuses[3], 429, "{path}");
+    }
+    db.cleanup().await;
+}

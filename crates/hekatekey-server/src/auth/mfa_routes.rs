@@ -832,7 +832,7 @@ pub async fn mfa_status(
         (status = 400, description = "MFA is already on; disable it first", body = ErrorResponse),
         (status = 401, description = "Wrong password", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
-        (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+        (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
@@ -841,8 +841,11 @@ pub async fn enroll_mfa(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<MfaEnrollRequest>,
-) -> Result<Json<MfaEnrollment>, ApiError> {
+) -> Result<Response, ApiError> {
     let auth = &state;
+    if let Some(refusal) = enforce_rate_limit(auth, "mfa", &client).await {
+        return Ok(refusal);
+    }
     super::federated::require_own_second_factor(auth, &user).await?;
     let step_up = MfaStepUpRequest {
         password: Some(body.password),
@@ -873,7 +876,8 @@ pub async fn enroll_mfa(
     Ok(Json(MfaEnrollment {
         secret: enrollment.secret_base32.clone(),
         otpauth_url,
-    }))
+    })
+    .into_response())
 }
 
 /// Confirm enrollment with the first code the app shows. Turns MFA on and
@@ -1041,7 +1045,7 @@ pub(crate) async fn enrolled(
         (status = 400, description = "A current TOTP or backup code is required when MFA is active", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
-        (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+        (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
@@ -1050,8 +1054,11 @@ pub async fn disable_mfa(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<MfaStepUpRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let auth = &state;
+    if let Some(refusal) = enforce_rate_limit(auth, "mfa", &client).await {
+        return Ok(refusal);
+    }
     super::federated::require_own_second_factor(auth, &user).await?;
     let enabled = auth
         .hardening
@@ -1088,7 +1095,7 @@ pub async fn disable_mfa(
     )
     .await;
     crate::ssf::events::assurance_changed(auth, user.user_id, 2, 1).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Replace every backup code with a new set, shown only here. Requires a
@@ -1103,7 +1110,7 @@ pub async fn disable_mfa(
         (status = 400, description = "MFA is off, or a current TOTP or backup code was not given", body = ErrorResponse),
         (status = 401, description = "Wrong code", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
-        (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+        (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
@@ -1112,8 +1119,11 @@ pub async fn regenerate_backup_codes(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<MfaStepUpRequest>,
-) -> Result<Json<BackupCodes>, ApiError> {
+) -> Result<Response, ApiError> {
     let auth = &state;
+    if let Some(refusal) = enforce_rate_limit(auth, "mfa", &client).await {
+        return Ok(refusal);
+    }
     super::federated::require_own_second_factor(auth, &user).await?;
     let enabled = auth
         .hardening
@@ -1138,7 +1148,7 @@ pub async fn regenerate_backup_codes(
             .metadata(serde_json::json!({ "backupCount": backup_codes.len() })),
     )
     .await;
-    Ok(Json(BackupCodes { backup_codes }))
+    Ok(Json(BackupCodes { backup_codes }).into_response())
 }
 
 #[cfg(test)]
