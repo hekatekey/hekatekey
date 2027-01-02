@@ -27,7 +27,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
-      docs_or_parity: ${{ steps.filter.outputs.docs_or_parity }}
       helm: ${{ steps.filter.outputs.helm }}
       bench: ${{ steps.filter.outputs.bench }}
     steps:
@@ -49,7 +48,6 @@ jobs:
           # always run the entire suite.
           if [ "${EVENT_NAME}" != "pull_request" ]; then
             echo "rust=true" >> "${GITHUB_OUTPUT}"
-            echo "docs_or_parity=true" >> "${GITHUB_OUTPUT}"
             echo "helm=true" >> "${GITHUB_OUTPUT}"
             echo "bench=true" >> "${GITHUB_OUTPUT}"
             exit 0
@@ -64,21 +62,19 @@ jobs:
             RANGE="FETCH_HEAD...HEAD"
           fi
 
-          mapfile -t FILES < <(git -c core.quotepath=false diff --name-only "${RANGE}")
+          mapfile -t FILES < <(git -c core.quotepath=false diff --no-renames --name-only "${RANGE}")
           echo "Changed files (${#FILES[@]}):"
           printf '  %s\n' "${FILES[@]}"
 
           # Fail-safe: if no files are reported, run everything.
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "rust=true" >> "${GITHUB_OUTPUT}"
-            echo "docs_or_parity=true" >> "${GITHUB_OUTPUT}"
             echo "helm=true" >> "${GITHUB_OUTPUT}"
             echo "bench=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
           rust="false"
-          docs_or_parity="false"
           helm="false"
           bench="false"
 
@@ -91,7 +87,6 @@ jobs:
             case "${f}" in
               .github/workflows/ci.yml)
                 rust="true"
-                docs_or_parity="true"
                 helm="true"
                 bench="true"
                 ;;
@@ -100,10 +95,8 @@ jobs:
                 ;;
               docs/openapi.json)
                 rust="true"
-                docs_or_parity="true"
                 ;;
               docs/* | tools/parity-page/* | README.md | TRADEMARK.md)
-                docs_or_parity="true"
                 ;;
               deploy/helm/*)
                 helm="true"
@@ -123,15 +116,10 @@ jobs:
             esac
           done
 
-          if [ "${rust}" = "true" ]; then
-            docs_or_parity="true"
-          fi
-
           echo "rust=${rust}" >> "${GITHUB_OUTPUT}"
-          echo "docs_or_parity=${docs_or_parity}" >> "${GITHUB_OUTPUT}"
           echo "helm=${helm}" >> "${GITHUB_OUTPUT}"
           echo "bench=${bench}" >> "${GITHUB_OUTPUT}"
-          echo "Outputs: rust=${rust} docs_or_parity=${docs_or_parity} helm=${helm} bench=${bench}"
+          echo "Outputs: rust=${rust} helm=${helm} bench=${bench}"
 
   docs-checks:
     name: Docs & Parity Checks
@@ -155,6 +143,8 @@ jobs:
 
       - name: Verify GitHub Pages assets and parity-page generator
         run: |
+          test -f README.md
+          test -f docs/mcp.md
           test -f docs/index.html
           test -f docs/docs.html
           test -f docs/keycloak-parity.html
@@ -520,9 +510,9 @@ jobs:
           set -euo pipefail
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             git fetch --no-tags origin "${BASE_REF}"
-            DIFF=$(git diff --name-only "FETCH_HEAD...HEAD")
+            DIFF=$(git -c core.quotepath=false diff --no-renames --name-only "FETCH_HEAD...HEAD")
           elif [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
-            DIFF=$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")
+            DIFF=$(git -c core.quotepath=false diff --no-renames --name-only "${BEFORE_SHA}..${HEAD_SHA}")
           else
             DIFF=""
           fi
