@@ -76,8 +76,9 @@ docker run --rm \
   bash -euo pipefail -c '
     dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ clang cmake ca-certificates curl-minimal
     curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --profile minimal --default-toolchain stable
+      | sh -s -- -y --profile minimal --default-toolchain none
     export PATH="/root/.cargo/bin:${PATH}"
+    rustup toolchain install
     rustup target add "${TARGET}"
     cargo build --locked --release --target "${TARGET}" -p hekatekey --bin hekatekey
     install -m 0755 "/tmp/target/${TARGET}/release/hekatekey" "/src/target/${TARGET}/release/hekatekey"

@@ -1,0 +1,7 @@
+# The one Rust version of this workspace: rustup reads it on every machine, in
+# CI and in the release builds. The builder image of the Dockerfile has the
+# same version; change the two together.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
