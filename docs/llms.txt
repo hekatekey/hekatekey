@@ -1,4 +1,4 @@
-# HekateKey (`hekatekey.dev` · `v0.9.0`)
+# HekateKey (`hekatekey.dev` · `v0.9.1`)
 
 > Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and Keycloak-compatible regulated APIs — one Apache-2.0 Rust binary (100% pure `rustls` + `aws-lc-rs`, zero OpenSSL) over PostgreSQL, MongoDB, Amazon DynamoDB (including native AWS Lambda Web Functions), or Google Cloud Firestore Native, post-quantum by default.
 
@@ -16,7 +16,7 @@
 - OpenAPI 3.1: https://hekatekey.dev/openapi.json
 - Repository: https://github.com/hekatekey/hekatekey
 - Crates.io: https://crates.io/crates/hekatekey
-- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.9.0`
+- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.9.1`
 
 ## AI Agent Authentication, Governance & MCP (First-Class Principals)
 - **Human sponsor accountability (`sponsor_user_id`):** Every agent belongs to an active organization member. Disabling or offboarding the sponsor (including via SCIM 2.0) immediately causes agent token requests to fail with `401 invalid_client`.
