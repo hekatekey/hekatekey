@@ -27,6 +27,7 @@ use hekatekey_identity::audit::{AuditEventType, AuditQuery, AuditStore};
 use hekatekey_identity::lockout::{FailedFactor, LockoutPolicy, LockoutStore};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::oidc::{acr_for, ACR_TWO_FACTOR};
+use hekatekey_identity::otp::ImportedOtp;
 use hekatekey_identity::webauthn::{
     cbor, encode_cose_public_key, generate_challenge, CoseAlgorithm, CosePublicKey,
     WebAuthnChallengeKind, FLAG_ATTESTED_CREDENTIAL_DATA, FLAG_BACKUP_ELIGIBLE, FLAG_BACKUP_STATE,
@@ -777,7 +778,8 @@ async fn a_passkey_sign_in_starts_the_same_for_everyone_and_needs_no_challenge_i
             .await
             .unwrap();
     let mfa = &app.state.storage().mfa;
-    let imported = mfa.import_second_factor(org_id, user_id, Some(secret), &[]);
+    let own = [ImportedOtp::of_secret(secret)];
+    let imported = mfa.import_second_factor(org_id, user_id, &own, &[]);
     assert!(imported.await.unwrap());
     for (flags, status) in [
         (FLAG_USER_PRESENT, 202),

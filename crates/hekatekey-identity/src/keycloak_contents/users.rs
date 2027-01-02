@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::keycloak_import::{
-    password_hash_from_keycloak, totp_secret_from_keycloak, uuid_of, CredentialExport,
-    PlannedConsent, PlannedFederatedIdentity,
+    otp_from_keycloak, password_hash_from_keycloak, uuid_of, CredentialExport, PlannedConsent,
+    PlannedFederatedIdentity,
 };
 use crate::keycloak_representation::user;
 use crate::keycloak_second_factors::{
@@ -11,6 +11,7 @@ use crate::keycloak_second_factors::{
     RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
 };
 use crate::oauth_client::GRANT_CLIENT_CREDENTIALS;
+use crate::otp::{ImportedOtp, MAX_OTP_DEVICES};
 use crate::required_actions::{RealmActions, RequiredAction};
 use crate::role::Role;
 use crate::scim::precis::user_name_key;
@@ -26,7 +27,7 @@ struct Credentials {
     password: Option<Zeroizing<String>>,
     password_hash: Option<String>,
     temporary_password: bool,
-    totp_secret_base32: Option<Zeroizing<String>>,
+    otp: Vec<ImportedOtp>,
     passkeys: Vec<ImportedPasskey>,
     recovery_code_hashes: Option<Vec<String>>,
 }
@@ -165,7 +166,7 @@ impl Reader<'_> {
             groups: self.groups_of(subject, body),
             role: Role::Member,
             password_hash: credentials.password_hash,
-            totp_secret_base32: credentials.totp_secret_base32,
+            otp: credentials.otp,
             passkeys: credentials.passkeys,
             recovery_code_hashes: credentials.recovery_code_hashes.unwrap_or_default(),
             directory: None,
@@ -486,6 +487,7 @@ impl Reader<'_> {
                 secret_data: text("secretData").map(str::to_string),
                 credential_data: text("credentialData").map(str::to_string),
                 user_label: text("userLabel").map(str::to_string),
+                created_date: credential.get("createdDate").and_then(Value::as_i64),
                 priority: None,
                 temporary: Some(temporary),
             };
@@ -508,14 +510,14 @@ impl Reader<'_> {
                         self.refused.unsupported(subject, message);
                     }
                 },
-                "otp" if own.totp_secret_base32.is_some() => {
-                    self.refused
-                        .unsupported(subject, "more than one OTP device");
+                "otp" if own.otp.len() == MAX_OTP_DEVICES => {
+                    let message = format!("more than {MAX_OTP_DEVICES} OTP devices");
+                    self.refused.invalid(subject, &message);
                 }
-                "otp" => match totp_secret_from_keycloak(&hashed()) {
-                    Ok(secret) => own.totp_secret_base32 = Some(secret),
+                "otp" => match otp_from_keycloak(&hashed()) {
+                    Ok(device) => own.otp.push(device),
                     Err(_) => {
-                        let message = "an OTP credential other than TOTP, SHA-1, 6 digits, 30 s";
+                        let message = "an OTP credential that cannot be verified here";
                         self.refused.unsupported(subject, message);
                     }
                 },
@@ -544,7 +546,7 @@ impl Reader<'_> {
                 }
             }
         }
-        let alone = own.totp_secret_base32.is_none() && own.passkeys.is_empty();
+        let alone = own.otp.is_empty() && own.passkeys.is_empty();
         if alone
             && own
                 .recovery_code_hashes

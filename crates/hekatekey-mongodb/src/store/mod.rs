@@ -20,7 +20,7 @@ mod keycloak_sessions;
 mod keycloak_tokens;
 mod lockout;
 mod logout;
-mod mfa;
+pub(crate) mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
 pub(crate) mod oidc;

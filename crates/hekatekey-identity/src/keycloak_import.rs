@@ -73,6 +73,10 @@ use crate::oauth_client::{
     GRANT_PASSWORD, GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
 };
 use crate::org_store::usable_email;
+use crate::otp::{
+    ImportedOtp, OtpAlgorithm, OtpKind, OtpParameters, MAX_OTP_DEVICES, MAX_OTP_LABEL_LEN,
+};
+use crate::otp_policy::{self, OtpPolicy};
 use crate::password_rules::PasswordRules;
 use crate::protocol_mapper::{check_count, ProtocolMapper};
 use crate::required_actions::{RealmAction, RealmActions, RequiredAction};
@@ -309,10 +313,6 @@ pub struct RealmExport {
     pub login_with_email_allowed: Option<bool>,
     pub duplicate_emails_allowed: Option<bool>,
     pub password_policy: Option<String>,
-    pub otp_policy_type: Option<String>,
-    pub otp_policy_algorithm: Option<String>,
-    pub otp_policy_digits: Option<i64>,
-    pub otp_policy_period: Option<i64>,
     pub default_signature_algorithm: Option<String>,
     pub roles: RolesExport,
     pub default_role: Option<Value>,
@@ -470,6 +470,8 @@ pub struct CredentialExport {
     pub secret_data: Option<String>,
     pub credential_data: Option<String>,
     pub user_label: Option<String>,
+    /// Milliseconds since the epoch.
+    pub created_date: Option<i64>,
     pub priority: Option<i64>,
     pub temporary: Option<bool>,
 }
@@ -806,6 +808,8 @@ pub struct OrganizationSettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brute_force: Option<BruteForce>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub otp_policy: Option<OtpPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub security_headers: Option<BrowserHeaders>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub languages: Option<Languages>,
@@ -1063,11 +1067,12 @@ pub struct PlannedUser {
     pub role: Role,
     /// A PHC string [`crate::credential::verify_password`] accepts.
     pub password_hash: Option<String>,
-    /// The TOTP secret, base32 (Hekatekey's `hekatekey_mfa` form).
-    pub totp_secret_base32: Option<Zeroizing<String>>,
+    /// Their authenticator apps, the preferred one first.
+    pub otp: Vec<ImportedOtp>,
     pub passkeys: Vec<ImportedPasskey>,
     /// The unused recovery codes, as [`crate::mfa::verify_backup_code_hash`]
-    /// checks them. Only with a TOTP secret or a passkey.
+    /// checks them. Only with an authenticator app or a
+    /// passkey.
     pub recovery_code_hashes: Vec<String>,
     /// The directory entry the user comes from.
     pub directory: Option<PlannedLink>,
@@ -1088,7 +1093,7 @@ impl std::fmt::Debug for PlannedUser {
             .field("username", &self.username)
             .field("email", &self.email)
             .field("has_password", &self.password_hash.is_some())
-            .field("has_totp", &self.totp_secret_base32.is_some())
+            .field("otp", &self.otp.len())
             .field("passkeys", &self.passkeys.len())
             .field("recovery_codes", &self.recovery_code_hashes.len())
             .finish_non_exhaustive()
@@ -1606,6 +1611,24 @@ fn plan_brute_force(export: &RealmExport, report: &mut Report) -> Option<BruteFo
     Some(own)
 }
 
+/// The realm's policy for one-time codes, if the export says one: a value
+/// that cannot be is left at Keycloak's default.
+fn plan_otp_policy(export: &RealmExport, report: &mut Report) -> Option<OtpPolicy> {
+    let given = |(field, _): &(&String, &Value)| {
+        otp_policy::is_otp_policy(field) || field.as_str() == "attributes"
+    };
+    let mut own = OtpPolicy::default();
+    for (field, value) in export.rest.iter().filter(given) {
+        match own.with(&Map::from_iter([(field.clone(), value.clone())])) {
+            Ok(with) => own = with,
+            Err(problem) => {
+                report.push(Severity::Changed, format!("realm.{field}"), problem);
+            }
+        }
+    }
+    (own != OtpPolicy::default()).then_some(own)
+}
+
 /// The realm's password policy, without the rules that cannot be read.
 fn plan_password_policy(export: &RealmExport, report: &mut Report) -> Option<String> {
     let policy = export.password_policy.as_deref()?.trim();
@@ -1738,18 +1761,7 @@ fn plan_settings(
     org.password_policy = plan_password_policy(export, report);
     org.security_headers = plan_security_headers(export, report);
     org.languages = plan_languages(export, report);
-    let otp_default = export.otp_policy_type.as_deref().unwrap_or("totp") == "totp"
-        && export.otp_policy_algorithm.as_deref().unwrap_or("HmacSHA1") == "HmacSHA1"
-        && export.otp_policy_digits.unwrap_or(6) == 6
-        && export.otp_policy_period.unwrap_or(30) == 30;
-    if !otp_default {
-        report.push(
-            Severity::Unmapped,
-            "realm.otpPolicy",
-            "Hekatekey's TOTP is SHA-1, 6 digits, 30 s; OTP credentials with other parameters \
-             are not imported",
-        );
-    }
+    org.otp_policy = plan_otp_policy(export, report);
     if export.duplicate_emails_allowed == Some(true) {
         report.push(
             Severity::Unmapped,
@@ -3365,7 +3377,7 @@ fn plan_users(
         let mut required_actions =
             required_actions(user, &subject, actions, email.as_deref(), from, report);
         let mut password_hash = None;
-        let mut totp_secret_base32 = None;
+        let mut otp: Vec<ImportedOtp> = Vec::new();
         let mut passkeys: Vec<ImportedPasskey> = Vec::new();
         let mut recovery_code_hashes = Vec::new();
         if federated.is_some() && link.is_none() {
@@ -3401,27 +3413,26 @@ fn plan_users(
                     ),
                 }
             }
-            let otps: Vec<&CredentialExport> = user
+            let mut otps: Vec<&CredentialExport> = user
                 .credentials
                 .iter()
                 .filter(|c| c.kind == "otp")
                 .collect();
-            if let Some(credential) = otps.first() {
-                match totp_secret_from_keycloak(credential) {
-                    Ok(secret) => totp_secret_base32 = Some(secret),
-                    Err(e) => report.push(
-                        Severity::Skipped,
-                        subject.clone(),
-                        format!("OTP credential not imported ({e}); the user enrolls again"),
-                    ),
-                }
-                if otps.len() > 1 {
-                    report.push(
-                        Severity::Changed,
-                        subject.clone(),
-                        "several OTP devices: Hekatekey keeps one (the first)",
-                    );
-                }
+            otps.sort_by_key(|c| c.priority.unwrap_or(0));
+            for credential in otps {
+                let refused = match otp_from_keycloak(credential) {
+                    Ok(_) if otp.len() == MAX_OTP_DEVICES => {
+                        format!("an OTP device beyond the first {MAX_OTP_DEVICES} is not imported")
+                    }
+                    Ok(device) => {
+                        otp.push(device);
+                        continue;
+                    }
+                    Err(e) => {
+                        format!("OTP credential not imported ({e}); the user enrolls again")
+                    }
+                };
+                report.push(Severity::Skipped, subject.clone(), refused);
             }
             for other in &user.credentials {
                 match other.kind.as_str() {
@@ -3462,7 +3473,7 @@ fn plan_users(
             match recovery.map(recovery_codes_from_keycloak) {
                 None => {}
                 Some(Ok(hashes)) if hashes.is_empty() => {}
-                Some(Ok(_)) if totp_secret_base32.is_none() && passkeys.is_empty() => report.push(
+                Some(Ok(_)) if otp.is_empty() && passkeys.is_empty() => report.push(
                     Severity::Skipped,
                     subject.clone(),
                     "recovery codes not imported: here they stand in for an authenticator app or \
@@ -3530,7 +3541,7 @@ fn plan_users(
             groups: user_groups,
             role,
             password_hash,
-            totp_secret_base32,
+            otp,
             passkeys,
             recovery_code_hashes,
             directory: link,
@@ -3963,6 +3974,7 @@ fn plan_realm_document(export: &RealmExport, realm: &str, report: &mut Report) -
             || keycloak_realm::REALM_COLLECTIONS.contains(&k)
             || keycloak_realm::is_lifetime(k)
             || brute_force::is_brute_force(k)
+            || otp_policy::is_otp_policy(k)
             || languages::FIELDS.contains(&k)
             || keycloak_auth_flows::FLOW_BINDING_DEFAULTS
                 .iter()
@@ -4213,28 +4225,44 @@ struct OtpCredentialData {
     period: Option<i64>,
     algorithm: Option<String>,
     secret_encoding: Option<String>,
+    counter: Option<i64>,
 }
 
-/// A Keycloak `otp` credential's secret as base32. Keycloak keys the HMAC
-/// with the secret string's bytes (its QR code shows their base32), or with
-/// what the string decodes to when `secretEncoding` is `BASE32`, so the same
-/// authenticator app keeps working.
-pub fn totp_secret_from_keycloak(
-    credential: &CredentialExport,
-) -> Result<Zeroizing<String>, String> {
+/// A Keycloak `otp` credential, with the parameters it was made with.
+/// Keycloak keys the HMAC with the secret string's bytes (its QR code shows
+/// their base32), or with what the string decodes to when `secretEncoding` is
+/// `BASE32`, so the same authenticator app keeps working. Errors never quote
+/// it.
+pub fn otp_from_keycloak(credential: &CredentialExport) -> Result<ImportedOtp, String> {
     let secret: SecretData = serde_json::from_str(credential.secret_data.as_deref().unwrap_or(""))
         .map_err(|_| "unreadable secretData".to_string())?;
     let data: OtpCredentialData =
         serde_json::from_str(credential.credential_data.as_deref().unwrap_or("{}"))
             .map_err(|_| "unreadable credentialData".to_string())?;
-    if data.sub_type.as_deref().unwrap_or("totp") != "totp" {
-        return Err("HOTP (counter-based) is not supported".to_string());
-    }
-    if data.digits.unwrap_or(6) != 6
-        || data.period.unwrap_or(30) != 30
-        || data.algorithm.as_deref().unwrap_or("HmacSHA1") != "HmacSHA1"
-    {
-        return Err("only SHA-1, 6 digits, 30 s".to_string());
+    let own = OtpParameters::default();
+    let kind = OtpKind::parse(data.sub_type.as_deref().unwrap_or("totp"))
+        .ok_or("neither TOTP nor HOTP")?;
+    let algorithm = data.algorithm.as_deref().unwrap_or("HmacSHA1");
+    let counter = match kind {
+        OtpKind::Totp => 0,
+        OtpKind::Hotp => data.counter.unwrap_or(0),
+    };
+    let parameters = OtpParameters {
+        kind,
+        algorithm: OtpAlgorithm::parse(algorithm).ok_or("an unknown algorithm")?,
+        digits: match data.digits {
+            None => own.digits,
+            Some(digits) => u8::try_from(digits).unwrap_or(0),
+        },
+        period: match (kind, data.period) {
+            (OtpKind::Totp, Some(period)) => u32::try_from(period).unwrap_or(0),
+            // Keycloak's HOTP credentials say zero.
+            _ => own.period,
+        },
+        initial_counter: u32::try_from(counter).map_err(|_| "its counter is out of range")?,
+    };
+    if let Some((field, why)) = parameters.problems().into_iter().next() {
+        return Err(format!("{field} {why}"));
     }
     let bytes = match data.secret_encoding.as_deref() {
         None => secret.value.into_bytes(),
@@ -4248,7 +4276,16 @@ pub fn totp_secret_from_keycloak(
         return Err("the secret is shorter than 128 bits".to_string());
     }
     let secret = totp_rs::Secret::new(bytes.into_boxed_slice()).to_base32();
-    Ok(Zeroizing::new(secret))
+    let label = credential.user_label.as_deref().unwrap_or_default();
+    let label: String = label.chars().filter(|c| !c.is_control()).collect();
+    let created_at = credential.created_date;
+    Ok(ImportedOtp {
+        label: label.trim().chars().take(MAX_OTP_LABEL_LEN).collect(),
+        parameters,
+        secret_base32: Zeroizing::new(secret),
+        next_counter: u64::from(parameters.initial_counter),
+        created_at: created_at.and_then(DateTime::<Utc>::from_timestamp_millis),
+    })
 }
 
 #[cfg(test)]
@@ -4264,6 +4301,7 @@ mod tests {
             priority: None,
             temporary: None,
             user_label: None,
+            created_date: None,
         }
     }
 
@@ -4404,14 +4442,17 @@ mod tests {
     #[test]
     fn a_totp_secret_in_base32_is_not_encoded_again() {
         let own = |encoding: &str, value: &str| {
-            totp_secret_from_keycloak(&credential(
+            otp_from_keycloak(&credential(
                 "otp",
                 json!({ "value": value }),
                 json!({ "subType": "totp", "secretEncoding": encoding }),
             ))
         };
         let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
-        assert_eq!(own("BASE32", secret).unwrap().as_str(), secret);
+        assert_eq!(
+            own("BASE32", secret).unwrap().secret_base32.as_str(),
+            secret
+        );
         assert!(own("BASE32", "not base32 at all, but long enough").is_err());
         assert!(own("HEX", secret).is_err());
     }
@@ -4423,15 +4464,74 @@ mod tests {
             serde_json::json!({"value": "JBSWY3DPEHPK3PXPJBSW"}),
             serde_json::json!({"subType": "totp", "digits": 6, "period": 30, "algorithm": "HmacSHA1"}),
         );
-        let b32 = totp_secret_from_keycloak(&cred).unwrap();
+        let b32 = otp_from_keycloak(&cred).unwrap().secret_base32;
         let back = totp_rs::Secret::try_from_base32(&b32).unwrap();
         assert_eq!(back.as_bytes(), b"JBSWY3DPEHPK3PXPJBSW");
-        let sha256 = credential(
-            "otp",
-            serde_json::json!({"value": "JBSWY3DPEHPK3PXPJBSW"}),
-            serde_json::json!({"algorithm": "HmacSHA256"}),
+    }
+
+    #[test]
+    fn the_realms_otp_policy_is_the_organizations() {
+        let plan = |realm: Value| {
+            plan_import(&export(realm), &ImportOptions::default(), &mut || {
+                "x".to_string()
+            })
+        };
+        let kept = plan(json!({
+            "realm": "test", "otpPolicyType": "hotp", "otpPolicyDigits": 8,
+            "otpPolicyPeriod": 500, "attributes": { "realmReusableOtpCode": "true" }
+        }));
+        let expected = OtpPolicy {
+            kind: OtpKind::Hotp,
+            digits: 8,
+            code_reusable: true,
+            ..OtpPolicy::default()
+        };
+        assert_eq!(kept.organization_settings.otp_policy, Some(expected));
+        let told = |subject: &str| kept.findings.iter().any(|f| f.subject == subject);
+        assert!(told("realm.otpPolicyPeriod") && !told("realm.otpPolicyType"));
+    }
+
+    #[test]
+    fn an_otp_credential_keeps_its_parameters() {
+        let own = |data: Value| {
+            let mut own = credential("otp", json!({ "value": "JBSWY3DPEHPK3PXPJBSW" }), data);
+            own.user_label = Some(" my\u{7}phone ".to_string());
+            own.created_date = Some(1_700_000_000_123);
+            otp_from_keycloak(&own)
+        };
+        let totp = own(json!({
+            "subType": "totp", "digits": 8, "period": 60, "algorithm": "HmacSHA256", "counter": 9
+        }))
+        .unwrap();
+        assert_eq!(totp.label, "myphone");
+        assert_eq!(
+            totp.created_at.unwrap().timestamp_millis(),
+            1_700_000_000_123
         );
-        assert!(totp_secret_from_keycloak(&sha256).is_err());
+        let expected = OtpParameters {
+            kind: OtpKind::Totp,
+            algorithm: OtpAlgorithm::Sha256,
+            digits: 8,
+            period: 60,
+            initial_counter: 0,
+        };
+        assert_eq!((totp.parameters, totp.next_counter), (expected, 0));
+        let hotp = own(json!({ "subType": "hotp", "digits": 6, "period": 0, "counter": 42 }));
+        let hotp = hotp.unwrap();
+        assert_eq!(
+            (hotp.parameters.kind, hotp.next_counter),
+            (OtpKind::Hotp, 42)
+        );
+        for wrong in [
+            json!({ "subType": "sms" }),
+            json!({ "algorithm": "HmacMD5" }),
+            json!({ "digits": 7 }),
+            json!({ "digits": 262 }),
+            json!({ "period": 0 }),
+            json!({ "subType": "hotp", "counter": -1 }),
+        ] {
+            assert!(own(wrong.clone()).is_err(), "{wrong}");
+        }
     }
 
     fn export(json: Value) -> RealmExport {
@@ -4802,6 +4902,8 @@ mod tests {
             ..BruteForce::default()
         };
         assert_eq!(plan.organization_settings.brute_force, Some(expected));
+        // Keycloak's default, so nothing to say.
+        assert_eq!(plan.organization_settings.otp_policy, None);
         assert_eq!(
             plan.organization_settings.password_policy.as_deref(),
             Some("length(12) and digits(1) and hashIterations(9)")

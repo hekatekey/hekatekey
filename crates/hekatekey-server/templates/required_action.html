@@ -66,9 +66,23 @@
   {% endif %}
   <p class="ws-code-display" id="totp-secret">{{ totp.secret }}</p>
   <p class="ws-note"><a id="totp-url" href="{{ totp.url }}">{{ totp.url }}</a></p>
+  <dl class="ws-note" id="totp-parameters">
+    <dt>{{ t["action.totp_type"] }}</dt><dd id="totp-type">{{ totp.parameters.type | upper }}</dd>
+    <dt>{{ t["action.totp_algorithm"] }}</dt><dd id="totp-algorithm">{{ totp.parameters.algorithm }}</dd>
+    <dt>{{ t["action.totp_digits"] }}</dt><dd id="totp-digits">{{ totp.parameters.digits }}</dd>
+    {% if totp.parameters.type == "totp" %}
+    <dt>{{ t["action.totp_period"] }}</dt><dd id="totp-period">{{ totp.parameters.period }}</dd>
+    {% else %}
+    <dt>{{ t["action.totp_counter"] }}</dt><dd id="totp-counter">{{ totp.parameters.counter }}</dd>
+    {% endif %}
+  </dl>
   <div class="ws-field">
     <label class="ws-label" for="totp">{{ t["action.totp_code"] }}</label>
     <input class="ws-input ws-input-code" id="totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="userLabel">{{ t["action.totp_label"] }}</label>
+    <input class="ws-input" id="userLabel" name="userLabel" type="text" maxlength="255" autocomplete="off"{% if totp.another %} required{% endif %}>
   </div>
   {% elif action.alias == "webauthn-register" %}
   <p class="ws-subtitle">{{ t["action.webauthn_help"] }}</p>

@@ -50,8 +50,6 @@ fn document(value: &Value) -> bool {
 
 const LEGACY: &str = "a form older releases of Keycloak wrote: export the realm again";
 
-const OTP: &str = "one-time codes other than TOTP, SHA-1, 6 digits, 30 s, one step of delay";
-
 /// The field, whether it asks for something, and why it is refused.
 const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     // Identity providers.
@@ -82,36 +80,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         "requiredCredentials",
         |kinds| holds(kinds) && *kinds != json!(["password"]),
         "credentials other than a password",
-    ),
-    (
-        Of::Realm,
-        "otpPolicyType",
-        |kind| holds(kind) && kind != "totp",
-        OTP,
-    ),
-    (
-        Of::Realm,
-        "otpPolicyAlgorithm",
-        |name| holds(name) && name != "HmacSHA1",
-        OTP,
-    ),
-    (
-        Of::Realm,
-        "otpPolicyDigits",
-        |digits| digits.as_i64().is_some_and(|digits| digits > 6),
-        OTP,
-    ),
-    (
-        Of::Realm,
-        "otpPolicyPeriod",
-        |seconds| seconds.as_i64().is_some_and(|s| (1..30).contains(&s)),
-        OTP,
-    ),
-    (
-        Of::Realm,
-        "otpPolicyLookAheadWindow",
-        |steps| *steps == json!(0),
-        OTP,
     ),
     // For a passkey instead of a password, "required" is Keycloak's own.
     (

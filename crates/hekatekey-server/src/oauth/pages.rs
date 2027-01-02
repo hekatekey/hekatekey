@@ -28,6 +28,7 @@ use hekatekey_identity::mfa_challenge::{
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::{amr_for, amr_for_passkey};
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::otp::OtpChoice;
 use hekatekey_identity::otp_channel::OtpPurpose;
 use hekatekey_identity::webauthn::{
     build_authentication_options, generate_challenge, is_handle_of, verify_authentication,
@@ -2590,10 +2591,11 @@ pub async fn mfa_page(
         Err(e) => return e.into_response(),
     };
     let user_id = pending.user_id;
-    let totp = match state.hardening.mfa.is_totp_enabled(user_id).await {
-        Ok(enabled) => enabled,
+    let devices = match state.hardening.mfa.otp_devices(user_id).await {
+        Ok(devices) => devices,
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     };
+    let totp = !devices.is_empty();
     let has_passkeys = webauthn.is_some();
     let code = match mfa_routes::accepts_code(&state, user_id, has_passkeys).await {
         Ok(accepted) => accepted,
@@ -2663,6 +2665,15 @@ pub async fn mfa_page(
             json!({
                 "webauthn": webauthn,
                 "totp": totp,
+                // To choose from, with more than one (`login-otp.ftl`).
+                "otp_devices": if devices.len() > 1 {
+                    devices
+                        .iter()
+                        .map(|one| json!({ "id": one.id, "label": one.label }))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
                 "code": code,
                 "otp_mfa_channels": otp_mfa_channels,
                 "otp_mfa_pending": otp_mfa_pending,
@@ -2904,7 +2915,7 @@ async fn webauthn_second_factor(
 /// Submit a second-factor code.
 #[utoipa::path(post, path = "/login/mfa", security(()), tag = "oauth",
     request_body(content = String, content_type = "application/x-www-form-urlencoded",
-                 description = "interaction, csrf, code"),
+                 description = "interaction, csrf, code, selectedCredentialId?"),
     responses((status = 303, description = "To the next step, or back with an error")))]
 pub async fn mfa_submit(
     State(state): State<HekatekeyState>,
@@ -2941,8 +2952,21 @@ pub async fn mfa_submit(
             },
             None => None,
         };
-        super::otp::verify_second_factor(&state, &client_ctx, &mut interaction, &code, channel)
-            .await
+        // Which authenticator app: none named is the first, one that is not
+        // the user's is none of theirs.
+        let device = match params.get("selectedCredentialId").ok().flatten() {
+            None | Some("") => OtpChoice::First,
+            Some(id) => OtpChoice::Device(Uuid::parse_str(id).unwrap_or_default()),
+        };
+        super::otp::verify_second_factor(
+            &state,
+            &client_ctx,
+            &mut interaction,
+            &code,
+            device,
+            channel,
+        )
+        .await
     };
     match outcome {
         Ok(Outcome::Advanced) => {

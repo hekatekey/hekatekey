@@ -589,6 +589,11 @@ const STEPS: &[Step] = &[
             index(USER_NOT_BEFORE, &[("user_id", 1)]),
         ],
     },
+    // Each account's authenticator apps in one field of its second factors.
+    Step {
+        collections: &[],
+        indexes: &[],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -718,9 +723,11 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         crate::store::ssf::index_existing_subject_keys(db).await?;
         keep(lease).await?;
         backfill_verified_phones(db, lease).await?;
+        keep(lease).await?;
+        crate::store::mfa::keep_devices(db).await?;
     }
-    // Schema backfill, subject-key indexing, and verified-phone sentinel
-    // backfill are idempotent, so an older database reaches the current
+    // Schema backfill, subject-key indexing, verified-phone sentinel backfill
+    // and the move of authenticator apps are idempotent, so an older database reaches the current
     // version cleanly.
     db.collection::<Document>(SCHEMA)
         .update_one(

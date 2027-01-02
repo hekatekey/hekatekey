@@ -69,6 +69,8 @@ pub(super) struct Extras {
     attributes: HashMap<Uuid, Map<String, Value>>,
     /// Epoch seconds. Absent means 0.
     not_before: HashMap<Uuid, i64>,
+    /// Who has an authenticator app.
+    totp: HashSet<Uuid>,
 }
 
 impl Extras {
@@ -109,7 +111,9 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
         .user_not_before(org_id, ids)
         .await
         .map_err(db("reading a user's notBefore"))?;
+    let totp = state.hardening.mfa.with_otp_device(ids).await;
     Ok(Extras {
+        totp: totp.map_err(db("reading second factors"))?,
         verified,
         proved,
         required,
@@ -187,7 +191,7 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
         ),
         "enabled": record.is_active() && record.disabled_at.is_none(),
         "createdTimestamp": millis(record.member_since),
-        "totp": false,
+        "totp": extras.totp.contains(&record.user_id),
         "disableableCredentialTypes": [],
         "requiredActions": extras.demanded(record.user_id),
         "notBefore": extras.not_before.get(&record.user_id).copied().unwrap_or(0),

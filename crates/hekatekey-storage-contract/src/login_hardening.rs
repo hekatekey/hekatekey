@@ -3,6 +3,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use hekatekey_core::Error;
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::keycloak_import::CredentialExport;
 use hekatekey_identity::keycloak_second_factors::recovery_codes_from_keycloak;
@@ -13,6 +14,9 @@ use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, FirstFactor, FirstStep,
     MAX_MFA_CHALLENGE_ATTEMPTS,
+};
+use hekatekey_identity::otp::{
+    ImportedOtp, NewOtp, OtpAlgorithm, OtpCheck, OtpChoice, OtpKind, OtpParameters,
 };
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy};
 use serde_json::json;
@@ -541,9 +545,14 @@ pub async fn unused_backup_codes_are_counted(stores: &Stores) {
     let (user_id, org_id) = user_in_org(stores, "codes@acme.test").await;
     let mfa = stores.mfa.clone();
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 0);
-    let enrollment = mfa.enroll_totp(org_id, user_id).await.unwrap();
+    let enrollment = mfa
+        .enroll_totp(org_id, user_id, Default::default())
+        .await
+        .unwrap();
     let code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
-    mfa.confirm_totp_enrollment(user_id, &code).await.unwrap();
+    mfa.confirm_totp_enrollment(user_id, &code, "")
+        .await
+        .unwrap();
     // Few codes: each is an Argon2 hash, slow in a debug build.
     let codes = mfa.generate_backup_codes(user_id, 3).await.unwrap();
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 3);
@@ -578,9 +587,14 @@ pub async fn backup_codes_are_only_of_the_enrollment_they_were_asked_for(stores:
     let (user_id, org_id) = user_in_org(stores, "codes-race@acme.test").await;
     let mfa = &stores.mfa;
     let enroll = async || {
-        let enrolled = mfa.enroll_totp(org_id, user_id).await.unwrap();
+        let enrolled = mfa
+            .enroll_totp(org_id, user_id, Default::default())
+            .await
+            .unwrap();
         let code = generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap();
-        mfa.confirm_totp_enrollment(user_id, &code).await.unwrap();
+        mfa.confirm_totp_enrollment(user_id, &code, "")
+            .await
+            .unwrap();
     };
     enroll().await;
     let asked = {
@@ -599,15 +613,22 @@ pub async fn a_second_factor_of_another_server_is_stored_once(stores: &Stores) {
     let mfa = stores.mfa.clone();
     let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
     let hashes = recovery_code_hashes(&["ABCDEFGH1234", "ZZZZYYYY9999"]);
-    let import = |user, totp, hashes| mfa.import_second_factor(org_id, user, totp, hashes);
+    let own = [ImportedOtp::of_secret(secret)];
+    let import = |user, own, hashes| mfa.import_second_factor(org_id, user, own, hashes);
 
-    assert!(!import(ada, None, &[]).await.unwrap());
-    assert!(import(Uuid::now_v7(), Some(secret), &hashes).await.is_err());
-    assert!(import(ada, Some(secret), &hashes).await.unwrap());
+    assert!(!import(ada, &[], &[]).await.unwrap());
+    assert!(import(Uuid::now_v7(), &own, &hashes).await.is_err());
+    assert!(import(ada, &own, &hashes).await.unwrap());
     assert!(mfa.is_totp_enabled(ada).await.unwrap());
     let code = generate_current_totp_code(secret, Utc::now()).unwrap();
-    assert!(mfa.verify_totp_code(ada, &code).await.unwrap());
-    assert!(!mfa.verify_totp_code(ada, &code).await.unwrap());
+    assert!(mfa
+        .verify_totp_code(ada, &code, &Default::default())
+        .await
+        .unwrap());
+    assert!(!mfa
+        .verify_totp_code(ada, &code, &Default::default())
+        .await
+        .unwrap());
     assert!(!mfa
         .consume_backup_code(ada, "ABCD-EFGH-1235")
         .await
@@ -622,7 +643,7 @@ pub async fn a_second_factor_of_another_server_is_stored_once(stores: &Stores) {
         .unwrap());
 
     // Again: the used code does not come back.
-    assert!(!import(ada, Some(secret), &hashes).await.unwrap());
+    assert!(!import(ada, &own, &hashes).await.unwrap());
     assert_eq!(mfa.count_unused_backup_codes(ada).await.unwrap(), 1);
 
     assert!(mfa.delete_backup_codes(ada).await.unwrap());
@@ -638,7 +659,7 @@ pub async fn recovery_codes_without_totp_outlive_enrolling_one(stores: &Stores) 
     let (bob, org_id) = user_in_org(stores, "codes-only@acme.test").await;
     let mfa = stores.mfa.clone();
     let hashes = recovery_code_hashes(&["ABCDEFGH1234", "ZZZZYYYY9999"]);
-    let imported = mfa.import_second_factor(org_id, bob, None, &hashes).await;
+    let imported = mfa.import_second_factor(org_id, bob, &[], &hashes).await;
     assert!(imported.unwrap());
     assert!(!mfa.is_totp_enabled(bob).await.unwrap());
     assert!(mfa
@@ -646,13 +667,169 @@ pub async fn recovery_codes_without_totp_outlive_enrolling_one(stores: &Stores) 
         .await
         .unwrap());
 
-    let enrollment = mfa.enroll_totp(org_id, bob).await.unwrap();
+    let enrollment = mfa
+        .enroll_totp(org_id, bob, Default::default())
+        .await
+        .unwrap();
     assert_eq!(mfa.count_unused_backup_codes(bob).await.unwrap(), 1);
     let code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
-    mfa.confirm_totp_enrollment(bob, &code).await.unwrap();
+    mfa.confirm_totp_enrollment(bob, &code, "").await.unwrap();
     assert!(mfa.is_totp_enabled(bob).await.unwrap());
     assert!(mfa
         .consume_backup_code(bob, "ZZZZ-YYYY-9999")
         .await
         .unwrap());
+}
+
+/// The codes of `parameters` a user's app shows.
+fn code(parameters: OtpParameters, secret: &str, counter: u64) -> String {
+    parameters.code_at(secret, counter).unwrap()
+}
+
+pub async fn each_authenticator_app_has_its_own_secret_and_parameters(stores: &Stores) {
+    let (ada, org_id) = user_in_org(stores, "devices@acme.test").await;
+    let (bob, _) = user_in_org(stores, "other-devices@acme.test").await;
+    let mfa = &stores.mfa;
+    let hotp = OtpParameters {
+        kind: OtpKind::Hotp,
+        algorithm: OtpAlgorithm::Sha512,
+        digits: 8,
+        initial_counter: 5,
+        ..OtpParameters::default()
+    };
+    let add = |parameters: OtpParameters, additional, label| async move {
+        let new = NewOtp {
+            parameters,
+            additional,
+            ..NewOtp::default()
+        };
+        let secret = mfa
+            .enroll_totp(org_id, ada, new)
+            .await?
+            .secret_base32
+            .clone();
+        let first = match parameters.kind {
+            OtpKind::Totp => parameters.code_now(&secret, Utc::now())?,
+            OtpKind::Hotp => code(parameters, &secret, 5),
+        };
+        let device = mfa.confirm_totp_enrollment(ada, &first, label).await?;
+        Ok::<_, Error>((device, secret))
+    };
+    let (phone, _) = add(OtpParameters::default(), false, "").await.unwrap();
+    // Beside it none is put by who did not say so, nor two with one name.
+    let refused = add(hotp, false, "token").await.unwrap_err();
+    assert_eq!(refused.status_code(), 400);
+    let (token, secret) = add(hotp, true, "Token").await.unwrap();
+    let same_name = add(hotp, true, "token").await.unwrap_err();
+    assert_eq!(same_name.status_code(), 409);
+
+    let devices = mfa.otp_devices(ada).await.unwrap();
+    let shown: Vec<_> = devices
+        .iter()
+        .map(|one| (one.id, one.label.as_str(), one.parameters))
+        .collect();
+    let expected = [
+        (phone, "", OtpParameters::default()),
+        (token, "Token", hotp),
+    ];
+    assert_eq!(shown, expected);
+
+    let of = |device| OtpCheck {
+        device,
+        ..OtpCheck::default()
+    };
+    let verify = |counter, check| {
+        let code = code(hotp, &secret, counter);
+        async move { mfa.verify_totp_code(ada, &code, &check).await.unwrap() }
+    };
+    assert!(!verify(6, of(OtpChoice::First)).await);
+    assert!(!verify(6, of(OtpChoice::Device(phone))).await);
+    assert!(!verify(5, of(OtpChoice::Device(token))).await, "used");
+    assert!(verify(6, of(OtpChoice::Device(token))).await);
+    assert!(!verify(6, of(OtpChoice::Any)).await, "used");
+
+    // Nobody else's.
+    assert!(mfa.otp_devices(bob).await.unwrap().is_empty());
+    assert!(!mfa.remove_otp_device(bob, token).await.unwrap());
+    assert!(!mfa.rename_otp_device(bob, token, "mine").await.unwrap());
+    assert!(!mfa.move_otp_device(bob, token, None).await.unwrap());
+
+    let taken = mfa.rename_otp_device(ada, phone, " TOKEN ").await;
+    assert_eq!(taken.unwrap_err().status_code(), 409);
+    assert!(mfa.rename_otp_device(ada, phone, "Phone").await.unwrap());
+    assert!(mfa.move_otp_device(ada, token, None).await.unwrap());
+    assert!(!mfa
+        .move_otp_device(ada, token, Some(Uuid::now_v7()))
+        .await
+        .unwrap());
+    let devices = mfa.otp_devices(ada).await.unwrap();
+    let names: Vec<_> = devices.iter().map(|one| one.label.as_str()).collect();
+    assert_eq!(names, ["Token", "Phone"]);
+    assert!(verify(7, of(OtpChoice::First)).await);
+
+    // The backup codes stay until the last one goes.
+    mfa.generate_backup_codes(ada, 2).await.unwrap();
+    assert!(mfa.remove_otp_device(ada, token).await.unwrap());
+    assert!(!mfa.remove_otp_device(ada, token).await.unwrap());
+    assert!(mfa.is_totp_enabled(ada).await.unwrap());
+    assert_eq!(mfa.count_unused_backup_codes(ada).await.unwrap(), 2);
+    assert!(mfa.remove_otp_device(ada, phone).await.unwrap());
+    assert!(!mfa.is_totp_enabled(ada).await.unwrap());
+    assert_eq!(mfa.count_unused_backup_codes(ada).await.unwrap(), 0);
+}
+
+pub async fn a_code_sent_many_times_at_once_counts_once(stores: &Stores) {
+    let (ada, org_id) = user_in_org(stores, "at-once@acme.test").await;
+    let parameters = OtpParameters {
+        kind: OtpKind::Hotp,
+        ..OtpParameters::default()
+    };
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let own = [ImportedOtp {
+        parameters,
+        ..ImportedOtp::of_secret(secret)
+    }];
+    let imported = stores.mfa.import_second_factor(org_id, ada, &own, &[]);
+    assert!(imported.await.unwrap());
+    for counter in 0..3 {
+        let code = code(parameters, secret, counter);
+        let check = OtpCheck::default();
+        let all = (0..4).map(|_| stores.mfa.verify_totp_code(ada, &code, &check));
+        let accepted = futures_util::future::join_all(all).await;
+        let accepted = accepted.into_iter().filter(|one| *one.as_ref().unwrap());
+        assert_eq!(accepted.count(), 1, "{counter}");
+    }
+}
+
+/// Two that began when there was no device do not both become one: whoever
+/// has only the password would add theirs beside the user's.
+pub async fn a_removed_or_added_device_ends_the_enrollment_in_progress(stores: &Stores) {
+    let (ada, org_id) = user_in_org(stores, "in-progress@acme.test").await;
+    let mfa = &stores.mfa;
+    let first = mfa
+        .enroll_totp(org_id, ada, NewOtp::default())
+        .await
+        .unwrap();
+    let code = generate_current_totp_code(&first.secret_base32, Utc::now()).unwrap();
+    let both = futures_util::future::join_all([
+        mfa.confirm_totp_enrollment(ada, &code, "a"),
+        mfa.confirm_totp_enrollment(ada, &code, "b"),
+    ])
+    .await;
+    assert_eq!(both.iter().filter(|one| one.is_ok()).count(), 1, "{both:?}");
+    assert!(both
+        .iter()
+        .flat_map(|one| one.as_ref().err())
+        .all(Error::is_not_found));
+    let device = mfa.otp_devices(ada).await.unwrap()[0].id;
+
+    let new = NewOtp {
+        additional: true,
+        ..NewOtp::default()
+    };
+    let second = mfa.enroll_totp(org_id, ada, new).await.unwrap();
+    assert!(mfa.remove_otp_device(ada, device).await.unwrap());
+    let code = generate_current_totp_code(&second.secret_base32, Utc::now()).unwrap();
+    let late = mfa.confirm_totp_enrollment(ada, &code, "b").await;
+    assert!(late.unwrap_err().is_not_found());
 }

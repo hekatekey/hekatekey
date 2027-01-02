@@ -966,10 +966,12 @@ pub async fn totp_confirm_with_correct_code_activates(stores: &Stores) {
     assert!(!mfa_store.is_totp_enabled(user.user_id).await.unwrap());
 
     let enrollment = mfa_store
-        .enroll_totp(org.org_id, user.user_id)
+        .enroll_totp(org.org_id, user.user_id, Default::default())
         .await
         .unwrap();
-    assert!(enrollment.otpauth_url.starts_with("otpauth://totp/"));
+    assert!(enrollment
+        .otpauth_url("Acme", "ada")
+        .starts_with("otpauth://totp/"));
 
     // Enrolled but NOT yet confirmed: still not "enabled".
     assert!(!mfa_store.is_totp_enabled(user.user_id).await.unwrap());
@@ -978,7 +980,7 @@ pub async fn totp_confirm_with_correct_code_activates(stores: &Stores) {
     let code = generate_current_totp_code(&enrollment.secret_base32, now).unwrap();
 
     mfa_store
-        .confirm_totp_enrollment(user.user_id, &code)
+        .confirm_totp_enrollment(user.user_id, &code, "")
         .await
         .unwrap();
 
@@ -1003,12 +1005,12 @@ pub async fn totp_confirm_with_wrong_code_is_rejected_and_does_not_activate(stor
         .unwrap();
 
     mfa_store
-        .enroll_totp(org.org_id, user.user_id)
+        .enroll_totp(org.org_id, user.user_id, Default::default())
         .await
         .unwrap();
 
     let result = mfa_store
-        .confirm_totp_enrollment(user.user_id, "000000")
+        .confirm_totp_enrollment(user.user_id, "000000", "")
         .await;
     assert!(result.is_err(), "a wrong confirming code must be rejected");
 
@@ -1037,13 +1039,13 @@ pub async fn totp_verify_accepts_current_code_and_rejects_replay(stores: &Stores
         .unwrap();
 
     let enrollment = mfa_store
-        .enroll_totp(org.org_id, user.user_id)
+        .enroll_totp(org.org_id, user.user_id, Default::default())
         .await
         .unwrap();
     let now = Utc::now();
     let confirm_code = generate_current_totp_code(&enrollment.secret_base32, now).unwrap();
     mfa_store
-        .confirm_totp_enrollment(user.user_id, &confirm_code)
+        .confirm_totp_enrollment(user.user_id, &confirm_code, "")
         .await
         .unwrap();
 
@@ -1051,7 +1053,7 @@ pub async fn totp_verify_accepts_current_code_and_rejects_replay(stores: &Stores
     // generated for, deliberately — this is exactly the replay scenario:
     // the SAME code confirm already consumed must not also verify).
     let replayed = mfa_store
-        .verify_totp_code(user.user_id, &confirm_code)
+        .verify_totp_code(user.user_id, &confirm_code, &Default::default())
         .await
         .unwrap();
     assert!(
@@ -1061,7 +1063,7 @@ pub async fn totp_verify_accepts_current_code_and_rejects_replay(stores: &Stores
 
     // A wrong code never verifies either.
     assert!(!mfa_store
-        .verify_totp_code(user.user_id, "000000")
+        .verify_totp_code(user.user_id, "000000", &Default::default())
         .await
         .unwrap());
 
@@ -1077,14 +1079,14 @@ pub async fn totp_verify_accepts_current_code_and_rejects_replay(stores: &Stores
     // `now` still falls inside the window `verify_totp_code` checks a few
     // milliseconds after `now` was captured.)
     let first_check = mfa_store
-        .verify_totp_code(user.user_id, &next_code)
+        .verify_totp_code(user.user_id, &next_code, &Default::default())
         .await
         .unwrap();
     assert!(first_check, "a genuinely new code must verify");
 
     // Replaying that SAME new code again must now fail too.
     let second_check = mfa_store
-        .verify_totp_code(user.user_id, &next_code)
+        .verify_totp_code(user.user_id, &next_code, &Default::default())
         .await
         .unwrap();
     assert!(!second_check, "reusing the same accepted code must fail");
@@ -1108,7 +1110,7 @@ pub async fn totp_verify_refuses_codes_not_newer_than_the_last_accepted(stores: 
         .await
         .unwrap();
     let enrollment = mfa_store
-        .enroll_totp(org.org_id, user.user_id)
+        .enroll_totp(org.org_id, user.user_id, Default::default())
         .await
         .unwrap();
     let now = Utc::now();
@@ -1117,31 +1119,31 @@ pub async fn totp_verify_refuses_codes_not_newer_than_the_last_accepted(stores: 
     let current = generate_current_totp_code(secret, now).unwrap();
     let next = generate_current_totp_code(secret, now + Duration::seconds(30)).unwrap();
     mfa_store
-        .confirm_totp_enrollment(user.user_id, &current)
+        .confirm_totp_enrollment(user.user_id, &current, "")
         .await
         .unwrap();
 
     assert!(
         !mfa_store
-            .verify_totp_code(user.user_id, &previous)
+            .verify_totp_code(user.user_id, &previous, &Default::default())
             .await
             .unwrap(),
         "a code older than the last accepted one must not verify"
     );
     assert!(mfa_store
-        .verify_totp_code(user.user_id, &next)
+        .verify_totp_code(user.user_id, &next, &Default::default())
         .await
         .unwrap());
     assert!(
         !mfa_store
-            .verify_totp_code(user.user_id, &current)
+            .verify_totp_code(user.user_id, &current, &Default::default())
             .await
             .unwrap(),
         "the confirming code must not verify after a newer one"
     );
     assert!(
         !mfa_store
-            .verify_totp_code(user.user_id, &next)
+            .verify_totp_code(user.user_id, &next, &Default::default())
             .await
             .unwrap(),
         "a used code must never verify again"
@@ -1172,12 +1174,12 @@ pub async fn totp_backup_code_is_single_use(stores: &Stores) {
     );
 
     let enrollment = mfa_store
-        .enroll_totp(org.org_id, user.user_id)
+        .enroll_totp(org.org_id, user.user_id, Default::default())
         .await
         .unwrap();
     let confirm_code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
     mfa_store
-        .confirm_totp_enrollment(user.user_id, &confirm_code)
+        .confirm_totp_enrollment(user.user_id, &confirm_code, "")
         .await
         .unwrap();
 
@@ -1251,12 +1253,12 @@ pub async fn totp_disable_deactivates_mfa_and_backup_codes(stores: &Stores) {
         .unwrap();
 
     let enrollment = mfa_store
-        .enroll_totp(org.org_id, user.user_id)
+        .enroll_totp(org.org_id, user.user_id, Default::default())
         .await
         .unwrap();
     let confirm_code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
     mfa_store
-        .confirm_totp_enrollment(user.user_id, &confirm_code)
+        .confirm_totp_enrollment(user.user_id, &confirm_code, "")
         .await
         .unwrap();
     assert!(mfa_store.is_totp_enabled(user.user_id).await.unwrap());
@@ -1275,7 +1277,7 @@ pub async fn totp_disable_deactivates_mfa_and_backup_codes(stores: &Stores) {
     let now = Utc::now();
     let would_be_valid_code = generate_current_totp_code(&enrollment.secret_base32, now).unwrap();
     assert!(!mfa_store
-        .verify_totp_code(user.user_id, &would_be_valid_code)
+        .verify_totp_code(user.user_id, &would_be_valid_code, &Default::default())
         .await
         .unwrap());
 
@@ -1312,11 +1314,15 @@ pub async fn deleting_an_organization_preserves_second_factors_of_active_account
         // Started in one organization and again in another: the last counts.
         let mut secret = String::new();
         for org in [&org, &other, enrolled_in] {
-            let enrollment = stores.mfa.enroll_totp(org.org_id, id).await.unwrap();
+            let enrollment = stores
+                .mfa
+                .enroll_totp(org.org_id, id, Default::default())
+                .await
+                .unwrap();
             secret = enrollment.secret_base32.clone();
         }
         let code = generate_current_totp_code(&secret, Utc::now()).unwrap();
-        let confirm = stores.mfa.confirm_totp_enrollment(id, &code);
+        let confirm = stores.mfa.confirm_totp_enrollment(id, &code, "");
         confirm.await.unwrap();
         let codes = stores.mfa.generate_backup_codes(id, 2).await.unwrap();
         users.push((id, codes[0].clone()));
@@ -1335,11 +1341,15 @@ pub async fn deleting_an_organization_preserves_second_factors_of_active_account
         .add_member(org.org_id, solo, Role::Member, MemberStatus::Active)
         .await
         .unwrap();
-    let solo_enrollment = stores.mfa.enroll_totp(org.org_id, solo).await.unwrap();
+    let solo_enrollment = stores
+        .mfa
+        .enroll_totp(org.org_id, solo, Default::default())
+        .await
+        .unwrap();
     let solo_code = generate_current_totp_code(&solo_enrollment.secret_base32, Utc::now()).unwrap();
     stores
         .mfa
-        .confirm_totp_enrollment(solo, &solo_code)
+        .confirm_totp_enrollment(solo, &solo_code, "")
         .await
         .unwrap();
 
@@ -1349,7 +1359,11 @@ pub async fn deleting_an_organization_preserves_second_factors_of_active_account
     assert!(stores.mfa.is_totp_enabled(*ada).await.unwrap());
     assert_eq!(stores.mfa.count_unused_backup_codes(*ada).await.unwrap(), 2);
     assert!(stores.mfa.consume_backup_code(*ada, code).await.unwrap());
-    assert!(stores.mfa.enroll_totp(other.org_id, *ada).await.is_err());
+    assert!(stores
+        .mfa
+        .enroll_totp(other.org_id, *ada, Default::default())
+        .await
+        .is_err());
 
     let (bob, code) = &users[1];
     assert!(stores.mfa.is_totp_enabled(*bob).await.unwrap());

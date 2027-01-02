@@ -104,7 +104,6 @@ async fn realms_groups_origins_and_credential_dates_round_trip() {
         dates.password.as_ref().map(|(hash, _)| hash.as_str()),
         Some("hash")
     );
-    assert_eq!(dates.totp_confirmed_at, None);
     assert_eq!(
         store
             .credential_dates(Uuid::now_v7())

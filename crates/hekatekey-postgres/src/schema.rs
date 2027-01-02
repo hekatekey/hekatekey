@@ -1203,6 +1203,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "What the first step of a sign-in waiting for its second was",
         sql: crate::mfa_challenge_store::FIRST_FACTOR_MIGRATION,
     },
+    Migration {
+        version: "0043_otp_devices",
+        description: "Several authenticator apps per user, each with its own parameters",
+        sql: crate::mfa_store::OTP_DEVICES_MIGRATION,
+    },
 ];
 
 const VERIFIED_PHONE_UNIQUE_VERSION: &str = "0040_verified_phone_unique";

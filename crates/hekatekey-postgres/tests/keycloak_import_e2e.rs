@@ -306,7 +306,7 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     let totp_confirmed = count(
         &pool,
         "SELECT count(*) FROM hekatekey_mfa m JOIN hekatekey_users u USING (user_id) \
-         WHERE u.email = 'dave@acme.example.test' AND m.confirmed_at IS NOT NULL",
+         WHERE u.email = 'dave@acme.example.test' AND otp @? '$.devices[0]'",
     )
     .await;
     assert_eq!(totp_confirmed, 1);
@@ -758,10 +758,12 @@ async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
     let plan = plan(options());
     let policy = administrator_policy();
     let stored = || async {
-        sqlx::query_as::<_, (Uuid, String)>("SELECT user_id, secret_base32 FROM hekatekey_mfa")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT user_id, otp #>> '{devices,0,secret}' FROM hekatekey_mfa",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
     };
     let without = ImportRun::new(TotpSeeds::AsTheyCame);
     import(&pool, &plan, &policy, &without).await.unwrap();
@@ -781,7 +783,8 @@ async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
     sqlx::raw_sql(
         // Its account goes too: only a new one gets a second factor.
         "DELETE FROM hekatekey_organizations; DELETE FROM hekatekey_users; \
-         ALTER TABLE hekatekey_mfa ADD CHECK (starts_with(secret_base32, 'v1.'))",
+         ALTER TABLE hekatekey_mfa \
+             ADD CHECK (starts_with(otp #>> '{devices,0,secret}', 'v1.'))",
     )
     .execute(&pool)
     .await

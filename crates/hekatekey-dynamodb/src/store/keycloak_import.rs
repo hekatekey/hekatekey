@@ -23,7 +23,7 @@ use hekatekey_identity::keycloak_import::{
 };
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_representation::scope as scope_repr;
-use hekatekey_identity::keycloak_second_factors::{mfa_to_store, MfaToStore, PasskeysImported};
+use hekatekey_identity::keycloak_second_factors::PasskeysImported;
 use hekatekey_identity::keycloak_storage::{
     ClientScopeRow, KeycloakRole, MapperContainer, RoleHolder, DEFAULT_GROUPS_DOC_FIELD,
     ORGANIZATIONS_DOC_FIELD,
@@ -33,6 +33,7 @@ use hekatekey_identity::oauth_client::{
     TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::otp::OtpAccount;
 use hekatekey_identity::protocol_mapper::OPENID_CONNECT;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules::MemberStanding;
@@ -109,13 +110,9 @@ fn scim_err(err: ScimStoreError) -> Error {
     }
 }
 
-/// What `user` has in the export besides a password and passkeys.
-fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
-    let totp = user
-        .totp_secret_base32
-        .as_ref()
-        .map(|secret| secret.as_str());
-    mfa_to_store(totp, !user.recovery_code_hashes.is_empty())
+/// Whether `user` has something besides the password in the export.
+fn has_second_factor(user: &PlannedUser) -> bool {
+    !(user.otp.is_empty() && user.recovery_code_hashes.is_empty() && user.passkeys.is_empty())
 }
 
 fn uses_client_credentials(client: &PlannedClient) -> bool {
@@ -607,20 +604,22 @@ impl DynamoKeycloakImporter {
     ) -> Result<(), Error> {
         let subject = format!("user:{}", user.username);
         let hashes = &user.recovery_code_hashes;
-        match (second_factor_of(user)?, seeds) {
-            (None, _) => {}
-            (Some(own), TotpSeeds::Sealed(keeper)) => {
-                let secret = (keeper.seal(user_id, &own.secret_base32)?, own.confirmed);
+        let some = !user.otp.is_empty() || !hashes.is_empty();
+        match seeds {
+            _ if !some => {}
+            TotpSeeds::Sealed(keeper) => {
+                let seal = |secret: &str| keeper.seal(user_id, secret);
+                let own = OtpAccount::of_import(&user.otp, Utc::now(), &seal)?;
                 let ids = (org_id, user_id);
-                let imported = mfa::insert_imported(&self.table, ids, secret, hashes).await?;
+                let imported = mfa::insert_imported(&self.table, ids, &own, hashes).await?;
                 if imported {
                     undo.created_mfa.push(user_id);
                 }
-                summary.totp_imported += usize::from(imported && own.confirmed);
+                summary.totp_imported += usize::from(imported) * user.otp.len();
                 summary.recovery_codes_imported += usize::from(imported && !hashes.is_empty());
             }
             // This store never has a seed that is not sealed.
-            (Some(_), TotpSeeds::AsTheyCame) => summary.findings.push(Finding {
+            TotpSeeds::AsTheyCame => summary.findings.push(Finding {
                 severity: Severity::Skipped,
                 subject: subject.clone(),
                 message: "TOTP and recovery codes not imported: there is no key to seal them"
@@ -818,8 +817,8 @@ impl KeycloakImporter for DynamoKeycloakImporter {
 
         if let (false, TotpSeeds::Sealed(keeper)) = (run.dry_run, &run.totp_seeds) {
             for user in &plan.users {
-                if let Some(own) = second_factor_of(user)? {
-                    keeper.seal(Uuid::nil(), &own.secret_base32)?;
+                for device in &user.otp {
+                    keeper.seal(Uuid::nil(), &device.secret_base32)?;
                 }
             }
         }
@@ -1076,7 +1075,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 }
                 match orgs.get_user_by_email(&lower).await {
                     Ok(existing) if !replaced_users.contains(&existing.user_id) => {
-                        let second = second_factor_of(user)?.is_some() || !user.passkeys.is_empty();
+                        let second = has_second_factor(user);
                         let allow_existing_account =
                             user.password_hash.as_ref().filter(|_| second).is_none();
                         if !allow_existing_account {
@@ -1893,7 +1892,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     }
                     doc.insert("name".into(), Value::Object(name));
                 }
-                let second = second_factor_of(user)?.is_some() || !user.passkeys.is_empty();
+                let second = has_second_factor(user);
                 let held_back = user.password_hash.as_ref().filter(|_| second);
                 let write = UserWrite {
                     user_name: user.username.clone(),

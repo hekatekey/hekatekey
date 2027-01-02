@@ -39,7 +39,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
+use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::Role;
@@ -56,7 +56,7 @@ use crate::auth::federated::{
     is_impersonated, is_impersonated_session, is_restricted, is_restricted_session,
 };
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::mfa_routes::{confirm_enrollment, Confirmed};
+use crate::auth::mfa_routes::{self, confirm_enrollment, Confirmed};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::required_actions;
 use crate::auth::HekatekeyState;
@@ -565,11 +565,19 @@ async fn totp_page(
     client_ctx: &ClientContext,
     at: At,
 ) -> Response {
-    match state.hardening.mfa.is_totp_enabled(at.user_id).await {
+    let another = match state.hardening.mfa.is_totp_enabled(at.user_id).await {
         Ok(true) if at.is_demanded() => return done(state, headers, client_ctx, at).await,
-        Ok(true) => return finish(state, headers, client_ctx, at, "error").await,
-        Ok(false) => {}
+        Ok(enabled) => enabled,
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
+    };
+    if another {
+        // Beside a device there is, one is only added by who proved a second
+        // factor: a password alone would give itself one.
+        match proved_second_factor(state, &at).await {
+            Ok(true) => {}
+            Ok(false) => return finish(state, headers, client_ctx, at, "error").await,
+            Err(e) => return e.into_response(),
+        }
     }
     // Never overwrite a pending enrollment for a sign-in that has ended.
     match evidence_of(state, &at.interaction, at.user_id, at.org_id, at.session_id).await {
@@ -579,9 +587,12 @@ async fn totp_page(
         }
         Err(e) => return e.into_response(),
     }
-    let enrollment = match state.hardening.mfa.enroll_totp(at.org_id, at.user_id).await {
-        Ok(enrollment) => enrollment,
-        Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
+    let account = (at.user_id, at.org_id);
+    let started = match mfa_routes::start_enrollment(state, account, another).await {
+        Ok(Some(started)) => started,
+        // As many as there may be, or one was added meanwhile.
+        Ok(None) => return finish(state, headers, client_ctx, at, "error").await,
+        Err(e) => return e.into_response(),
     };
     // The secret is for the sign-in that began it: none is shown to one that
     // has ended by now.
@@ -592,24 +603,31 @@ async fn totp_page(
         }
         Err(e) => return e.into_response(),
     }
-    let label = match account_label(state, at.org_id, at.user_id).await {
-        Ok((_, label)) => label,
-        Err(e) => return e.into_response(),
-    };
-    let issuer = match state.global_settings().await {
-        Ok(settings) => settings.hardening.totp_issuer.clone(),
-        Err(e) => return e.into_response(),
-    };
-    let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &label).unwrap_or_default();
-    let qr = super::qr::encode_svg(&url);
+    let qr = super::qr::encode_svg(&started.otpauth_url);
     let totp = json!({
         "totp": {
-            "secret": enrollment.secret_base32,
-            "url": url,
+            "secret": started.enrollment.secret_base32,
+            "url": started.otpauth_url,
             "qr": qr,
+            "another": another,
+            "parameters": started.parameters(),
         }
     });
     render(state, headers, at, totp).await
+}
+
+/// Whether the sign-in this runs in proved a second factor.
+async fn proved_second_factor(state: &HekatekeyState, at: &At) -> Result<bool, ApiError> {
+    if let Some(done) = &at.interaction.state.authenticated {
+        return Ok(mfa_routes::may_add_another(&done.amr));
+    }
+    let Some(session_id) = at.session_id else {
+        return Ok(false);
+    };
+    let session = state.provider.oidc.session_authentication(session_id).await;
+    let session =
+        session.map_err(|e| crate::internal_error("reading the session's authentication", e))?;
+    Ok(session.is_some_and(|session| mfa_routes::may_add_another(&session.amr)))
 }
 
 /// The account, and what an authenticator calls it.
@@ -827,7 +845,7 @@ pub async fn action_submit(
                     &mut at.interaction,
                     (user_id, org_id),
                     at.session_id,
-                    &field("totp"),
+                    (&field("totp"), &field("userLabel")),
                 )
                 .await
             }
@@ -960,7 +978,7 @@ async fn configure_totp(
     interaction: &mut Interaction,
     (user_id, org_id): (Uuid, Uuid),
     session_id: Option<Uuid>,
-    typed: &str,
+    (typed, label): (&str, &str),
 ) -> Result<Done, ApiError> {
     let SecondFactorCode::Totp(code) = &SecondFactorCode::classify(typed) else {
         return Ok(Done::Again("action.error.totp"));
@@ -973,12 +991,16 @@ async fn configure_totp(
         state,
         client_ctx,
         account,
-        code,
+        (code, label),
         evidence.proof(),
     ))
     .await?
     {
-        Confirmed::Done => {}
+        Confirmed::First => mfa_routes::enrolled(state, client_ctx, account, Some(0)).await,
+        Confirmed::Another => mfa_routes::enrolled(state, client_ctx, account, None).await,
+        Confirmed::LabelMissing | Confirmed::LabelTaken => {
+            return Ok(Done::Again("action.error.totp_label"))
+        }
         Confirmed::Wrong => return Ok(Done::Again("action.error.totp")),
         Confirmed::NotStarted => {
             if evidence_of(state, interaction, user_id, org_id, session_id)
@@ -992,7 +1014,6 @@ async fn configure_totp(
         Confirmed::SignInEnded => return Ok(Done::Ended),
         Confirmed::TooManyTries => return Ok(Done::Again("login.error.rate_limited")),
     }
-    crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
     second_factor_added(state, client_ctx, interaction, user_id, org_id, session_id).await
 }
 

@@ -25,6 +25,7 @@ use hekatekey_identity::lockout::FailedFactor;
 use hekatekey_identity::mailer::public_link;
 use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::org_store::usable_email;
+use hekatekey_identity::otp::OtpChoice;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
@@ -1503,11 +1504,18 @@ pub async fn confirm_link_submit(
             .await;
         } else if accepts_code {
             let code = field("code").trim();
-            let verified_mfa =
-                match mfa_routes::check_second_factor(&state, existing_user_id, code).await {
-                    Ok(method) => method,
-                    Err(e) => return e.into_response(),
-                };
+            let account = (existing_user_id, Some(pending.org_id));
+            let verified_mfa = match mfa_routes::check_second_factor(
+                &state,
+                account,
+                OtpChoice::Any,
+                code,
+            )
+            .await
+            {
+                Ok(method) => method,
+                Err(e) => return e.into_response(),
+            };
             let Some(method) = verified_mfa else {
                 login_hardening::record_credential_failure(
                     &state,

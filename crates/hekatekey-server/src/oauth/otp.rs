@@ -19,6 +19,7 @@ use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, FirstFactor,
 };
 use hekatekey_identity::oidc::{amr_for, amr_for_otp, amr_for_otp_with_second_factor};
+use hekatekey_identity::otp::OtpChoice;
 use hekatekey_identity::otp_channel::{
     normalize_e164, redact_phone, OtpChallenge, OtpChannel, OtpDelivery, OtpPurpose,
     OtpVerifyOutcome, DEFAULT_OTP_TTL_SECS,
@@ -898,13 +899,15 @@ pub(crate) async fn send_mfa_otp(
     Ok(OtpSendOutcome::Sent { channel, redacted })
 }
 
-/// Complete `Step::SecondFactor` using a TOTP/backup code or a pending
+/// Complete `Step::SecondFactor` using a code of the authenticator app
+/// `device`, a backup code or a pending
 /// multi-channel OTP challenge (`email`, `sms`, `whatsapp`, `telegram`).
 pub(crate) async fn verify_second_factor(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     interaction: &mut Interaction,
     code: &str,
+    device: OtpChoice,
     explicit_channel: Option<OtpChannel>,
 ) -> Result<Outcome, ApiError> {
     if login_hardening::enforce_rate_limit(state, "mfa", client_ctx)
@@ -991,9 +994,10 @@ pub(crate) async fn verify_second_factor(
         //    any pending OTP challenge; if that does not match, verify against
         //    an active eligible SecondFactor OTP challenge (only when neither
         //    TOTP nor WebAuthn is enrolled).
-        if let Some(method) =
-            crate::auth::mfa_routes::check_second_factor(state, pending.user_id, code).await?
-        {
+        let organization = interaction.state.organization_id.or(pending.federated_org);
+        let account = (pending.user_id, organization);
+        let method = crate::auth::mfa_routes::check_second_factor(state, account, device, code);
+        if let Some(method) = method.await? {
             verified_method = Some(method.to_string());
         } else if let Some(mut otp) = interaction.state.otp_challenge.clone().filter(|c| {
             c.purpose == OtpPurpose::SecondFactor

@@ -19,6 +19,7 @@ use hekatekey_identity::keycloak_storage::KeycloakStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::otp::OtpAccount;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
 use hekatekey_mongodb::bson::{doc, Document};
@@ -234,17 +235,16 @@ async fn keycloak_import_acme_fixture_sign_in_idempotent_rerun_and_totp_sealing(
         .await
         .unwrap()
         .unwrap();
-    assert!(mfa_doc
-        .get_str("secret_base32")
-        .unwrap()
-        .starts_with(SEALED_PREFIX));
+    assert!(mfa_doc.get_str("otp").unwrap().contains(SEALED_PREFIX));
+    assert!(!mfa_doc.get_str("otp").unwrap().contains(TEST_TOTP_SEED));
 
     // Also test MongoMfaStore::seal_stored_seeds on an unsealed seed.
+    let plain = OtpAccount::of_one(TEST_TOTP_SEED, 0, chrono::Utc::now());
     test.db
         .collection::<Document>("mfa")
         .update_one(
             doc! { "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*dave.user_id.as_bytes()) },
-            doc! { "$set": { "secret_base32": TEST_TOTP_SEED } },
+            doc! { "$set": { "otp": plain.to_json().unwrap() } },
         )
         .await
         .unwrap();

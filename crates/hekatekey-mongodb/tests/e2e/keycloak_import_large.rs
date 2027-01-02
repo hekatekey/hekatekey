@@ -22,6 +22,7 @@ use hekatekey_identity::oauth_client::{
     ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
 };
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::otp::ImportedOtp;
 use hekatekey_identity::refresh::{hash_refresh_token, NewRefreshFamily, RefreshTokenStore};
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionStore};
@@ -426,7 +427,7 @@ async fn an_imported_totp_user_signs_in_with_a_code() {
     let wanted = realm("codes", 0..1);
     let id = Uuid::parse_str(wanted["users"][0]["id"].as_str().unwrap()).unwrap();
     let mut plan = plan_of(&wanted);
-    plan.users[0].totp_secret_base32 = Some(TEST_TOTP_SEED.to_string().into());
+    plan.users[0].otp = vec![ImportedOtp::of_secret(TEST_TOTP_SEED)];
     let keeper = Arc::new(TotpSeedKeeper::default());
     keeper.install_key(&[0x42; 32]);
     let sealed = ImportRun::new(TotpSeeds::Sealed(keeper));
@@ -435,15 +436,16 @@ async fn an_imported_totp_user_signs_in_with_a_code() {
     let mfa = MongoMfaStore::new(test.db.clone());
     mfa.install_seed_key(&[0x42; 32]);
     let code = generate_current_totp_code(TEST_TOTP_SEED, Utc::now()).unwrap();
-    assert!(mfa.verify_totp_code(id, &code).await.unwrap());
-    assert!(!mfa.verify_totp_code(id, &code).await.unwrap(), "only once");
-
-    // As an earlier version stored it.
-    let unset = doc! { "$set": { "last_accepted_counter": null } };
-    let stored = test.db.collection::<Document>("mfa");
-    stored.update_one(doc! {}, unset).await.unwrap();
-    assert!(mfa.verify_totp_code(id, &code).await.unwrap());
-    assert!(!mfa.verify_totp_code(id, &code).await.unwrap(), "only once");
+    assert!(mfa
+        .verify_totp_code(id, &code, &Default::default())
+        .await
+        .unwrap());
+    assert!(
+        !mfa.verify_totp_code(id, &code, &Default::default())
+            .await
+            .unwrap(),
+        "only once"
+    );
     test.drop().await;
 }
 

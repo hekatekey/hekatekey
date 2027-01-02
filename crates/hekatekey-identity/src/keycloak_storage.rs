@@ -906,8 +906,6 @@ pub struct KeycloakRealm {
 pub struct CredentialDates {
     /// The password's hash and when it was last set.
     pub password: Option<(String, DateTime<Utc>)>,
-    /// When the authenticator app was confirmed.
-    pub totp_confirmed_at: Option<DateTime<Utc>>,
 }
 
 /// The mail server of a realm.

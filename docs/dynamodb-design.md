@@ -96,7 +96,7 @@ as not found.
 | Invitation (+ pointer by token hash, + `ORG#` pointer) | `INVITE#<id>` | `META` |
 | User profile and disabled flag | `USER#<user>` | `META` |
 | Password hash | `USER#<user>` | `CREDENTIAL` |
-| TOTP enrollment (+ pointer in the `ORG#` it was made in) / unused backup codes | `USER#<user>` | `MFA` / `MFACODES` |
+| Authenticator apps, as one value so that a change of any is a compare-and-set (+ pointer in the `ORG#` it was made in) / unused backup codes | `USER#<user>` | `MFA` / `MFACODES` |
 | Lockout | `USER#<user>` | `LOCKOUT` |
 | Platform admin | `USER#<user>` | `PLATFORM` |
 | Organizations of a user | `USER#<user>` | `ORG#<org>` |

@@ -26,13 +26,10 @@
 //! - [`group`] — the [`group::GroupStore`] trait for hierarchical
 //!   sub-groups within an organization (membership and hierarchy only, no
 //!   group-scoped role mappings — see that module's doc comment for why).
-//! - [`mfa`] — TOTP-based multi-factor authentication (RFC 6238):
-//!   [`mfa::MfaStore`] (enroll/confirm/verify/disable, plus single-use
-//!   backup codes), built thinly on top of the `totp-rs` crate for the
-//!   actual RFC 6238 math. **Read this module's doc comment before
-//!   touching it** — the secret is stored retrievable (not hashed, unlike
-//!   [`credential`]/[`client`]) and replay prevention within a code's skew
-//!   window is load-bearing, not incidental.
+//! - [`mfa`] — second factors other than passkeys: [`mfa::MfaStore`]
+//!   (authenticator apps and single-use backup codes). [`otp`] is what it
+//!   keeps of the apps: HOTP and TOTP with Keycloak's parameters, the devices
+//!   of an account and the rules on replays.
 //! - [`credential`] — first-party password authentication:
 //!   [`credential::CredentialStore`] (password-hash storage, its own table,
 //!   never `User`'s), [`credential::hash_password`]/
@@ -183,7 +180,9 @@ pub mod mtls;
 pub mod oauth_client;
 pub mod oidc;
 pub mod org_store;
+pub mod otp;
 pub mod otp_channel;
+pub mod otp_policy;
 pub mod par;
 pub mod parameterized_scope;
 pub mod password_policy;

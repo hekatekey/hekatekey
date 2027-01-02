@@ -828,16 +828,7 @@ impl KeycloakStore for PgKeycloakStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        let totp: Option<(Option<DateTime<Utc>>,)> =
-            sqlx::query_as("SELECT confirmed_at FROM hekatekey_mfa WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
-        Ok(CredentialDates {
-            password,
-            totp_confirmed_at: totp.and_then(|(at,)| at),
-        })
+        Ok(CredentialDates { password })
     }
 
     async fn rename_group(&self, org_id: Uuid, group_id: Uuid, name: &str) -> Result<(), Error> {

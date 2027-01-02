@@ -459,6 +459,18 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             delete(credentials::delete),
         )
         .only(
+            &format!("{r}/users/{{id}}/credentials/{{credential}}/userLabel"),
+            put(credentials::set_label),
+        )
+        .only(
+            &format!("{r}/users/{{id}}/credentials/{{credential}}/moveToFirst"),
+            post(credentials::move_to_first),
+        )
+        .only(
+            &format!("{r}/users/{{id}}/credentials/{{credential}}/moveAfter/{{previous}}"),
+            post(credentials::move_after),
+        )
+        .only(
             &format!("{r}/users/{{id}}/configured-user-storage-credential-types"),
             get(credentials::storage_credential_types),
         )

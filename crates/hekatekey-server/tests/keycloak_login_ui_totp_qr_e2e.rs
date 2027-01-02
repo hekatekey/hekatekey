@@ -81,6 +81,14 @@ async fn totp_qr_code_svg_renders_in_configure_totp_and_account_console() {
         .expect("QR path d attribute");
     assert!(qr_d.starts_with('M') && qr_d.len() > 40, "{qr_d}");
     let secret = totp_page.text("#totp-secret").unwrap();
+    for (shown, value) in [
+        ("#totp-type", "TOTP"),
+        ("#totp-algorithm", "SHA1"),
+        ("#totp-digits", "6"),
+        ("#totp-period", "30"),
+    ] {
+        assert_eq!(totp_page.text(shown).as_deref(), Some(value), "{shown}");
+    }
     let otpauth = totp_page.attr("#totp-url", "href").unwrap();
     assert!(otpauth.starts_with("otpauth://totp/"), "{otpauth}");
     let csp = totp_page.headers["content-security-policy"]

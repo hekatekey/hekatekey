@@ -1,9 +1,11 @@
 //! `/admin/realms/{realm}/users/{id}/credentials[/{credentialId}]`: a
-//! member's password, TOTP, passkeys and recovery codes as Keycloak
-//! `CredentialRepresentation`s (`UserResource.java:960-1040`). Secrets never
-//! leave the server: like Keycloak, only the credential's metadata is listed.
+//! member's password, authenticator apps, passkeys and recovery codes as
+//! Keycloak `CredentialRepresentation`s (`UserResource.java:960-1120`).
+//! Secrets never leave the server: like Keycloak, only the credential's
+//! metadata is listed. Only authenticator apps have an order, which says the
+//! one asked first, and a name this API changes.
 //!
-//! A passkey has an id of its own. That of another credential is derived from
+//! A passkey and an authenticator app have ids of their own. That of another credential is derived from
 //! the account and the credential type, so it stays the same until the
 //! credential is removed. A passkey is `webauthn-passwordless` when it signs in
 //! without a password, as every one registered here does. Removing one
@@ -11,6 +13,7 @@
 //! the organization that created the account (or a platform operator)
 //! may.
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -22,6 +25,7 @@ use hekatekey_identity::keycloak_representation::user::SecondFactors;
 use hekatekey_identity::keycloak_second_factors::{
     RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
 };
+use hekatekey_identity::otp::{OtpDevice, OtpKind};
 use hekatekey_identity::webauthn::WebAuthnCredential;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -65,7 +69,7 @@ fn algorithm(hash: &str) -> (&str, i64) {
 
 struct Stored {
     password: Option<(String, DateTime<Utc>)>,
-    otp: Option<DateTime<Utc>>,
+    otp: Vec<OtpDevice>,
     passkeys: Vec<WebAuthnCredential>,
     recovery_codes: u32,
 }
@@ -76,6 +80,12 @@ async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
         .credential_dates(user_id)
         .await
         .map_err(db("reading a user's credentials"))?;
+    let otp = state
+        .hardening
+        .mfa
+        .otp_devices(user_id)
+        .await
+        .map_err(db("reading a user's authenticator apps"))?;
     let passkeys = state
         .storage
         .webauthn
@@ -90,7 +100,7 @@ async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
         .map_err(db("counting a user's recovery codes"))?;
     Ok(Stored {
         password: dates.password,
-        otp: dates.totp_confirmed_at,
+        otp,
         passkeys,
         recovery_codes,
     })
@@ -108,24 +118,30 @@ fn representations(user_id: Uuid, stored: &Stored, warning_threshold: Option<u32
                 "hashIterations": iterations,
                 "algorithm": algorithm,
                 "additionalParameters": {}
-            }).to_string(),
-            "priority": 10
+            }).to_string()
         }));
     }
-    if let Some(at) = stored.otp {
-        out.push(json!({
-            "id": credential_id(user_id, "otp"),
+    for device in &stored.otp {
+        let own = device.parameters;
+        let mut shown = json!({
+            "id": device.id,
             "type": "otp",
-            "createdDate": millis(at),
+            "createdDate": millis(device.created_at),
             "credentialData": json!({
-                "subType": "totp",
-                "digits": 6,
-                "counter": 0,
-                "period": 30,
-                "algorithm": "HmacSHA1"
+                "subType": own.kind,
+                "digits": own.digits,
+                "counter": match own.kind {
+                    OtpKind::Totp => 0,
+                    OtpKind::Hotp => device.next_counter,
+                },
+                "period": own.period,
+                "algorithm": own.algorithm
             }).to_string(),
-            "priority": 20
-        }));
+        });
+        if !device.label.is_empty() {
+            shown["userLabel"] = json!(device.label);
+        }
+        out.push(shown);
     }
     for passkey in &stored.passkeys {
         out.push(json!({
@@ -138,8 +154,7 @@ fn representations(user_id: Uuid, stored: &Stored, warning_threshold: Option<u32
                 "counter": passkey.sign_count,
                 "credentialPublicKey": URL_SAFE_NO_PAD.encode(&passkey.public_key_cose),
                 "transports": passkey.transports
-            }).to_string(),
-            "priority": 30
+            }).to_string()
         }));
     }
     if stored.recovery_codes > 0 {
@@ -151,9 +166,11 @@ fn representations(user_id: Uuid, stored: &Stored, warning_threshold: Option<u32
         out.push(json!({
             "id": credential_id(user_id, RECOVERY_CODES),
             "type": RECOVERY_CODES,
-            "credentialData": data.to_string(),
-            "priority": 40
+            "credentialData": data.to_string()
         }));
+    }
+    for (position, credential) in out.iter_mut().enumerate() {
+        credential["priority"] = json!((position + 1) * 10);
     }
     out
 }
@@ -239,7 +256,7 @@ pub(super) async fn delete(
     let stored = stored(&state, user.user_id).await?;
     let kind = if stored.password.is_some() && wanted == credential_id(user.user_id, "password") {
         "password"
-    } else if stored.otp.is_some() && wanted == credential_id(user.user_id, "otp") {
+    } else if stored.otp.iter().any(|device| device.id == wanted) {
         "otp"
     } else if stored.passkeys.iter().any(|passkey| passkey.id == wanted) {
         WEBAUTHN
@@ -273,8 +290,8 @@ pub(super) async fn delete(
                 .await?
         }
         _ => {
-            state.hardening.mfa.disable_totp(user.user_id).await?;
-            true
+            let mfa = &state.hardening.mfa;
+            mfa.remove_otp_device(user.user_id, wanted).await?
         }
     };
     if !removed {
@@ -295,10 +312,128 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The account whose authenticator app `credential` names, which the caller may
+/// change as [`delete`] says, and its id.
+async fn device_to_change(
+    state: &HekatekeyState,
+    admin: &Admin,
+    (realm, id, credential): &(String, String, String),
+) -> KcResult<(Uuid, Uuid, Uuid)> {
+    let realm = admin.realm(state, realm).await?;
+    let user = account_to_change(state, admin, &realm, id).await?;
+    let user_id = user.member()?.user_id;
+    let not_found = || KcError::not_found("Credential not found");
+    let wanted = Uuid::parse_str(credential).map_err(|_| not_found())?;
+    let stored = stored(state, user_id).await?;
+    if !stored.otp.iter().any(|device| device.id == wanted) {
+        let others = representations(user_id, &stored, None);
+        if others.iter().any(|one| one["id"] == json!(wanted)) {
+            return Err(KcError::not_implemented(
+                "only an otp credential can be named or moved",
+            ));
+        }
+        return Err(not_found());
+    }
+    let scim = &state.storage.scim;
+    if !admin.operator && !scim.may_set_password(realm.org_id, user_id).await? {
+        return Err(KcError::new(
+            StatusCode::FORBIDDEN,
+            "credentials can only be changed in an account this organization created and that \
+             nothing outside it relies on",
+        ));
+    }
+    Ok((realm.org_id, user_id, wanted))
+}
+
+/// Tell the audit log what was `changed` of a credential.
+async fn changed(
+    state: &HekatekeyState,
+    admin: &Admin,
+    (org_id, user_id, credential): (Uuid, Uuid, Uuid),
+    changed: &str,
+) {
+    admin
+        .audit(
+            state,
+            org_id,
+            AuditEventType::CredentialUpdated,
+            Some(user_id),
+            json!({ "kind": "otp", "credentialId": credential, "changed": changed }),
+        )
+        .await;
+}
+
+/// `PUT /users/{id}/credentials/{credentialId}/userLabel`, as plain text
+/// (`UserResource.setCredentialUserLabel`).
+pub(super) async fn set_label(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(path): Path<(String, String, String)>,
+    body: Bytes,
+) -> KcResult<StatusCode> {
+    let found = device_to_change(&state, &admin, &path).await?;
+    let (_, user_id, device) = found;
+    let label = std::str::from_utf8(&body)
+        .map_err(|_| KcError::bad_request("the label is not UTF-8 text"))?;
+    if label.trim().is_empty() {
+        return Err(KcError::with_policy_error(
+            StatusCode::BAD_REQUEST,
+            "missingCredentialLabel",
+            "Credential label must not be empty".to_string(),
+            Vec::new(),
+        ));
+    }
+    let mfa = &state.hardening.mfa;
+    if !mfa.rename_otp_device(user_id, device, label).await? {
+        return Err(KcError::not_found("Credential not found"));
+    }
+    changed(&state, &admin, found, "userLabel").await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn move_device(
+    state: &HekatekeyState,
+    admin: &Admin,
+    path: &(String, String, String),
+    after: Option<&str>,
+) -> KcResult<StatusCode> {
+    let found = device_to_change(state, admin, path).await?;
+    let (_, user_id, device) = found;
+    let not_found = || KcError::not_found("Credential not found");
+    let after = after.map(|id| Uuid::parse_str(id).map_err(|_| not_found()));
+    let mfa = &state.hardening.mfa;
+    if !mfa
+        .move_otp_device(user_id, device, after.transpose()?)
+        .await?
+    {
+        return Err(not_found());
+    }
+    changed(state, admin, found, "priority").await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /users/{id}/credentials/{credentialId}/moveToFirst`.
+pub(super) async fn move_to_first(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(path): Path<(String, String, String)>,
+) -> KcResult<StatusCode> {
+    move_device(&state, &admin, &path, None).await
+}
+
+/// `POST /users/{id}/credentials/{credentialId}/moveAfter/{previous}`.
+pub(super) async fn move_after(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, credential, previous)): Path<(String, String, String, String)>,
+) -> KcResult<StatusCode> {
+    move_device(&state, &admin, &(realm, id, credential), Some(&previous)).await
+}
+
 /// Whether [`import`] could store `own` for a new user, asked before there is
 /// one.
 pub(super) async fn check_importable(state: &HekatekeyState, own: &SecondFactors) -> KcResult<()> {
-    let seals = own.totp_secret_base32.is_some() || !own.recovery_code_hashes.is_empty();
+    let seals = !own.otp.is_empty() || !own.recovery_code_hashes.is_empty();
     if seals && state.is_sealed() {
         return Err(KcError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -332,14 +467,10 @@ pub(super) async fn import(
     user_id: Uuid,
     own: &SecondFactors,
 ) -> KcResult<()> {
-    let totp = own
-        .totp_secret_base32
-        .as_ref()
-        .map(|secret| secret.as_str());
     state
         .hardening
         .mfa
-        .import_second_factor(org_id, user_id, totp, &own.recovery_code_hashes)
+        .import_second_factor(org_id, user_id, &own.otp, &own.recovery_code_hashes)
         .await
         .map_err(db("storing imported second factors"))?;
     for passkey in &own.passkeys {

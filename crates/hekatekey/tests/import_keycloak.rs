@@ -251,7 +251,8 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
     assert_eq!(again["summary"]["users_updated"], 6);
     assert_eq!(again["summary"]["clients_created"], 0);
 
-    let unsealed = "SELECT count(*) FROM hekatekey_mfa WHERE secret_base32 NOT LIKE 'v1.%'";
+    let unsealed = "SELECT count(*) FROM hekatekey_mfa \
+                    WHERE otp #>> '{devices,0,secret}' NOT LIKE 'v1.%'";
     assert_eq!(
         count(&pool, unsealed).await,
         0,
@@ -370,7 +371,7 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
     let challenge: serde_json::Value = challenge.json().await.unwrap();
     assert_eq!(challenge["mfaRequired"], true, "{challenge}");
     let stored: String = sqlx::query_scalar(
-        "SELECT m.secret_base32 FROM hekatekey_mfa m JOIN hekatekey_users u USING (user_id) \
+        "SELECT m.otp::text FROM hekatekey_mfa m JOIN hekatekey_users u USING (user_id) \
          WHERE u.email = 'dave@acme.example.test'",
     )
     .fetch_one(&pool)

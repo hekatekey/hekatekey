@@ -42,7 +42,7 @@ use hekatekey_identity::keycloak_import::{
     PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
-use hekatekey_identity::keycloak_second_factors::{mfa_to_store, tell_left_out};
+use hekatekey_identity::keycloak_second_factors::tell_left_out;
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, ScopeMappings, ServiceAccount,
     DEFAULT_GROUPS_DOC_FIELD, ORGANIZATIONS_DOC_FIELD,
@@ -53,13 +53,13 @@ use hekatekey_identity::oauth_client::{
     RegistrationPolicy, TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::oidc::OPENID_SCOPES;
+use hekatekey_identity::otp::OtpAccount;
 use hekatekey_identity::saml::keycloak_key::ExportedKey;
 use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::NewSamlServiceProvider;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::signing_key::seal_private_key;
 use hekatekey_identity::storage::SettingsScope;
-use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
@@ -462,7 +462,7 @@ pub async fn import(
         ended.record(&mut tx, org_id).await?;
         // A factor's row after its account's, as whoever confirms one takes them.
         if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
-            seal_seeds(&mut tx, org_id, seeds).await?;
+            mfa_store::seal_stored(&mut tx, Some(org_id), seeds).await?;
         }
         tx.commit().await.map_err(db_err)?;
     }
@@ -1462,33 +1462,6 @@ async fn write_saml_key(
     Ok(())
 }
 
-/// Seal the TOTP seeds an earlier import stored as they came.
-async fn seal_seeds(
-    tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
-    seeds: &TotpSeedKeeper,
-) -> Result<(), Error> {
-    let stored: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT user_id, secret_base32 FROM hekatekey_mfa \
-         WHERE org_id = $1 AND NOT starts_with(secret_base32, $2) \
-         ORDER BY user_id FOR NO KEY UPDATE",
-    )
-    .bind(org_id)
-    .bind(SEALED_PREFIX)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(db_err)?;
-    for (user_id, seed) in stored {
-        sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
-            .bind(user_id)
-            .bind(seeds.seal(user_id, &seed)?)
-            .execute(&mut **tx)
-            .await
-            .map_err(db_err)?;
-    }
-    Ok(())
-}
-
 /// Write one user; the account's id, unless they were passed over.
 #[allow(clippy::too_many_arguments)]
 async fn write_user(
@@ -1693,27 +1666,19 @@ async fn write_user(
             }
         }
         let hashes = &user.recovery_code_hashes;
-        let totp = user
-            .totp_secret_base32
-            .as_ref()
-            .map(|secret| secret.as_str());
         // Only once: what an account that was there lacks may have been used
         // or removed here.
-        let second_factor = mfa_to_store(totp, !hashes.is_empty())?;
-        if let Some(own) = second_factor.as_ref().filter(|_| created) {
-            let stored = match seeds {
-                TotpSeeds::Sealed(seeds) => seeds.seal(user_id, &own.secret_base32)?,
-                TotpSeeds::AsTheyCame => own.secret_base32.to_string(),
+        let second_factor = !user.otp.is_empty() || !hashes.is_empty();
+        if second_factor && created {
+            let seal = |secret: &str| match seeds {
+                TotpSeeds::Sealed(seeds) => seeds.seal(user_id, secret),
+                TotpSeeds::AsTheyCame => Ok(secret.to_string()),
             };
-            let secret = (stored.as_str(), own.confirmed);
-            let imported = mfa_store::insert_imported(tx, (org_id, user_id), secret, hashes)
-                .await
-                .map_err(db_err)?;
-            summary.totp_imported += usize::from(imported && own.confirmed);
+            let own = OtpAccount::of_import(&user.otp, Utc::now(), &seal)?;
+            let imported = mfa_store::insert_imported(tx, (org_id, user_id), &own, hashes).await?;
+            summary.totp_imported += usize::from(imported) * user.otp.len();
             summary.recovery_codes_imported += usize::from(imported && !hashes.is_empty());
-        } else if second_factor.is_some()
-            && !mfa_store::is_enrolled(tx, user_id).await.map_err(db_err)?
-        {
+        } else if second_factor && !mfa_store::is_enrolled(tx, user_id).await.map_err(db_err)? {
             tell_left_out(&subject, summary);
         }
         webauthn_store::insert_imported(tx, user_id, created, &user.passkeys)

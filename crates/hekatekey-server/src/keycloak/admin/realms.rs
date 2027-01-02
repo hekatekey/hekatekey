@@ -24,6 +24,7 @@ use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, NewRealm};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
 use hekatekey_identity::languages;
+use hekatekey_identity::otp_policy::{is_otp_policy, REUSABLE_ATTRIBUTE};
 use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
@@ -236,8 +237,8 @@ fn set_lifetimes(
 
 const PASSWORD_POLICY: &str = "passwordPolicy";
 
-/// `own` with the password rules and the brute-force settings `body`
-/// changes. As with the lifetimes, what repeats what is in force changes
+/// `own` with the password rules, the brute-force settings and the policy for
+/// one-time codes `body` changes. As with the lifetimes, what repeats what is in force changes
 /// nothing.
 fn set_policies(
     body: &Map<String, Value>,
@@ -265,6 +266,10 @@ fn set_policies(
     let wanted = current.with(body).map_err(KcError::bad_request)?;
     if wanted != current {
         own.brute_force = Some(wanted);
+    }
+    let wanted = in_force.otp.with(body).map_err(KcError::bad_request)?;
+    if wanted != in_force.otp {
+        own.otp_policy = Some(wanted);
     }
     Ok(())
 }
@@ -310,10 +315,16 @@ async fn contradictions(
     Ok(found)
 }
 
-/// The realm's password rules and brute-force settings.
+/// The realm's password rules, brute-force settings and policy for one-time
+/// codes.
 fn policies(realm: &mut Value, settings: &EffectiveSettings, own: &OrganizationSettings) {
-    for (field, value) in brute_force(settings).fields() {
+    let fields = brute_force(settings).fields();
+    for (field, value) in fields.into_iter().chain(settings.otp.fields()) {
         realm[field] = value;
+    }
+    if own.otp_policy.is_some() {
+        // Where Keycloak keeps it, and shows it too.
+        realm["attributes"][REUSABLE_ATTRIBUTE] = json!(settings.otp.code_reusable.to_string());
     }
     if let Some(policy) = &own.password_policy {
         realm[PASSWORD_POLICY] = json!(policy);
@@ -643,6 +654,7 @@ fn is_setting(field: &str) -> bool {
         || field == SECURITY_HEADERS
         || languages::FIELDS.contains(&field)
         || is_brute_force(field)
+        || is_otp_policy(field)
         || LIFETIMES.iter().any(|own| own.field == field)
         || keycloak_realm::is_lifetime(field)
 }

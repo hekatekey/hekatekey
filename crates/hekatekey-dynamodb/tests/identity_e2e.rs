@@ -257,9 +257,13 @@ async fn a_deleted_organization_is_gone_at_once_and_leaves_nothing_behind() {
             .await
             .unwrap();
 
-        let secret = stores.mfa.enroll_totp(acme, ada).await.unwrap();
+        let secret = stores
+            .mfa
+            .enroll_totp(acme, ada, Default::default())
+            .await
+            .unwrap();
         let code = generate_current_totp_code(&secret.secret_base32, Utc::now()).unwrap();
-        let confirm = stores.mfa.confirm_totp_enrollment(ada, &code);
+        let confirm = stores.mfa.confirm_totp_enrollment(ada, &code, "");
         confirm.await.unwrap();
         let codes = stores.mfa.generate_backup_codes(ada, 2).await.unwrap();
 
@@ -477,11 +481,15 @@ async fn a_backup_code_works_once_however_requests_race() {
     };
     let stores = stores(&table);
     let (ada, acme) = (user(&stores, "ada@example.com").await, org(&stores).await);
-    let enrollment = stores.mfa.enroll_totp(acme, ada).await.unwrap();
+    let enrollment = stores
+        .mfa
+        .enroll_totp(acme, ada, Default::default())
+        .await
+        .unwrap();
     let code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
     stores
         .mfa
-        .confirm_totp_enrollment(ada, &code)
+        .confirm_totp_enrollment(ada, &code, "")
         .await
         .unwrap();
     let codes = stores.mfa.generate_backup_codes(ada, 10).await.unwrap();
@@ -915,4 +923,46 @@ async fn backfill_migrates_and_deduplicates_legacy_verified_phones() {
     hekatekey_dynamodb::schema::check(&table).await.unwrap();
 
     drop_table(table).await;
+}
+
+/// An item from when each account had one secret is moved when it is read:
+/// one device with that secret, whose used codes stay used.
+#[tokio::test]
+async fn the_one_secret_of_an_account_becomes_its_device() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let s = hekatekey_dynamodb::storage(table.clone());
+    s.mfa.install_seed_key(&[7; 32]);
+    let keeper = hekatekey_identity::totp_seed::TotpSeedKeeper::default();
+    keeper.install_key(&[7; 32]);
+    let org = s.orgs.create_organization("Acme").await.unwrap().org_id;
+    let seed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let used = Utc::now().timestamp() / 30;
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    for (user, email, confirmed) in [
+        (ada, "ada@example.com", true),
+        (bob, "b@example.com", false),
+    ] {
+        s.orgs.upsert_user(user, Some(email), None).await.unwrap();
+        let old = Item::new(Key::new(format!("USER#{user}"), "MFA"), "mfa")
+            .with("org_id", org)
+            .with("secret_base32", keeper.seal(user, seed).unwrap())
+            .with_opt("confirmed_at", confirmed.then(Utc::now))
+            .with_opt("last_accepted_counter", confirmed.then_some(used));
+        assert!(table.put(old, None).await.unwrap());
+    }
+    let devices = s.mfa.otp_devices(ada).await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(s.mfa.otp_devices(ada).await.unwrap(), devices, "moved once");
+    assert!(!s.mfa.is_totp_enabled(bob).await.unwrap());
+    for (step, counts) in [(used, false), (used + 1, true)] {
+        let at = chrono::DateTime::from_timestamp(step * 30, 0).unwrap();
+        let code = generate_current_totp_code(seed, at).unwrap();
+        let verified = s
+            .mfa
+            .verify_totp_code(ada, &code, &Default::default())
+            .await;
+        assert_eq!(verified.unwrap(), counts, "{step}");
+    }
 }

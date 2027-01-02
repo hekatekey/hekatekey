@@ -43,6 +43,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::otp::OtpChoice;
 use hekatekey_identity::otp_channel::OtpPurpose;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -365,6 +366,8 @@ pub struct StepInput {
     pub password: Option<String>,
     pub remember_me: bool,
     pub code: Option<String>,
+    /// Which authenticator app the code is of; absent: the first.
+    pub credential_id: Option<Uuid>,
     pub channel: Option<String>,
     pub organization_id: Option<String>,
     pub decision: Option<String>,
@@ -397,7 +400,7 @@ pub struct MfaOtpSendInput {
     params(("id" = Uuid, Path, description = "The interaction id"),
            ("step" = String, Path, description = "login, mfa, organization or consent")),
     request_body(content = String, content_type = "application/json",
-                 description = "{csrf, email, password, rememberMe?} | {csrf, code} | {csrf, organizationId} | {csrf, decision}"),
+                 description = "{csrf, email, password, rememberMe?} | {csrf, code, credentialId?} | {csrf, organizationId} | {csrf, decision}"),
     responses((status = 200, description = "The new state (as GET)"),
               (status = 400, description = "Bad input or CSRF token"),
               (status = 429, description = "Too many attempts from this address")))]
@@ -449,6 +452,9 @@ pub async fn post_step(
                 &client_ctx,
                 &mut interaction,
                 input.code.as_deref().unwrap_or_default(),
+                input
+                    .credential_id
+                    .map_or(OtpChoice::First, OtpChoice::Device),
                 channel,
             )
             .await

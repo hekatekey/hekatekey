@@ -297,6 +297,11 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
             "USER",
             format!("{}/credentials/{}", user(), named("credentialId")),
         ),
+        T::CredentialUpdated => (
+            "UPDATE",
+            "USER",
+            format!("{}/credentials/{}", user(), named("credentialId")),
+        ),
         T::LockoutCleared => (
             "DELETE",
             "USER_LOGIN_FAILURE",

@@ -355,6 +355,9 @@ pub enum AuditEventType {
     UserProfileUpdated,
     /// An administrator removed a credential of a user. `metadata.kind`.
     CredentialRemoved,
+    /// An administrator or the user named or moved an authenticator app.
+    /// `metadata.credentialId` and `metadata.changed`.
+    CredentialUpdated,
     /// An administrator cleared the failed sign-ins of a user, or of every
     /// member (no `target_user_id`).
     LockoutCleared,
@@ -368,7 +371,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 131] = [
+    pub const ALL: [AuditEventType; 132] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -497,6 +500,7 @@ impl AuditEventType {
         AuditEventType::AuthorizationServicesUpdated,
         AuditEventType::UserProfileUpdated,
         AuditEventType::CredentialRemoved,
+        AuditEventType::CredentialUpdated,
         AuditEventType::LockoutCleared,
         AuditEventType::UserImpersonated,
         AuditEventType::UserImpersonationDenied,
@@ -632,6 +636,7 @@ impl AuditEventType {
             AuditEventType::AuthorizationServicesUpdated => "authorization_services_updated",
             AuditEventType::UserProfileUpdated => "user_profile_updated",
             AuditEventType::CredentialRemoved => "credential_removed",
+            AuditEventType::CredentialUpdated => "credential_updated",
             AuditEventType::LockoutCleared => "lockout_cleared",
             AuditEventType::UserImpersonated => "user_impersonated",
             AuditEventType::UserImpersonationDenied => "user_impersonation_denied",

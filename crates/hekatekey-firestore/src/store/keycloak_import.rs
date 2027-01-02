@@ -41,7 +41,7 @@ use hekatekey_identity::keycloak_import::{
     PlannedClientScope, PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
-use hekatekey_identity::keycloak_second_factors::{mfa_to_store, tell_left_out};
+use hekatekey_identity::keycloak_second_factors::tell_left_out;
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, RoleHolder, ScopeMappings, ServiceAccount,
     DEFAULT_GROUPS_DOC_FIELD, ORGANIZATIONS_DOC_FIELD,
@@ -52,6 +52,7 @@ use hekatekey_identity::oauth_client::{
     RegistrationPolicy, TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::oidc::OPENID_SCOPES;
+use hekatekey_identity::otp::OtpAccount;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keycloak_key::ExportedKey;
 use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
@@ -59,7 +60,7 @@ use hekatekey_identity::saml::NewSamlServiceProvider;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::signing_key::seal_private_key;
 use hekatekey_identity::storage::SettingsScope;
-use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1794,19 +1795,14 @@ async fn seal_seeds_in_tx(
 ) -> Result<(), TxError> {
     let stored = tx.list(MFA, doc! { "org_id": uuid(org_id) }).await?;
     for doc in stored {
-        let secret = doc.text("secret_base32")?;
-        if secret.starts_with(SEALED_PREFIX) {
-            continue;
-        }
-        tx.part();
         let user_id = doc.uuid("_id")?;
-        let sealed = seeds.seal(user_id, &secret)?;
-        tx.update(
-            MFA,
-            uuid(user_id),
-            doc! { "$set": { "secret_base32": sealed } },
-        )
-        .await?;
+        let mut own = OtpAccount::from_json(&doc.text("otp")?)?;
+        let seal = |secret: &str| seeds.seal(user_id, secret);
+        if own.seal(TotpSeedKeeper::is_sealed, &seal)? {
+            tx.part();
+            let own = doc! { "$set": { "otp": own.to_json()? } };
+            tx.update(MFA, uuid(user_id), own).await?;
+        }
     }
     Ok(())
 }
@@ -2148,23 +2144,19 @@ async fn write_user(
         }
 
         let hashes = &user.recovery_code_hashes;
-        let totp = user
-            .totp_secret_base32
-            .as_ref()
-            .map(|secret| secret.as_str());
         // Only once: what an account that was there lacks may have been used
         // or removed here.
-        let second_factor = mfa_to_store(totp, !hashes.is_empty())?;
-        if let Some(own) = second_factor.as_ref().filter(|_| created) {
-            let stored = match seeds {
-                TotpSeeds::Sealed(keeper) => keeper.seal(user_id, &own.secret_base32)?,
-                TotpSeeds::AsTheyCame => own.secret_base32.to_string(),
+        let second_factor = !user.otp.is_empty() || !hashes.is_empty();
+        if second_factor && created {
+            let seal = |secret: &str| match seeds {
+                TotpSeeds::Sealed(keeper) => keeper.seal(user_id, secret),
+                TotpSeeds::AsTheyCame => Ok(secret.to_string()),
             };
-            let secret = (stored.as_str(), own.confirmed);
-            let imported = mfa::insert_imported(tx, (org_id, user_id), secret, hashes).await?;
-            ctx.summary.totp_imported += usize::from(imported && own.confirmed);
+            let own = OtpAccount::of_import(&user.otp, Utc::now(), &seal)?;
+            let imported = mfa::insert_imported(tx, (org_id, user_id), &own, hashes).await?;
+            ctx.summary.totp_imported += usize::from(imported) * user.otp.len();
             ctx.summary.recovery_codes_imported += usize::from(imported && !hashes.is_empty());
-        } else if second_factor.is_some() && !mfa::is_enrolled(tx, user_id).await? {
+        } else if second_factor && !mfa::is_enrolled(tx, user_id).await? {
             tell_left_out(&subject, ctx.summary);
         }
         webauthn::insert_imported(tx, user_id, created, &user.passkeys)

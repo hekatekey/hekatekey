@@ -1,17 +1,15 @@
 //! A UserRepresentation.
 
 use serde_json::{Map, Value};
-use zeroize::Zeroizing;
 
 use super::Refusal;
-use crate::keycloak_import::{
-    password_hash_from_keycloak, totp_secret_from_keycloak, CredentialExport,
-};
+use crate::keycloak_import::{otp_from_keycloak, password_hash_from_keycloak, CredentialExport};
 use crate::keycloak_second_factors::{
     passkey_from_keycloak, recovery_codes_from_keycloak, ImportedPasskey, MAX_IMPORTED_PASSKEYS,
     RECOVERY_CODES, WEBAUTHN, WEBAUTHN_PASSWORDLESS,
 };
 use crate::org_store::usable_email;
+use crate::otp::{ImportedOtp, MAX_OTP_DEVICES};
 use crate::required_actions::{RealmActions, RequiredAction};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +82,7 @@ fn stored(kind: &str, credential: &Value) -> CredentialExport {
         secret_data: text("secretData"),
         credential_data: text("credentialData"),
         user_label: text("userLabel"),
+        created_date: credential.get("createdDate").and_then(Value::as_i64),
         priority: None,
         temporary: credential.get("temporary").and_then(Value::as_bool),
     }
@@ -134,7 +133,7 @@ fn password_among(
 /// What a new user has besides a password, as Keycloak stored it.
 #[derive(Default)]
 pub struct SecondFactors {
-    pub totp_secret_base32: Option<Zeroizing<String>>,
+    pub otp: Vec<ImportedOtp>,
     pub passkeys: Vec<ImportedPasskey>,
     /// As [`crate::mfa::verify_backup_code_hash`] checks them.
     pub recovery_code_hashes: Vec<String>,
@@ -142,13 +141,11 @@ pub struct SecondFactors {
 
 impl SecondFactors {
     pub fn is_empty(&self) -> bool {
-        self.totp_secret_base32.is_none()
-            && self.passkeys.is_empty()
-            && self.recovery_code_hashes.is_empty()
+        self.otp.is_empty() && self.passkeys.is_empty() && self.recovery_code_hashes.is_empty()
     }
 }
 
-/// The TOTP device, passkeys and recovery codes among a new user's
+/// The authenticator apps, passkeys and recovery codes among a new user's
 /// `credentials`. Errors never quote them.
 pub fn second_factors(body: &Map<String, Value>) -> Result<SecondFactors, Refusal> {
     let mut own = SecondFactors::default();
@@ -157,12 +154,10 @@ pub fn second_factors(body: &Map<String, Value>) -> Result<SecondFactors, Refusa
         let export = stored(kind, credential);
         let refused = |e: String| Refusal::invalid(format!("credential of type {kind}: {e}"));
         match kind {
-            "otp" if own.totp_secret_base32.is_some() => {
-                return Err(Refusal::unsupported("more than one otp credential"));
+            "otp" if own.otp.len() == MAX_OTP_DEVICES => {
+                return Err(refused(format!("more than {MAX_OTP_DEVICES}")));
             }
-            "otp" => {
-                own.totp_secret_base32 = Some(totp_secret_from_keycloak(&export).map_err(refused)?);
-            }
+            "otp" => own.otp.push(otp_from_keycloak(&export).map_err(refused)?),
             WEBAUTHN | WEBAUTHN_PASSWORDLESS => {
                 let passkey = passkey_from_keycloak(&export).map_err(refused)?;
                 let mut known = own.passkeys.iter();
@@ -184,7 +179,7 @@ pub fn second_factors(body: &Map<String, Value>) -> Result<SecondFactors, Refusa
         }
     }
     own.recovery_code_hashes = recovery.unwrap_or_default();
-    let alone = own.totp_secret_base32.is_none() && own.passkeys.is_empty();
+    let alone = own.otp.is_empty() && own.passkeys.is_empty();
     if alone && !own.recovery_code_hashes.is_empty() {
         return Err(Refusal::unsupported(
             "recovery codes need an otp or a webauthn credential beside them",

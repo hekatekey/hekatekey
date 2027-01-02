@@ -12,6 +12,7 @@ use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
 use hekatekey_identity::custom_domain::{host_name, CUSTOM_DOMAIN};
 use hekatekey_identity::languages::Languages;
 use hekatekey_identity::lockout::LockoutPolicy;
+use hekatekey_identity::otp_policy::OtpPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
 use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
 use hekatekey_identity::password_rules::PasswordRules;
@@ -98,6 +99,7 @@ impl GlobalSettings {
             security_headers: BrowserHeaders::default(),
             languages: Languages::default(),
             brute_force: None,
+            otp: OtpPolicy::default(),
             registration_allowed: false,
             registration_email_as_username: false,
             verify_email: false,
@@ -256,6 +258,7 @@ impl OrganizationSettings {
             effective.languages = own.clone();
         }
         effective.brute_force = self.brute_force.clone();
+        effective.otp = self.otp_policy.unwrap_or_default();
         if let Some(policy) = &self.password_policy {
             // Checked when it was written: use `parse_stored` so legacy inert
             // hashing/threshold tokens saved by earlier releases do not drop
@@ -391,6 +394,8 @@ pub struct EffectiveSettings {
     /// An organization's own lockout, which counts at itself; the
     /// deployment's is `hardening.lockout`.
     pub brute_force: Option<BruteForce>,
+    /// How the codes of authenticator apps are (per organization only).
+    pub otp: OtpPolicy,
     pub tokens: TokenSettings,
     /// Per-address limit on the OAuth endpoints.
     pub oauth_rate_limit: RateLimitPolicy,

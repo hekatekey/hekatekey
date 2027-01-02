@@ -3895,7 +3895,7 @@
             }
           },
           "429": {
-            "description": "Too many failed attempts",
+            "description": "Too many attempts from this address or against this account",
             "content": {
               "application/json": {
                 "schema": {
@@ -3922,7 +3922,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Confirm enrollment with the first code the app shows. Turns MFA on and\nreturns the first set of backup codes — shown only here.",
+        "summary": "Confirm enrollment with the first code the app shows. The first device turns\nMFA on and returns the first set of backup codes, shown only here; with\nanother, those there are stay and none are returned.",
         "operationId": "confirm_mfa",
         "requestBody": {
           "content": {
@@ -3946,7 +3946,7 @@
             }
           },
           "400": {
-            "description": "Wrong code",
+            "description": "Wrong code, or a second device without a label",
             "content": {
               "application/json": {
                 "schema": {
@@ -3967,6 +3967,16 @@
           },
           "404": {
             "description": "No enrollment in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another device has this label",
             "content": {
               "application/json": {
                 "schema": {
@@ -4020,7 +4030,7 @@
             "description": "MFA is off; the secret and backup codes are deleted"
           },
           "400": {
-            "description": "A current TOTP or backup code is required when MFA is active",
+            "description": "A current TOTP or backup code is required when MFA is active, or the organization requires MFA and this is the only second factor",
             "content": {
               "application/json": {
                 "schema": {
@@ -4050,7 +4060,7 @@
             }
           },
           "429": {
-            "description": "Too many failed attempts",
+            "description": "Too many attempts from this address or against this account",
             "content": {
               "application/json": {
                 "schema": {
@@ -4077,7 +4087,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Start TOTP enrollment: a new secret, shown once. MFA is not on until\n`POST /auth/mfa/confirm` proves an app holds it. Starting again before\nconfirming replaces the pending secret.",
+        "summary": "Start adding an authenticator app: a new secret, shown once. It counts when\n`POST /auth/mfa/confirm` proves an app holds it. Starting again before\nconfirming replaces the pending secret. With MFA on, a current code is\nneeded besides the password.",
         "operationId": "enroll_mfa",
         "requestBody": {
           "content": {
@@ -4101,7 +4111,7 @@
             }
           },
           "400": {
-            "description": "MFA is already on; disable it first",
+            "description": "MFA is on and no current code was given, or the account has as many devices as it may",
             "content": {
               "application/json": {
                 "schema": {
@@ -4111,7 +4121,7 @@
             }
           },
           "401": {
-            "description": "Wrong password",
+            "description": "Wrong password or code",
             "content": {
               "application/json": {
                 "schema": {
@@ -4131,7 +4141,7 @@
             }
           },
           "429": {
-            "description": "Too many failed attempts",
+            "description": "Too many attempts from this address or against this account",
             "content": {
               "application/json": {
                 "schema": {
@@ -6087,7 +6097,7 @@
           }
         ],
         "requestBody": {
-          "description": "{csrf, email, password, rememberMe?} | {csrf, code} | {csrf, organizationId} | {csrf, decision}",
+          "description": "{csrf, email, password, rememberMe?} | {csrf, code, credentialId?} | {csrf, organizationId} | {csrf, decision}",
           "content": {
             "application/json": {
               "schema": {
@@ -6638,7 +6648,7 @@
         "summary": "Submit a second-factor code.",
         "operationId": "mfa_submit",
         "requestBody": {
-          "description": "interaction, csrf, code",
+          "description": "interaction, csrf, code, selectedCredentialId?",
           "content": {
             "application/x-www-form-urlencoded": {
               "schema": {
@@ -14963,7 +14973,11 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "A 6-digit code from the authenticator app."
+            "description": "The first code of the authenticator app."
+          },
+          "label": {
+            "type": "string",
+            "description": "What to call the device. Another of the account's has a name of its\nown."
           }
         }
       },
@@ -14974,6 +14988,13 @@
           "password"
         ],
         "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With MFA on, for another device: a current code, or an unused backup\ncode."
+          },
           "password": {
             "type": "string",
             "description": "The account's current password."
@@ -14990,7 +15011,7 @@
         "properties": {
           "otpauthUrl": {
             "type": "string",
-            "description": "`otpauth://totp/...` — render as a QR code."
+            "description": "`otpauth://totp/...` or `otpauth://hotp/...` — render as a QR code."
           },
           "secret": {
             "type": "string",
@@ -15067,7 +15088,7 @@
           },
           "code": {
             "type": "string",
-            "description": "A 6-digit code from the authenticator app, or an unused backup code."
+            "description": "A code from any of the account's authenticator apps, or an unused\nbackup code."
           },
           "webauthn": {
             "oneOf": [
@@ -15496,6 +15517,13 @@
             "format": "int64",
             "description": "Second-factor wait for sign-ins into this organization (30 to 1800\nseconds).",
             "default": null
+          },
+          "otpPolicy": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "This organization's policy for the codes of authenticator apps:\n`type` (`totp` or `hotp`), `algorithm` (`HmacSHA1`, `HmacSHA256` or\n`HmacSHA512`), `digits`, `period`, `initialCounter`,\n`lookAheadWindow` and `codeReusable` (see docs/configuration.md)."
           },
           "passwordPolicy": {
             "type": [

@@ -612,6 +612,7 @@ pub fn fixture_context(page: Page) -> Value {
                     "setup_totp": "/realms/acme/account/signing-in/totp/setup",
                     "confirm_totp": "/realms/acme/account/signing-in/totp/confirm",
                     "disable_totp": "/realms/acme/account/signing-in/totp/disable",
+                    "rename_totp": "/realms/acme/account/signing-in/totp/rename",
                     "delete_passkey": "/realms/acme/account/signing-in/passkeys/delete",
                     "sign_out_one": "/realms/acme/account/device-activity/sign-out",
                     "sign_out_all": "/realms/acme/account/device-activity/sign-out-all",
@@ -628,6 +629,7 @@ pub fn fixture_context(page: Page) -> Value {
                 "credentials": {
                     "has_password": true,
                     "totp_enabled": false,
+                    "otp_devices": [],
                     "passkeys": [],
                 },
                 "sessions": [],
@@ -1594,7 +1596,10 @@ mod tests {
         });
         ok(Page::RequiredAction, &|c| {
             c["action"] = json!({"alias": "CONFIGURE_TOTP", "initiated": true});
-            c["totp"] = json!({"secret": "S", "url": "otpauth://totp/x"});
+            c["totp"] = json!({
+                "secret": "S", "url": "otpauth://totp/x",
+                "parameters": {"type": "totp", "algorithm": "SHA1", "digits": 6, "period": 30},
+            });
         });
     }
 

@@ -18,6 +18,7 @@ use hekatekey_identity::lockout::FailedFactor;
 use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::oauth_client::{TokenEndpointAuthMethod, GRANT_PASSWORD};
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::otp::OtpChoice;
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_resource::dpop::VerifiedProof;
 use uuid::Uuid;
@@ -455,7 +456,9 @@ async fn second_factor(
     }
     // Backup codes are for the page.
     if matches!(SecondFactorCode::classify(code), SecondFactorCode::Totp(_)) {
-        let method = mfa_routes::check_second_factor(state, user_id, code)
+        // Keycloak asks the first device alone (`ValidateOTP`).
+        let account = (user_id, Some(org_id));
+        let method = mfa_routes::check_second_factor(state, account, OtpChoice::First, code)
             .await
             .map_err(failed)?;
         if let Some(method) = method {

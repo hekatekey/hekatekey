@@ -7,7 +7,7 @@
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_import::totp_secret_from_keycloak;
+use hekatekey_identity::keycloak_import::otp_from_keycloak;
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::Role;
 use hekatekey_server::testing::realm::{world, World};
@@ -630,7 +630,7 @@ async fn users_sign_in_with_what_they_had() {
     let mut held = user("dave")["credentials"].as_array().unwrap().clone();
     held.retain(|credential| credential["type"] == "otp");
     let seed = serde_json::from_value(held.remove(0)).unwrap();
-    let seed = totp_secret_from_keycloak(&seed).unwrap();
+    let seed = otp_from_keycloak(&seed).unwrap().secret_base32;
     assert!(!world.db.holds_text(seed.as_str()).await);
     let code = generate_current_totp_code(&seed, chrono::Utc::now()).unwrap();
     let code = json!({ "challengeToken": asked.body["challengeToken"], "code": code });

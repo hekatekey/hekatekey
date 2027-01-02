@@ -403,6 +403,9 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
     let csrf2 = mfa_page
         .attr("#totp-disable-form input[name=csrf]", "value")
         .unwrap();
+    let device = mfa_page
+        .attr("#totp-disable-form input[name=credentialId]", "value")
+        .unwrap();
 
     // Invalid TOTP code refuses disabling TOTP.
     let bad_totp = browser
@@ -410,6 +413,7 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
             "/realms/acme/account/signing-in/totp/disable",
             &[
                 ("csrf".into(), csrf2.clone()),
+                ("credentialId".into(), device.clone()),
                 ("currentPassword".into(), new_password.into()),
                 ("code".into(), "000000".into()),
             ],
@@ -427,6 +431,7 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
             "/realms/acme/account/signing-in/totp/disable",
             &[
                 ("csrf".into(), csrf2),
+                ("credentialId".into(), device),
                 ("currentPassword".into(), new_password.into()),
                 ("code".into(), next_code),
             ],
@@ -1198,10 +1203,10 @@ async fn the_consoles_second_step_is_audited_and_ends_the_count_of_wrong_codes()
     let ada: Uuid = ada.parse().unwrap();
     let org: Uuid = world.owner.org.parse().unwrap();
     let mfa = world.app.state.storage().mfa.clone();
-    let enrolled = mfa.enroll_totp(org, ada).await.unwrap();
+    let enrolled = mfa.enroll_totp(org, ada, Default::default()).await.unwrap();
     let now = chrono::Utc::now();
     let code = generate_current_totp_code(&enrolled.secret_base32, now).unwrap();
-    mfa.confirm_totp_enrollment(ada, &code).await.unwrap();
+    mfa.confirm_totp_enrollment(ada, &code, "").await.unwrap();
 
     let login = "/realms/acme/account/login";
     let browser = Browser::new(&world.app);

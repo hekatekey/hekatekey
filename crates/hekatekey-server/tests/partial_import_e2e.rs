@@ -5,7 +5,7 @@
 
 use hekatekey_identity::agent::{DelegationScope, NewAgent};
 use hekatekey_identity::client::ScopeSet;
-use hekatekey_identity::keycloak_import::totp_secret_from_keycloak;
+use hekatekey_identity::keycloak_import::otp_from_keycloak;
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -336,7 +336,7 @@ async fn one_time_codes_go_on_working_and_their_seeds_are_sealed() {
     let mut held = held.as_array().unwrap().clone();
     held.retain(|credential| credential["type"] == "otp");
     let seed = serde_json::from_value(held.remove(0)).unwrap();
-    let seed = totp_secret_from_keycloak(&seed).unwrap();
+    let seed = otp_from_keycloak(&seed).unwrap().secret_base32;
     assert!(!world.db.holds_text(seed.as_str()).await);
 
     let browser = reqwest::Client::new();
@@ -955,7 +955,7 @@ async fn overwrite_ends_sign_ins_for_replaced_users_links_and_roles() {
     let mut held = dave_creds.as_array().unwrap().clone();
     held.retain(|credential| credential["type"] == "otp");
     let seed = serde_json::from_value(held.remove(0)).unwrap();
-    let seed = totp_secret_from_keycloak(&seed).unwrap();
+    let seed = otp_from_keycloak(&seed).unwrap().secret_base32;
     let code = generate_current_totp_code(&seed, chrono::Utc::now()).unwrap();
     let finish = post(
         "/auth/mfa/verify",

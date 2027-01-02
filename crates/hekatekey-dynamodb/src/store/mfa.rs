@@ -1,10 +1,14 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::future::try_join_all;
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_second_factors::mfa_to_store;
 use hekatekey_identity::mfa::{
-    check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
-    verify_backup_code_hash, MfaStore, TotpEnrollment,
+    generate_backup_code_plaintext, hash_backup_code, verify_backup_code_hash, MfaStore,
+};
+use hekatekey_identity::otp::{
+    ImportedOtp, NewOtp, OtpAccount, OtpCheck, OtpDevice, OtpEnrollment,
 };
 use hekatekey_identity::session::Proof;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
@@ -14,14 +18,18 @@ use super::admin::standing;
 use super::credential::{credential_key, set_at};
 use super::session::{end_sign_ins, same_mark};
 use super::{
-    activity_key, get_array, lost_race, member_key, now, org_key, user_key, user_pk, MAX_RACES,
+    activity_key, get_array, lost_race, member_key, org_key, user_key, user_pk, MAX_RACES,
 };
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
 use crate::tx::{backoff, Expr, Tx, TxError};
 
-/// TOTP enrollments and backup codes.
+/// How many accounts are read at once.
+const READS: usize = 10;
+
+/// Authenticator apps, each account's in the `otp` of one item ([`OtpAccount`]),
+/// and backup codes.
 #[derive(Debug)]
 pub struct DynamoMfaStore {
     table: Table,
@@ -31,8 +39,8 @@ pub struct DynamoMfaStore {
 pub(super) fn mfa_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "MFA")
 }
-/// The unused backup codes, in one item apart from the secret: disabling
-/// TOTP deletes both in one transaction. At most 255 hashes of about 100
+/// The unused backup codes, in one item apart from the secret: removing
+/// the last device deletes both in one transaction. At most 255 hashes of about 100
 /// bytes.
 pub(super) fn codes_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "MFACODES")
@@ -49,18 +57,32 @@ fn invalid(message: &str) -> Error {
     }
 }
 
-/// Store the second factor `user_id` had on another server, whose secret is
-/// `sealed`. Returns whether they had none here.
+fn devices(item: &Item) -> Result<OtpAccount, Error> {
+    OtpAccount::from_json(item.str("otp")?)
+}
+
+/// While the devices are those `item` has: whoever changed them meanwhile was
+/// first.
+fn unchanged(item: &Item) -> Result<Expr, Error> {
+    Ok(Expr::new("otp = :same").value(":same", item.str("otp")?))
+}
+
+fn set(own: &OtpAccount) -> Result<Expr, Error> {
+    Ok(Expr::new("SET otp = :otp").value(":otp", own.to_json()?.as_str()))
+}
+
+/// Store the second factors `user_id` had on another server: `devices`, as
+/// this one keeps them, and the hashes of backup codes. Returns whether they
+/// had none here.
 pub(super) async fn insert_imported(
     table: &Table,
     (org_id, user_id): (Uuid, Uuid),
-    (sealed, confirmed): (String, bool),
+    devices: &OtpAccount,
     backup_code_hashes: &[String],
 ) -> Result<bool, Error> {
     let own = Item::new(mfa_key(user_id), "mfa")
         .with("org_id", org_id)
-        .with_opt("confirmed_at", confirmed.then(now))
-        .with("secret_base32", sealed);
+        .with("otp", devices.to_json()?.as_str());
     let mut tx = Tx::new();
     tx.check(table, user_key(user_id), Expr::exists());
     tx.check(table, org_key(org_id), Expr::live());
@@ -84,21 +106,96 @@ impl DynamoMfaStore {
         }
     }
 
-    /// The user's enrollment, while the account exists.
+    /// The user's devices, while the account exists.
     async fn current(&self, user_id: Uuid) -> Result<Option<Item>, Error> {
-        let Some(item) = self.table.get(mfa_key(user_id)).await? else {
+        let Some(item) = self.item(user_id).await? else {
             return Ok(None);
         };
         let user = self.table.get(user_key(user_id)).await?;
         Ok(user.map(|_| item))
     }
 
-    /// The enrollment, if there is one and it is `confirmed` (or not).
-    async fn enrollment(&self, user_id: Uuid, confirmed: bool) -> Result<Option<Item>, Error> {
-        Ok(match self.current(user_id).await? {
-            Some(item) if item.opt_time("confirmed_at")?.is_some() == confirmed => Some(item),
-            _ => None,
-        })
+    /// The item with the user's devices. One from before there were several
+    /// has one secret: it is moved the first time it is read, since no index
+    /// lists them. An enrollment that waited for its first code starts again.
+    async fn item(&self, user_id: Uuid) -> Result<Option<Item>, Error> {
+        let Some(item) = self.table.get(mfa_key(user_id)).await? else {
+            return Ok(None);
+        };
+        let Some(secret) = item.opt_str("secret_base32")? else {
+            return Ok(Some(item));
+        };
+        let own = match item.opt_time("confirmed_at")? {
+            Some(at) => {
+                let last = item.opt_int("last_accepted_counter")?;
+                let next = last.map_or(0, |last| u64::try_from(last + 1).unwrap_or(0));
+                OtpAccount::of_one(secret, next, at)
+            }
+            None => OtpAccount::default(),
+        };
+        let moved = Expr::new(
+            "SET otp = :otp REMOVE secret_base32, confirmed_at, last_accepted_counter, \
+             sign_ins_since",
+        )
+        .value(":otp", own.to_json()?.as_str());
+        let unmoved = Expr::new("secret_base32 = :secret").value(":secret", secret);
+        let moved = self.table.update(mfa_key(user_id), moved, Some(unmoved));
+        match moved.await? {
+            Some(item) => Ok(Some(item)),
+            // Another request moved it.
+            None => self.table.get(mfa_key(user_id)).await,
+        }
+    }
+
+    async fn devices(&self, user_id: Uuid) -> Result<OtpAccount, Error> {
+        let item = self.current(user_id).await?;
+        item.as_ref()
+            .map_or_else(|| Ok(OtpAccount::default()), devices)
+    }
+
+    /// Change the user's devices and save them if `change` says so, unless
+    /// another change was first: then look again.
+    async fn change<T>(
+        &self,
+        user_id: Uuid,
+        change: impl Fn(&mut OtpAccount) -> Result<Option<T>, Error> + Send + Sync,
+    ) -> Result<Option<T>, Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(item) = self.current(user_id).await? else {
+                return Ok(None);
+            };
+            let mut own = devices(&item)?;
+            let Some(done) = change(&mut own)? else {
+                return Ok(None);
+            };
+            let same = Some(unchanged(&item)?);
+            if self
+                .table
+                .update(mfa_key(user_id), set(&own)?, same)
+                .await?
+                .is_some()
+            {
+                return Ok(Some(done));
+            }
+            backoff(attempt).await;
+        }
+        Err(lost_race("second factor"))
+    }
+
+    /// The enrollment `item` confirmed by its first code, for the sign-ins of
+    /// `user` that have not ended since it began.
+    fn confirmed(
+        &self,
+        user_id: Uuid,
+        user: &Item,
+        item: &Item,
+        (code, label): (&str, &str),
+    ) -> Result<(Uuid, OtpAccount), Error> {
+        let mut own = devices(item)?;
+        let since = user.opt_time("sign_ins_since")?;
+        let open = |stored: &str| self.seeds.open(user_id, stored);
+        let device = own.confirm(code, label, since, Utc::now(), &open)?;
+        Ok((device, own))
     }
 
     /// The unused backup codes: they exist only with an enrollment.
@@ -121,64 +218,90 @@ impl MfaStore for DynamoMfaStore {
         Ok(0)
     }
 
-    async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
-        let enrollment = generate_totp_enrollment(&user_id.to_string())?;
-        let user = self.table.get(user_key(user_id)).await?;
-        let since = user.map(|user| user.opt_time("sign_ins_since"));
-        let item = Item::new(mfa_key(user_id), "mfa")
-            .with("org_id", org_id)
-            .with_opt("sign_ins_since", since.transpose()?.flatten())
-            .with(
-                "secret_base32",
-                self.seeds.seal(user_id, &enrollment.secret_base32)?,
-            );
-        let mut tx = Tx::new();
-        tx.check(&self.table, user_key(user_id), Expr::exists());
-        tx.check(&self.table, org_key(org_id), Expr::live());
-        // Also true when there is no item.
-        let pending = Expr::new("attribute_not_exists(confirmed_at)");
-        let put = tx.put(&self.table, item, Some(pending));
-        match self.table.commit(tx).await {
-            Ok(()) => Ok(enrollment),
-            Err(e) if e.failed_at(put) => Err(invalid(
-                "TOTP is already enabled for this user — disable it before re-enrolling",
-            )),
-            Err(e) => Err(e.unexpected("the user or organization does not exist")),
+    async fn enroll_totp(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        new: NewOtp,
+    ) -> Result<OtpEnrollment, Error> {
+        let enrollment = OtpEnrollment::generate(new.parameters);
+        let sealed = self.seeds.seal(user_id, &enrollment.secret_base32)?;
+        for attempt in 0..MAX_RACES {
+            let user = self.table.get(user_key(user_id)).await?;
+            let since = user.map(|user| user.opt_time("sign_ins_since"));
+            let found = self.item(user_id).await?;
+            let mut own = found
+                .as_ref()
+                .map_or_else(|| Ok(OtpAccount::default()), devices)?;
+            own.enroll(
+                new,
+                sealed.clone(),
+                since.transpose()?.flatten(),
+                Utc::now(),
+            )?;
+            let mut tx = Tx::new();
+            tx.check(&self.table, user_key(user_id), Expr::exists());
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            let key = mfa_key(user_id);
+            let put = match &found {
+                Some(item) => {
+                    let begun = Expr::new("SET otp = :otp, org_id = :org")
+                        .value(":otp", own.to_json()?.as_str())
+                        .value(":org", org_id);
+                    tx.update(&self.table, key, begun, Some(unchanged(item)?))
+                }
+                None => {
+                    let item = Item::new(key, "mfa")
+                        .with("org_id", org_id)
+                        .with("otp", own.to_json()?.as_str());
+                    tx.put(&self.table, item, Some(Expr::absent()))
+                }
+            };
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(enrollment),
+                // Another change was first.
+                Err(e) if e.failed_at(put) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("the user or organization does not exist")),
+            }
         }
+        Err(lost_race("second factor"))
     }
 
-    async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
-        let pending = self.enrollment(user_id, false).await?;
-        let pending = pending.ok_or_else(|| no_mfa(user_id))?;
-        let secret = pending.str("secret_base32")?;
-        let seed = self.seeds.open(user_id, secret)?;
-        let counter = check_totp_code(&seed, code, Utc::now())?
-            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
-        let confirm = Expr::new("SET confirmed_at = :now, last_accepted_counter = :counter")
-            .value(":now", now())
-            .value(":counter", counter as i64);
-        // The same secret: enrolling again meanwhile replaced it.
-        let unchanged = Expr::new("attribute_not_exists(confirmed_at) AND secret_base32 = :secret")
-            .value(":secret", secret);
-        // Begun by a sign-in that has not ended since.
-        let same = same_mark(Some(&pending))?.and("attribute_exists(pk)");
-        let mut tx = Tx::new();
-        tx.check(&self.table, user_key(user_id), same);
-        tx.update(&self.table, mfa_key(user_id), confirm, Some(unchanged));
-        match self.table.commit(tx).await {
-            Ok(()) => Ok(()),
-            Err(TxError::Condition(_)) => Err(no_mfa(user_id)),
-            Err(e) => Err(e.unexpected("confirm TOTP")),
+    async fn confirm_totp_enrollment(
+        &self,
+        user_id: Uuid,
+        code: &str,
+        label: &str,
+    ) -> Result<Uuid, Error> {
+        for attempt in 0..MAX_RACES {
+            let user = self.table.get(user_key(user_id)).await?;
+            let item = self.item(user_id).await?;
+            let (Some(user), Some(item)) = (user, item) else {
+                return Err(no_mfa(user_id));
+            };
+            let (device, own) = self.confirmed(user_id, &user, &item, (code, label))?;
+            let same = same_mark(Some(&user))?.and("attribute_exists(pk)");
+            let mut tx = Tx::new();
+            tx.check(&self.table, user_key(user_id), same);
+            let key = mfa_key(user_id);
+            tx.update(&self.table, key, set(&own)?, Some(unchanged(&item)?));
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(device),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("confirm an authenticator app")),
+            }
         }
+        Err(lost_race("second factor"))
     }
 
     async fn confirm_totp_enrollment_with_proof(
         &self,
         org_id: Uuid,
         user_id: Uuid,
-        code: &str,
+        first: (&str, &str),
         proof: Proof,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Uuid>, Error> {
         for attempt in 0..MAX_RACES {
             let keys = [
                 member_key(org_id, user_id),
@@ -190,30 +313,16 @@ impl MfaStore for DynamoMfaStore {
             let [member, user, org, activity, password] = get_array(&self.table, keys).await?;
             let (membership, access) =
                 standing([member.clone(), user.clone(), org.clone(), activity.clone()])?;
-            if membership.is_none() || user.is_none() {
-                return Ok(false);
-            }
+            let (Some(_), Some(account)) = (membership, &user) else {
+                return Ok(None);
+            };
             let password_set_at = password.as_ref().map(set_at).transpose()?;
             if access.is_blocked() || !proof.holds(&access, password_set_at) {
-                return Ok(false);
+                return Ok(None);
             }
-            let pending = self.enrollment(user_id, false).await?;
-            let pending = pending.ok_or_else(|| no_mfa(user_id))?;
-            // Begun by a sign-in that has not ended since.
-            let since = user.as_ref().map(|user| user.opt_time("sign_ins_since"));
-            if pending.opt_time("sign_ins_since")? != since.transpose()?.flatten() {
-                return Err(no_mfa(user_id));
-            }
-            let secret = pending.str("secret_base32")?;
-            let seed = self.seeds.open(user_id, secret)?;
-            let counter = check_totp_code(&seed, code, Utc::now())?
-                .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
-            let confirm = Expr::new("SET confirmed_at = :now, last_accepted_counter = :counter")
-                .value(":now", now())
-                .value(":counter", counter as i64);
-            let unchanged =
-                Expr::new("attribute_not_exists(confirmed_at) AND secret_base32 = :secret")
-                    .value(":secret", secret);
+            let item = self.item(user_id).await?;
+            let item = item.ok_or_else(|| no_mfa(user_id))?;
+            let (device, own) = self.confirmed(user_id, account, &item, first)?;
             let same_password = match &password {
                 Some(item) => Expr::new("set_at = :set_at").value(":set_at", set_at(item)?),
                 None => Expr::absent(),
@@ -235,34 +344,26 @@ impl MfaStore for DynamoMfaStore {
                 );
             }
             tx.check(&self.table, credential_key(user_id), same_password);
-            tx.update(&self.table, mfa_key(user_id), confirm, Some(unchanged));
+            let key = mfa_key(user_id);
+            tx.update(&self.table, key, set(&own)?, Some(unchanged(&item)?));
             match self.table.commit(tx).await {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Some(device)),
                 Err(TxError::Condition(_)) => backoff(attempt).await,
-                Err(e) => return Err(e.unexpected("confirm TOTP with proof")),
+                Err(e) => return Err(e.unexpected("confirm an authenticator app with proof")),
             }
         }
         Err(lost_race("second factor"))
     }
 
-    async fn verify_totp_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
-        let Some(active) = self.enrollment(user_id, true).await? else {
-            return Ok(false);
-        };
-        let secret = active.str("secret_base32")?;
-        let seed = self.seeds.open(user_id, secret)?;
-        let Some(counter) = check_totp_code(&seed, code, Utc::now())? else {
-            return Ok(false);
-        };
-        let accept =
-            Expr::new("SET last_accepted_counter = :counter").value(":counter", counter as i64);
-        let newer = Expr::new(
-            "attribute_exists(confirmed_at) AND secret_base32 = :secret AND \
-             (attribute_not_exists(last_accepted_counter) OR last_accepted_counter < :counter)",
-        )
-        .value(":secret", secret);
-        let accepted = self.table.update(mfa_key(user_id), accept, Some(newer));
-        Ok(accepted.await?.is_some())
+    async fn verify_totp_code(
+        &self,
+        user_id: Uuid,
+        code: &str,
+        check: &OtpCheck,
+    ) -> Result<bool, Error> {
+        let open = |stored: &str| self.seeds.open(user_id, stored);
+        let verified = self.change(user_id, |own| own.verify(code, check, Utc::now(), &open));
+        Ok(verified.await?.is_some())
     }
 
     async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
@@ -287,15 +388,78 @@ impl MfaStore for DynamoMfaStore {
     }
 
     async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {
-        Ok(self.enrollment(user_id, true).await?.is_some())
+        Ok(self.devices(user_id).await?.is_enabled())
+    }
+
+    async fn otp_devices(&self, user_id: Uuid) -> Result<Vec<OtpDevice>, Error> {
+        Ok(self.devices(user_id).await?.devices())
+    }
+
+    async fn with_otp_device(&self, user_ids: &[Uuid]) -> Result<HashSet<Uuid>, Error> {
+        let mut each = Vec::new();
+        for some in user_ids.chunks(READS) {
+            let some = some.iter().map(|user| self.is_totp_enabled(*user));
+            each.extend(try_join_all(some).await?);
+        }
+        let with = user_ids.iter().zip(each).filter(|(_, enabled)| *enabled);
+        Ok(with.map(|(user, _)| *user).collect())
+    }
+
+    async fn remove_otp_device(&self, user_id: Uuid, device: Uuid) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(item) = self.current(user_id).await? else {
+                return Ok(false);
+            };
+            let mut own = devices(&item)?;
+            if !own.remove(device) {
+                return Ok(false);
+            }
+            let (key, same) = (mfa_key(user_id), Some(unchanged(&item)?));
+            let mut tx = Tx::new();
+            if own.is_enabled() {
+                tx.update(&self.table, key, set(&own)?, same);
+            } else {
+                tx.delete(&self.table, key, same);
+                tx.delete(&self.table, codes_key(user_id), None);
+            }
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("remove an authenticator app")),
+            }
+        }
+        Err(lost_race("second factor"))
+    }
+
+    async fn rename_otp_device(
+        &self,
+        user_id: Uuid,
+        device: Uuid,
+        label: &str,
+    ) -> Result<bool, Error> {
+        let rename = |own: &mut OtpAccount| Ok(own.rename(device, label)?.then_some(()));
+        Ok(self.change(user_id, rename).await?.is_some())
+    }
+
+    async fn move_otp_device(
+        &self,
+        user_id: Uuid,
+        device: Uuid,
+        after: Option<Uuid>,
+    ) -> Result<bool, Error> {
+        let reorder = |own: &mut OtpAccount| Ok(own.reorder(device, after).then_some(()));
+        Ok(self.change(user_id, reorder).await?.is_some())
     }
 
     async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
-        let inactive = || invalid("backup codes require an active TOTP enrollment");
+        let inactive = || invalid("backup codes require an authenticator app");
         // Asked first only to not hash for nothing; the transaction decides.
-        let asked_for = self.enrollment(user_id, true).await?;
-        let asked_for = asked_for.ok_or_else(inactive)?;
-        let secret = asked_for.str("secret_base32")?;
+        let asked_for = self.devices(user_id).await?;
+        if !asked_for.is_enabled() {
+            return Err(inactive());
+        }
         let codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
             .collect();
@@ -310,17 +474,20 @@ impl MfaStore for DynamoMfaStore {
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
         for attempt in 0..MAX_RACES {
+            // Of the devices they were asked for with, not of later ones.
+            let Some(current) = self.current(user_id).await? else {
+                return Err(inactive());
+            };
+            if !devices(&current)?.has_all_of(&asked_for) {
+                return Err(inactive());
+            }
             let mut tx = Tx::new();
-            // The enrollment they were asked for, not a later one.
-            let active = Expr::new("attribute_exists(confirmed_at) AND secret_base32 = :secret")
-                .value(":secret", secret);
-            let active = tx.check(&self.table, mfa_key(user_id), active);
+            tx.check(&self.table, mfa_key(user_id), unchanged(&current)?);
             let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
             tx.put(&self.table, item, None);
             end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(codes),
-                Err(e) if e.failed_at(active) => return Err(inactive()),
                 // Another event was first.
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("generate backup codes")),
@@ -369,15 +536,15 @@ impl MfaStore for DynamoMfaStore {
         &self,
         org_id: Uuid,
         user_id: Uuid,
-        totp_secret_base32: Option<&str>,
+        devices: &[ImportedOtp],
         backup_code_hashes: &[String],
     ) -> Result<bool, Error> {
-        let own = mfa_to_store(totp_secret_base32, !backup_code_hashes.is_empty())?;
-        let Some(own) = own else {
+        if devices.is_empty() && backup_code_hashes.is_empty() {
             return Ok(false);
-        };
-        let secret = (self.seeds.seal(user_id, &own.secret_base32)?, own.confirmed);
-        insert_imported(&self.table, (org_id, user_id), secret, backup_code_hashes).await
+        }
+        let seal = |secret: &str| self.seeds.seal(user_id, secret);
+        let own = OtpAccount::of_import(devices, Utc::now(), &seal)?;
+        insert_imported(&self.table, (org_id, user_id), &own, backup_code_hashes).await
     }
 
     async fn delete_backup_codes(&self, user_id: Uuid) -> Result<bool, Error> {

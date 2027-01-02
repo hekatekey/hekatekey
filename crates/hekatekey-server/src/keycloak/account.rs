@@ -49,12 +49,13 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{FederatedIdentityLink, IdentityProvider, ProviderPreset};
 use hekatekey_identity::group::Group;
 use hekatekey_identity::org_store::usable_email;
+use hekatekey_identity::otp::OtpDevice;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::saml::SamlIdentityProvider;
 use hekatekey_identity::scim::store::ScimUserRecord;
@@ -69,7 +70,7 @@ use super::Realm;
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::Principal;
+use crate::auth::{mfa_routes, Principal};
 use crate::cors::VerifiedClient;
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
@@ -211,6 +212,8 @@ async fn answer(
             &["manage-account"]
         }
         (&Method::DELETE, rest) if rest.starts_with("/sessions/") => &["manage-account"],
+        (&Method::DELETE, rest) if rest.starts_with("/credentials/") => &["manage-account"],
+        (&Method::PUT, rest) if credential_label(rest).is_some() => &["manage-account"],
         (&Method::DELETE, rest)
             if rest
                 .strip_prefix("/linked-accounts/")
@@ -278,6 +281,17 @@ async fn answer(
             }
         }
         (&Method::GET, "/credentials") => credentials(state, user).await,
+        (&Method::DELETE, rest) if rest.starts_with("/credentials/") => {
+            let id = rest.trim_start_matches("/credentials/");
+            remove_credential(state, realm, user, &client, id).await
+        }
+        (&Method::PUT, rest) if credential_label(rest).is_some() => {
+            let id = credential_label(rest).expect("checked in the guard");
+            let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
+            };
+            name_credential(state, realm, user, client, id, &bytes).await
+        }
         (&Method::GET, "/sessions") => sessions(state, realm, user).await,
         (&Method::GET, "/sessions/devices") => devices(state, realm, user).await,
         (&Method::DELETE, "/sessions") => {
@@ -982,12 +996,7 @@ async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Respo
         .get_password_hash(user.user_id)
         .await
         .is_ok();
-    let totp = state
-        .hardening
-        .mfa
-        .is_totp_enabled(user.user_id)
-        .await
-        .map_err(|e| crate::internal_error("reading MFA status", e))?;
+    let devices = otp_devices(state, user.user_id).await?;
     let created = match state.orgs.get_user(user.user_id).await {
         Ok(found) => Some(found.created_at),
         Err(e) if e.status_code() == 404 => None,
@@ -1024,7 +1033,28 @@ async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Respo
         "iconCssClass": "kcAuthenticatorOTPClass",
         "createAction": "CONFIGURE_TOTP",
         "removeable": true,
-        "userCredentialMetadatas": if totp { vec![metadata("otp")] } else { vec![] },
+        "userCredentialMetadatas": devices
+            .iter()
+            .map(|device| {
+                let own = device.parameters;
+                let mut shown = json!({
+                    "id": device.id,
+                    "type": "otp",
+                    "createdDate": millis(device.created_at),
+                    "credentialData": json!({
+                        "subType": own.kind,
+                        "digits": own.digits,
+                        "period": own.period,
+                        "algorithm": own.algorithm
+                    })
+                    .to_string(),
+                });
+                if !device.label.is_empty() {
+                    shown["userLabel"] = json!(device.label);
+                }
+                json!({ "credential": shown })
+            })
+            .collect::<Vec<_>>(),
     });
     let passkeys = state
         .storage
@@ -1056,6 +1086,116 @@ async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Respo
         "userCredentialMetadatas": webauthn_metadatas,
     });
     Ok(Json(json!([password, otp, webauthn])).into_response())
+}
+
+async fn otp_devices(state: &HekatekeyState, user_id: Uuid) -> Result<Vec<OtpDevice>, ApiError> {
+    let devices = state.hardening.mfa.otp_devices(user_id).await;
+    devices.map_err(|e| crate::internal_error("listing authenticator apps", e))
+}
+
+/// The id in `/credentials/{id}/label`.
+fn credential_label(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/credentials/")?.strip_suffix("/label")?;
+    (!id.contains('/')).then_some(id)
+}
+
+/// How long ago, in seconds, who removes a device over this API signed in.
+const RECENT_SIGN_IN_SECONDS: i64 = 300;
+
+/// `DELETE /credentials/{id}` (`AccountCredentialResource.removeCredential`):
+/// one of the user's authenticator apps. Keycloak asks for a token of the
+/// level the credential gives; this also for a sign-in with a second factor a
+/// short while ago, since an old token alone does not change how its account
+/// signs in.
+async fn remove_credential(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    client: &ClientContext,
+    id: &str,
+) -> Result<Response, ApiError> {
+    if is_restricted_session(state, user.session_id).await? {
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "an identity provider does not decide the account's second factor",
+        ));
+    }
+    let signed_in = state
+        .provider
+        .oidc
+        .session_authentication(user.session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?;
+    let proof = Evidence::by_session(state, user.user_id, user.session_id, Some(realm.org_id));
+    let proved = proof.await?.is_some()
+        && signed_in.is_some_and(|signed_in| {
+            Utc::now() - signed_in.auth_time <= Duration::seconds(RECENT_SIGN_IN_SECONDS)
+                && mfa_routes::may_add_another(&signed_in.amr)
+        });
+    if !proved {
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "sign in again with a second factor to remove this credential",
+        ));
+    }
+    let devices = otp_devices(state, user.user_id).await?;
+    let wanted = Uuid::parse_str(id).ok();
+    let Some(device) = devices.iter().find(|device| Some(device.id) == wanted) else {
+        return Ok(error(StatusCode::NOT_FOUND, "Credential not found"));
+    };
+    if devices.len() == 1 && mfa_routes::must_keep_app(state, user.user_id, realm.org_id).await? {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "the organization requires two-factor authentication",
+        ));
+    }
+    mfa_routes::remove_device(state, client, realm.org_id, user.user_id, device).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `PUT /credentials/{id}/label` (`AccountCredentialResource.setLabel`): a name
+/// for one of the user's authenticator apps, as a JSON string.
+async fn name_credential(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    client: ClientContext,
+    id: &str,
+    body: &[u8],
+) -> Result<Response, ApiError> {
+    if is_restricted_session(state, user.session_id).await? {
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "an identity provider does not decide the account's second factor",
+        ));
+    }
+    let Ok(label) = serde_json::from_slice::<String>(body) else {
+        return Ok(error(StatusCode::BAD_REQUEST, "invalidRequestMessage"));
+    };
+    let device = Uuid::parse_str(id).unwrap_or_default();
+    let mfa = &state.hardening.mfa;
+    match mfa.rename_otp_device(user.user_id, device, &label).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(error(StatusCode::NOT_FOUND, "Credential not found")),
+        Err(e) if e.status_code() == 409 => {
+            let taken = "Device already exists with the same name";
+            return Ok(error(StatusCode::CONFLICT, taken));
+        }
+        Err(e) if e.status_code() == 400 => {
+            return Ok(error(StatusCode::BAD_REQUEST, &e.to_string()))
+        }
+        Err(e) => return Err(crate::internal_error("renaming an authenticator app", e)),
+    }
+    login_hardening::record(
+        state,
+        client
+            .event(AuditEventType::CredentialUpdated)
+            .org(realm.org_id)
+            .actor_user(user.user_id)
+            .metadata(json!({ "kind": "otp", "credentialId": device, "changed": "userLabel" })),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ── sessions ─────────────────────────────────────────────────────────────

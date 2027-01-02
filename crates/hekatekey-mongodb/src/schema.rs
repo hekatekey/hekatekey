@@ -617,7 +617,16 @@ const STEPS: &[Step] = &[
             index(USER_NOT_BEFORE, &[("user_id", 1)]),
         ],
     },
+    // Each account's authenticator apps in one field of its second factors
+    // ([`OTP_DEVICES`]).
+    Step {
+        collections: &[],
+        indexes: &[],
+    },
 ];
+
+/// The step that moves the one secret an account had.
+const OTP_DEVICES: i64 = 29;
 
 /// The version this binary brings a database to.
 pub const VERSION: i64 = STEPS.len() as i64;
@@ -777,6 +786,10 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         if step.collections.contains(&SSF_STREAM_SUBJECT_KEYS) {
             keep(lease).await?;
             crate::store::ssf::index_existing_subject_keys(db).await?;
+        }
+        if next == OTP_DEVICES {
+            keep(lease).await?;
+            crate::store::mfa::keep_devices(db).await?;
         }
         // `$max`: a slow instance never takes the version back.
         db.collection::<Document>(SCHEMA)

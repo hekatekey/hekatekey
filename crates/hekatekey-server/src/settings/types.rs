@@ -528,6 +528,12 @@ pub struct OrganizationSettings {
     /// `maxSecondaryAuthFailures` (see docs/configuration.md).
     #[schema(value_type = Option<Object>)]
     pub brute_force: Option<hekatekey_identity::brute_force::BruteForce>,
+    /// This organization's policy for the codes of authenticator apps:
+    /// `type` (`totp` or `hotp`), `algorithm` (`HmacSHA1`, `HmacSHA256` or
+    /// `HmacSHA512`), `digits`, `period`, `initialCounter`,
+    /// `lookAheadWindow` and `codeReusable` (see docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub otp_policy: Option<hekatekey_identity::otp_policy::OtpPolicy>,
     /// The security headers of this organization's pages, instead of the
     /// deployment's: `xFrameOptions`, `contentSecurityPolicy`,
     /// `contentSecurityPolicyReportOnly`, `xContentTypeOptions`,

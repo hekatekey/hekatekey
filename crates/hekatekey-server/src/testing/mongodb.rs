@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
+use hekatekey_identity::otp::OtpAccount;
 use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::Storage;
 use hekatekey_mongodb::bson::spec::BinarySubtype;
@@ -375,12 +376,13 @@ impl TestBackend for Mongo {
     }
 
     async fn store_plain_totp_seed(&self, user_id: Uuid, seed: &str) -> bool {
+        let plain = OtpAccount::of_one(seed, 0, chrono::Utc::now());
         let updated = self
             .db
             .collection::<Document>("mfa")
             .update_one(
                 doc! { "_id": uuid_bson(user_id) },
-                doc! { "$set": { "secret_base32": seed } },
+                doc! { "$set": { "otp": plain.to_json().unwrap() } },
             )
             .await
             .unwrap();

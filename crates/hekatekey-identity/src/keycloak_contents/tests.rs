@@ -464,11 +464,6 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     for (field, value) in [
         ("sslRequired", json!("ALL")),
         ("requiredCredentials", json!(["password", "hidden"])),
-        ("otpPolicyType", json!("hotp")),
-        ("otpPolicyAlgorithm", json!("HmacSHA512")),
-        ("otpPolicyDigits", json!(8)),
-        ("otpPolicyPeriod", json!("15")),
-        ("otpPolicyLookAheadWindow", json!(0)),
         (
             "webAuthnPolicyUserVerificationRequirement",
             json!("required"),
@@ -494,7 +489,7 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     }
     let told = read_body(json!({
         "resetPasswordAllowed": false, "editUsernameAllowed": true,
-        "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
+        "otpPolicyType": "hotp", "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
         "sslRequired": "none",
         "attributes": {
@@ -507,12 +502,11 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     assert!(!told.contains("resetPasswordAllowed"), "{told:?}");
     assert!(!told.contains("editUsernameAllowed"), "{told:?}");
     assert!(!told.contains("attributes.acr.loa.map"), "{told:?}");
-    for field in [
-        "otpPolicyLookAheadWindow",
-        "otpPolicyPeriod",
-        "sslRequired",
-        "attributes.acr.uri.map",
-    ] {
+    assert!(
+        !told.told().iter().any(|field| field.starts_with("otp")),
+        "{told:?}"
+    );
+    for field in ["sslRequired", "attributes.acr.uri.map"] {
         assert!(told.contains(field), "{field}: {told:?}");
     }
     assert!(!told.contains("attributes.frontendUrl"), "{told:?}");

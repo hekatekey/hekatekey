@@ -435,6 +435,25 @@ may check one more password at the same time.
 | `permanentLockout`, `maxTemporaryLockouts` | same | `false`, `0` | Lock for good, after so many temporary locks. An administrator ends it (`attack-detection`); a new password does not. |
 | `maxSecondaryAuthFailures` | same | `0` | Wrong second factors that lock for good. `0`: they count as any failure. |
 
+### One-time codes
+
+An organization decides how the codes of its authenticator apps are:
+`otpPolicy` in its settings, set with the realm's Admin API or by a platform
+operator. A device keeps the type, algorithm, digits, period and counter it was
+added with, wherever its user signs in; the window and the reuse of codes are
+those of the organization the user signs in to, each time. While that is not
+known yet, they are the strictest of the user's organizations.
+
+| `otpPolicy` field | Keycloak | Default | Meaning |
+|---|---|---|---|
+| `type` | `otpPolicyType` | `totp` | `totp`: codes by time. `hotp`: codes by counter. |
+| `algorithm` | `otpPolicyAlgorithm` | `HmacSHA1` | `HmacSHA1`, `HmacSHA256` or `HmacSHA512`. Many apps know only the first. |
+| `digits` | `otpPolicyDigits` | `6` | `6` or `8`. |
+| `period` | `otpPolicyPeriod` | `30` | Seconds a `totp` code lasts, 1 to 120. |
+| `initialCounter` | `otpPolicyInitialCounter` | `0` | The first counter of a `hotp` device. |
+| `lookAheadWindow` | `otpPolicyLookAheadWindow` | `1` | How many codes around the expected one are right (before and after for `totp`, after for `hotp`), 0 to 50. |
+| `codeReusable` | `otpPolicyCodeReusable`, or the attribute `realmReusableOtpCode` | `false` | `true`: a `totp` code may be used again while it lasts. A `hotp` code never is. |
+
 ### Password policy
 
 Applied when a password is set: sign-up, change, reset, SCIM and the Admin

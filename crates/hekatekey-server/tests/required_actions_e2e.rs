@@ -1630,15 +1630,19 @@ async fn totp_enrollment_requires_live_sign_in_proof() {
         password: None,
         own_event: None,
     };
-    let enrolled = storage.mfa.enroll_totp(org_id, bob_id).await.unwrap();
+    let enrolled = storage
+        .mfa
+        .enroll_totp(org_id, bob_id, Default::default())
+        .await
+        .unwrap();
     let fresh_code =
         generate_current_totp_code(&enrolled.secret_base32, chrono::Utc::now()).unwrap();
     let confirmed = storage
         .mfa
-        .confirm_totp_enrollment_with_proof(org_id, bob_id, &fresh_code, stale_proof)
+        .confirm_totp_enrollment_with_proof(org_id, bob_id, (&fresh_code, ""), stale_proof)
         .await
         .unwrap();
-    assert!(!confirmed);
+    assert!(confirmed.is_none());
     assert!(!storage.mfa.is_totp_enabled(bob_id).await.unwrap());
     world.done().await;
 }

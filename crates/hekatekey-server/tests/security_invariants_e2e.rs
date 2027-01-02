@@ -295,7 +295,7 @@ async fn account_console_ldap_login_preserves_federated_amr_direct_and_post_totp
         .state
         .storage()
         .mfa
-        .enroll_totp(org_id, opuser_id)
+        .enroll_totp(org_id, opuser_id, Default::default())
         .await
         .unwrap();
     let secret = enroll.secret_base32.clone();
@@ -303,7 +303,7 @@ async fn account_console_ldap_login_preserves_federated_amr_direct_and_post_totp
     app.state
         .storage()
         .mfa
-        .confirm_totp_enrollment(opuser_id, &code)
+        .confirm_totp_enrollment(opuser_id, &code, "")
         .await
         .unwrap();
 

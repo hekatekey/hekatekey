@@ -9,13 +9,10 @@
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
-use hekatekey_core::Error;
 use serde::Deserialize;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::keycloak_import::{CredentialExport, Finding, ImportSummary, Severity};
-use crate::mfa::generate_totp_enrollment;
 use crate::recovery_codes::{keycloak_hash, MAX_IMPORTED_CODES};
 use crate::webauthn::{
     encode_cose_public_key, sanitize_transports, CoseAlgorithm, CosePublicKey,
@@ -112,36 +109,6 @@ pub fn tell_left_out(subject: &str, summary: &mut ImportSummary) {
                   them"
             .to_string(),
     });
-}
-
-/// What a store keeps of an imported second factor other than passkeys.
-pub struct MfaToStore {
-    pub secret_base32: Zeroizing<String>,
-    /// Whether the user has the secret. If not it is random and nobody was
-    /// ever shown it: recovery codes belong to an enrollment, and this one
-    /// stays unconfirmed until the user enrolls an authenticator app.
-    pub confirmed: bool,
-}
-
-/// The enrollment to store for a user who had the TOTP secret `totp` and, if
-/// `has_recovery_codes`, recovery codes. `None` when they had neither.
-pub fn mfa_to_store(
-    totp: Option<&str>,
-    has_recovery_codes: bool,
-) -> Result<Option<MfaToStore>, Error> {
-    // The account's name is only in the QR code, which nobody is shown.
-    let unknown = || generate_totp_enrollment("import");
-    Ok(match totp {
-        Some(secret) => Some(MfaToStore {
-            secret_base32: Zeroizing::new(secret.to_string()),
-            confirmed: true,
-        }),
-        None if has_recovery_codes => Some(MfaToStore {
-            secret_base32: Zeroizing::new(unknown()?.secret_base32.clone()),
-            confirmed: false,
-        }),
-        None => None,
-    })
 }
 
 /// Base64 in any of the forms Keycloak writes or reads: standard (ids and
@@ -430,20 +397,6 @@ mod tests {
             let error = recovery_codes_from_keycloak(&own).unwrap_err();
             assert!(!error.contains("aGlkZGVu"), "{error}");
         }
-    }
-
-    #[test]
-    fn recovery_codes_alone_make_an_enrollment_nobody_can_confirm() {
-        assert!(mfa_to_store(None, false).unwrap().is_none());
-        let own = mfa_to_store(Some("JBSWY3DPEHPK3PXP"), true)
-            .unwrap()
-            .unwrap();
-        assert!(own.confirmed);
-        assert_eq!(own.secret_base32.as_str(), "JBSWY3DPEHPK3PXP");
-        let one = mfa_to_store(None, true).unwrap().unwrap();
-        let two = mfa_to_store(None, true).unwrap().unwrap();
-        assert!(!one.confirmed && !two.confirmed);
-        assert_ne!(one.secret_base32, two.secret_base32);
     }
 
     #[test]

@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use super::super::credential::credential_key;
 use super::super::group::group_key;
-use super::super::mfa::mfa_key;
 use super::super::oauth_client::{client_key, policy_key};
 use super::super::{
     from_json, in_live_org, live, lost_race, opt_from_json, org_key, query_org, user_key, MAX_RACES,
@@ -104,17 +103,7 @@ impl DynamoKeycloakStore {
             },
             None => None,
         };
-        let totp_confirmed_at = self
-            .table
-            .get(mfa_key(user_id))
-            .await?
-            .map(|item| item.opt_time("confirmed_at"))
-            .transpose()?
-            .flatten();
-        Ok(CredentialDates {
-            password,
-            totp_confirmed_at,
-        })
+        Ok(CredentialDates { password })
     }
 
     pub async fn rename_group(

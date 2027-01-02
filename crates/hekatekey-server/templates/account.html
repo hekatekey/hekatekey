@@ -73,8 +73,36 @@
   <h2 class="ws-section">{{ t["account.totp.heading"] }}</h2>
   {% if account.credentials.totp_enabled %}
   <p class="ws-muted" id="totp-status">{{ t["account.totp.enabled"] }}</p>
+  <ul class="ws-account-list" id="totp-devices">
+    {% for device in account.credentials.otp_devices %}
+    <li class="ws-account-row">
+      <div>
+        <strong>{{ device.label or t["mfa.device_unnamed"] }}</strong>
+        <div class="ws-muted">{{ device.created_at }}</div>
+      </div>
+      <form method="post" action="{{ account.urls.rename_totp }}" class="ws-account-inline-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="credentialId" value="{{ device.id }}">
+        <input class="ws-input" name="userLabel" type="text" maxlength="255" autocomplete="off" value="{{ device.label }}" required aria-label="{{ t['action.totp_label'] }}">
+        <button class="ws-button ws-button-secondary" type="submit">{{ t["account.totp.rename"] }}</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
   <form class="ws-form" id="totp-disable-form" method="post" action="{{ account.urls.disable_totp }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if account.credentials.otp_devices | length > 1 %}
+    <div class="ws-field">
+      <label class="ws-label" for="totpDevice">{{ t["action.totp_label"] }}</label>
+      <select class="ws-input" id="totpDevice" name="credentialId" required>
+        {% for device in account.credentials.otp_devices %}
+        <option value="{{ device.id }}">{{ device.label or t["mfa.device_unnamed"] }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% else %}
+    <input type="hidden" name="credentialId" value="{{ account.credentials.otp_devices[0].id }}">
+    {% endif %}
     <div class="ws-field">
       <label class="ws-label" for="totpCurrentPassword">{{ t["account.password.current"] }}</label>
       <input class="ws-input" id="totpCurrentPassword" name="currentPassword" type="password" autocomplete="current-password" required>
@@ -87,6 +115,7 @@
   </form>
   {% else %}
   <p class="ws-muted" id="totp-status">{{ t["account.totp.disabled"] }}</p>
+  {% endif %}
   {% if account.totp_setup %}
   <p class="ws-subtitle">{{ t["action.totp_help"] }}</p>
   {% if account.totp_setup.qr %}
@@ -99,20 +128,33 @@
   {% endif %}
   <p class="ws-code-display" id="account-totp-secret">{{ account.totp_setup.secret }}</p>
   <p class="ws-note"><a id="account-totp-url" href="{{ account.totp_setup.url }}">{{ account.totp_setup.url }}</a></p>
+  <dl class="ws-note" id="totp-parameters">
+    <dt>{{ t["action.totp_type"] }}</dt><dd id="totp-type">{{ account.totp_setup.parameters.type | upper }}</dd>
+    <dt>{{ t["action.totp_algorithm"] }}</dt><dd id="totp-algorithm">{{ account.totp_setup.parameters.algorithm }}</dd>
+    <dt>{{ t["action.totp_digits"] }}</dt><dd id="totp-digits">{{ account.totp_setup.parameters.digits }}</dd>
+    {% if account.totp_setup.parameters.type == "totp" %}
+    <dt>{{ t["action.totp_period"] }}</dt><dd id="totp-period">{{ account.totp_setup.parameters.period }}</dd>
+    {% else %}
+    <dt>{{ t["action.totp_counter"] }}</dt><dd id="totp-counter">{{ account.totp_setup.parameters.counter }}</dd>
+    {% endif %}
+  </dl>
   <form class="ws-form" id="totp-confirm-form" method="post" action="{{ account.urls.confirm_totp }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="ws-field">
       <label class="ws-label" for="totpEnrollCode">{{ t["action.totp_code"] }}</label>
       <input class="ws-input ws-input-code" id="totpEnrollCode" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
     </div>
+    <div class="ws-field">
+      <label class="ws-label" for="totpLabel">{{ t["action.totp_label"] }}</label>
+      <input class="ws-input" id="totpLabel" name="userLabel" type="text" maxlength="255" autocomplete="off"{% if account.totp_setup.another %} required{% endif %}>
+    </div>
     <button class="ws-button" id="totp-confirm-submit" type="submit">{{ t["account.totp.confirm"] }}</button>
   </form>
   {% else %}
   <form class="ws-form" id="totp-setup-form" method="post" action="{{ account.urls.setup_totp }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button class="ws-button ws-button-secondary" id="totp-setup-submit" type="submit">{{ t["account.totp.setup"] }}</button>
+    <button class="ws-button ws-button-secondary" id="totp-setup-submit" type="submit">{% if account.credentials.totp_enabled %}{{ t["account.totp.add"] }}{% else %}{{ t["account.totp.setup"] }}{% endif %}</button>
   </form>
-  {% endif %}
   {% endif %}
 
   <h2 class="ws-section">{{ t["account.passkeys.heading"] }}</h2>

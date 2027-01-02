@@ -54,7 +54,7 @@ use super::signing_key::{sealed_document, sealed_from};
 use super::{
     in_live_org, is_live_in, keycloak_sessions, keycloak_tokens, of_one_moment, require_org,
     CLIENT_SCOPES, CLIENT_SCOPE_LINKS, CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES,
-    KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS,
+    KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, OAUTH_CLIENTS,
     OAUTH_CLIENT_POLICIES, ORGANIZATIONS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS,
     REFRESH_FAMILIES, SAML_SERVICE_PROVIDERS, SCOPE_MAPPINGS, SERVICE_ACCOUNTS,
     SERVICE_ACCOUNT_GROUPS, USERS, USER_ATTRIBUTES, USER_NOT_BEFORE,
@@ -3343,18 +3343,13 @@ impl KeycloakStore for FirestoreKeycloakStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn credential_dates(&self, user_id: Uuid) -> Result<CredentialDates, Error> {
-        let (user, cred, mfa): (Option<Document>, Option<Document>, Option<Document>) = tokio::try_join!(
+        let (user, cred): (Option<Document>, Option<Document>) = tokio::try_join!(
             self.db
                 .authorizing_read_projected(USERS, uuid(user_id), id_only_projection()),
             self.db.authorizing_read_projected(
                 CREDENTIALS,
                 uuid(user_id),
                 doc! { "_id": 1, "password_hash": 1, "set_at": 1 },
-            ),
-            self.db.authorizing_read_projected(
-                MFA,
-                uuid(user_id),
-                doc! { "_id": 1, "org_id": 1, "confirmed_at": 1 },
             ),
         )?;
         if user.is_none() {
@@ -3367,14 +3362,7 @@ impl KeycloakStore for FirestoreKeycloakStore {
             },
             None => None,
         };
-        let totp_confirmed_at = mfa
-            .map(|doc| doc.opt_at("confirmed_at"))
-            .transpose()?
-            .flatten();
-        Ok(CredentialDates {
-            password,
-            totp_confirmed_at,
-        })
+        Ok(CredentialDates { password })
     }
 
     #[tracing::instrument(skip(self, name), fields(%org_id, %group_id))]

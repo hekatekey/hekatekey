@@ -23,9 +23,10 @@ use hekatekey_identity::saml::store::SamlNameIdStore;
 use hekatekey_identity::storage::{
     InitialAccessTokenStore, MfaChallengeStorage, NewAccount, OAuthClientStorage, Provisioner,
 };
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_mongodb::bson::{doc, Bson, Document, Uuid as BsonUuid};
 use hekatekey_mongodb::store::*;
-use hekatekey_mongodb::{work, Db};
+use hekatekey_mongodb::{schema, work, Db};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -94,9 +95,13 @@ impl World {
 
     /// A confirmed second factor. Returns its secret.
     async fn second_factor(&self, org_id: Uuid, user_id: Uuid) -> String {
-        let enrolled = self.mfa.enroll_totp(org_id, user_id).await.expect("enroll");
+        let enrolled = self
+            .mfa
+            .enroll_totp(org_id, user_id, Default::default())
+            .await
+            .expect("enroll");
         let code = generate_current_totp_code(&enrolled.secret_base32, Utc::now()).expect("code");
-        let confirmed = self.mfa.confirm_totp_enrollment(user_id, &code);
+        let confirmed = self.mfa.confirm_totp_enrollment(user_id, &code, "");
         confirmed.await.expect("confirm");
         enrolled.secret_base32.clone()
     }
@@ -519,7 +524,8 @@ async fn a_second_factor_is_accepted_once_by_several_at_once() {
 
     // Confirming used the current code. The next one is good already.
     let next = generate_current_totp_code(&secret, Utc::now() + Duration::seconds(30)).unwrap();
-    let verified = join_all((0..4).map(|_| w.mfa.verify_totp_code(ada, &next))).await;
+    let check = Default::default();
+    let verified = join_all((0..4).map(|_| w.mfa.verify_totp_code(ada, &next, &check))).await;
     let accepted = verified.into_iter().filter(|v| *v.as_ref().unwrap());
     assert_eq!(accepted.count(), 1);
     let used = join_all((0..4).map(|_| w.mfa.consume_backup_code(ada, &backup[0]))).await;
@@ -1029,4 +1035,61 @@ fn by_password(began_at: chrono::DateTime<Utc>) -> hekatekey_identity::mfa_chall
         began_at,
         password_set_at: None,
     }
+}
+
+/// A database from when each account had one secret: who had confirmed it has
+/// one device with it, whose used codes stay used, and the backup codes stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_one_secret_of_an_account_becomes_its_device() {
+    let Some(w) = world().await else {
+        return;
+    };
+    let org = w.orgs.create_organization("Acme").await.unwrap().org_id;
+    let keeper = TotpSeedKeeper::default();
+    keeper.install_key(&[7; 32]);
+    w.mfa.install_seed_key(&[7; 32]);
+    let seed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let used = Utc::now().timestamp() / 30;
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let id = |id: Uuid| hekatekey_mongodb::bson::Uuid::from_bytes(*id.as_bytes());
+    for (user, email, confirmed) in [
+        (ada, "ada@example.com", true),
+        (bob, "b@example.com", false),
+    ] {
+        w.orgs.upsert_user(user, Some(email), None).await.unwrap();
+        let at = hekatekey_mongodb::bson::Bson::Int64(Utc::now().timestamp_micros());
+        let old = doc! {
+            "_id": id(user), "org_id": id(org),
+            "secret_base32": keeper.seal(user, seed).unwrap(),
+            "confirmed_at": confirmed.then_some(at),
+            "last_accepted_counter": confirmed.then_some(used),
+            "sign_ins_since": null, "backup_codes": ["a hash"],
+        };
+        w.test
+            .db
+            .collection::<Document>("mfa")
+            .insert_one(old)
+            .await
+            .unwrap();
+    }
+    let before = doc! { "$set": { "version": schema::VERSION - 1 } };
+    let schema = w.test.db.collection::<Document>("schema");
+    let set = schema.update_one(doc! {}, before).await;
+    assert_eq!(set.unwrap().matched_count, 1);
+
+    schema::migrate(&w.test.db).await.unwrap();
+
+    assert_eq!(w.mfa.otp_devices(ada).await.unwrap().len(), 1);
+    assert_eq!(w.mfa.count_unused_backup_codes(ada).await.unwrap(), 1);
+    assert!(!w.mfa.is_totp_enabled(bob).await.unwrap());
+    for (step, counts) in [(used, false), (used + 1, true)] {
+        let at = chrono::DateTime::from_timestamp(step * 30, 0).unwrap();
+        let code = generate_current_totp_code(seed, at).unwrap();
+        let verified = w
+            .mfa
+            .verify_totp_code(ada, &code, &Default::default())
+            .await;
+        assert_eq!(verified.unwrap(), counts, "{step}");
+    }
+    w.test.drop().await;
 }

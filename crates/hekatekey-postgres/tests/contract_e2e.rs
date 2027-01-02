@@ -3,6 +3,7 @@
 
 use std::str::FromStr;
 
+use hekatekey_identity::otp::ImportedOtp;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_identity::storage::Storage;
@@ -363,6 +364,7 @@ async fn a_factor_goes_while_its_account_is_deleted() {
         return;
     };
     let storage = hekatekey_postgres::storage(pool.clone());
+    storage.mfa.install_seed_key(&[7; 32]);
     let org = storage.orgs.create_organization("Acme").await;
     let org = org.unwrap().org_id;
     for factor in ["authenticator", "backup codes", "passkey"] {
@@ -371,15 +373,15 @@ async fn a_factor_goes_while_its_account_is_deleted() {
         let created = storage.orgs.upsert_user(user, Some(&email), None).await;
         created.unwrap();
         let passkey = Uuid::now_v7();
-        let totp = "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
-                    VALUES ($1, $2, '', now())";
+        let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let own = [ImportedOtp::of_secret(secret)];
+        let imported = storage.mfa.import_second_factor(org, user, &own, &[]);
+        assert!(imported.await.unwrap());
         let key = "INSERT INTO hekatekey_webauthn_credentials \
                    (id, account_id, credential_id, public_key_cose, algorithm) \
                    VALUES ($2, $1, $2::text::bytea, '', -7)";
-        for (sql, id) in [(totp, org), (key, passkey)] {
-            let added = sqlx::query(sql).bind(user).bind(id).execute(&pool).await;
-            added.unwrap();
-        }
+        let added = sqlx::query(key).bind(user).bind(passkey).execute(&pool);
+        added.await.unwrap();
         let mut deleting = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
             .bind(user)

@@ -30,13 +30,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
+use hekatekey_identity::mfa::{SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
 use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, FirstFactor,
 };
 use hekatekey_identity::oidc::{
     acr_for, amr_for, amr_for_otp_with_second_factor, amr_for_passkey_with_second_factor,
+    ACR_TWO_FACTOR,
 };
+use hekatekey_identity::otp::{OtpChoice, OtpDevice, OtpEnrollment};
+use hekatekey_identity::otp_policy::OtpPolicy;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::session::Proof;
 use hekatekey_identity::webauthn::{
@@ -81,7 +84,8 @@ pub struct MfaChallengeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct MfaVerifyRequest {
     pub challenge_token: String,
-    /// A 6-digit code from the authenticator app, or an unused backup code.
+    /// A code from any of the account's authenticator apps, or an unused
+    /// backup code.
     #[serde(default)]
     pub code: String,
     /// A WebAuthn assertion instead of a code.
@@ -121,6 +125,9 @@ pub struct MfaStatus {
 pub struct MfaEnrollRequest {
     /// The account's current password.
     pub password: String,
+    /// With MFA on, for another device: a current code, or an unused backup
+    /// code.
+    pub code: Option<String>,
 }
 
 /// Shown once: the secret is also what the QR code encodes.
@@ -129,15 +136,19 @@ pub struct MfaEnrollRequest {
 pub struct MfaEnrollment {
     /// Base32, for typing into an app that cannot scan.
     pub secret: String,
-    /// `otpauth://totp/...` — render as a QR code.
+    /// `otpauth://totp/...` or `otpauth://hotp/...` — render as a QR code.
     pub otpauth_url: String,
 }
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MfaCodeRequest {
-    /// A 6-digit code from the authenticator app.
+    /// The first code of the authenticator app.
     pub code: String,
+    /// What to call the device. Another of the account's has a name of its
+    /// own.
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Proof beyond the session cookie. Give one of the two. Deliberately not
@@ -183,18 +194,41 @@ fn mfa_error(auth: &HekatekeyState, context: &'static str, e: hekatekey_core::Er
     internal_error(context, e)
 }
 
-/// Check a second-factor code for `user_id`: TOTP (replay-protected by the
-/// store) or a backup code (consumed on success). Returns the method used
+/// The policy for the one-time codes of `user_id`: that of `org_id`, or while
+/// it is not known where they sign in, the strictest of where they can.
+pub(crate) async fn otp_policy(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+) -> Result<OtpPolicy, ApiError> {
+    if let Some(org_id) = org_id {
+        return Ok(auth.org_settings(org_id).await?.otp);
+    }
+    let organizations = auth.orgs.list_organizations_for_user(user_id).await;
+    let mut policies = Vec::new();
+    for organization in organizations.map_err(|e| internal_error("listing organizations", e))? {
+        policies.push(auth.org_settings(organization.org_id).await?.otp);
+    }
+    Ok(OtpPolicy::strictest(policies))
+}
+
+/// Check a second-factor code for `user_id`, who signs in to `org_id` if that
+/// is known: one of the authenticator app `device`, whose reuse the store
+/// prevents, or a backup code (consumed on success). Returns the method used
 /// on success.
 pub(crate) async fn check_second_factor(
     auth: &HekatekeyState,
-    user_id: Uuid,
+    (user_id, org_id): (Uuid, Option<Uuid>),
+    device: OtpChoice,
     raw_code: &str,
 ) -> Result<Option<&'static str>, ApiError> {
     let code = SecondFactorCode::classify(raw_code);
     let mfa = &auth.hardening.mfa;
     let ok = match &code {
-        SecondFactorCode::Totp(totp) => mfa.verify_totp_code(user_id, totp).await,
+        SecondFactorCode::Totp(totp) => {
+            let check = otp_policy(auth, user_id, org_id).await?.check(device);
+            mfa.verify_totp_code(user_id, totp, &check).await
+        }
         SecondFactorCode::Backup(backup) => mfa.consume_backup_code(user_id, backup).await,
     }
     .map_err(|e| mfa_error(auth, "checking a second factor", e))?;
@@ -280,7 +314,8 @@ async fn require_step_up(
             password::verify(auth, account, typed).await?
         }
         (None, Some(code)) => {
-            let passed = check_second_factor(auth, user.user_id, code)
+            let account = (user.user_id, Some(user.org_id));
+            let passed = check_second_factor(auth, account, OtpChoice::Any, code)
                 .await?
                 .is_some();
             if !passed {
@@ -691,7 +726,10 @@ pub(crate) async fn complete_challenge<'a>(
         SecondStep::Passkey(assertion) => {
             check_webauthn_second_factor(auth, &challenge, assertion).await?
         }
-        SecondStep::Code(code) => check_second_factor(auth, user_id, code).await?,
+        SecondStep::Code(code) => {
+            let account = (user_id, Some(challenge.org_id));
+            check_second_factor(auth, account, OtpChoice::Any, code).await?
+        }
     };
     let Some(method) = checked else {
         if let Err(e) = challenges
@@ -900,9 +938,10 @@ pub async fn mfa_status(
     }))
 }
 
-/// Start TOTP enrollment: a new secret, shown once. MFA is not on until
+/// Start adding an authenticator app: a new secret, shown once. It counts when
 /// `POST /auth/mfa/confirm` proves an app holds it. Starting again before
-/// confirming replaces the pending secret.
+/// confirming replaces the pending secret. With MFA on, a current code is
+/// needed besides the password.
 #[utoipa::path(
     post,
     path = "/auth/mfa/enroll",
@@ -910,8 +949,8 @@ pub async fn mfa_status(
     request_body = MfaEnrollRequest,
     responses(
         (status = 200, description = "The new secret and its otpauth URL", body = MfaEnrollment),
-        (status = 400, description = "MFA is already on; disable it first", body = ErrorResponse),
-        (status = 401, description = "Wrong password", body = ErrorResponse),
+        (status = 400, description = "MFA is on and no current code was given, or the account has as many devices as it may", body = ErrorResponse),
+        (status = 401, description = "Wrong password or code", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
@@ -928,41 +967,98 @@ pub async fn enroll_mfa(
         return Ok(refusal);
     }
     super::federated::require_own_second_factor(auth, &user).await?;
-    let step_up = MfaStepUpRequest {
-        password: Some(body.password),
-        code: None,
-    };
-    require_step_up(auth, &user, &step_up, &client, StepUpFactor::PasswordOnly).await?;
-    let enrollment = auth
+    let enabled = auth
         .hardening
         .mfa
-        .enroll_totp(user.org_id, user.user_id)
+        .is_totp_enabled(user.user_id)
         .await
-        .map_err(|e| match e.status_code() {
-            400 => ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "MFA is already on; disable it first".to_string(),
-            ),
-            _ => mfa_error(auth, "starting MFA enrollment", e),
-        })?;
-    let account = auth
-        .orgs
-        .get_user(user.user_id)
-        .await
-        .map_err(|e| internal_error("loading the user", e))?;
-    let label = super::sign_in_name::label(auth, user.org_id, &account).await?;
-    let totp_issuer = auth.global_settings().await?.hardening.totp_issuer.clone();
-    let otpauth_url = otpauth_url_for(&enrollment.secret_base32, &totp_issuer, &label)
-        .map_err(|e| internal_error("building the otpauth URL", e))?;
+        .map_err(|e| internal_error("reading MFA status", e))?;
+    let step_up = MfaStepUpRequest {
+        password: Some(body.password),
+        code: body.code,
+    };
+    require_step_up(auth, &user, &step_up, &client, StepUpFactor::PasswordOnly).await?;
+    if enabled {
+        let second = StepUpFactor::SecondFactorOnly;
+        require_step_up(auth, &user, &step_up, &client, second).await?;
+    }
+    let account = (user.user_id, user.org_id);
+    let started = start_enrollment(auth, account, enabled).await?;
+    let started = started.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "another authenticator app cannot be added now".to_string(),
+        )
+    })?;
     Ok(Json(MfaEnrollment {
-        secret: enrollment.secret_base32.clone(),
-        otpauth_url,
+        secret: started.enrollment.secret_base32.clone(),
+        otpauth_url: started.otpauth_url,
     })
     .into_response())
 }
 
-/// Confirm enrollment with the first code the app shows. Turns MFA on and
-/// returns the first set of backup codes — shown only here.
+/// A device being added, and what its QR code says.
+pub(crate) struct Enrolling {
+    pub enrollment: OtpEnrollment,
+    pub otpauth_url: String,
+}
+
+impl Enrolling {
+    /// What a page tells who types the secret in by hand.
+    pub(crate) fn parameters(&self) -> serde_json::Value {
+        let of = self.enrollment.parameters;
+        serde_json::json!({
+            "type": of.kind.as_str(),
+            "algorithm": of.algorithm.uri_name(),
+            "digits": of.digits,
+            "period": of.period,
+            "counter": of.initial_counter,
+        })
+    }
+}
+
+/// Start adding an authenticator app to `user_id`'s, by the policy of
+/// `org_id`: `additional` if the caller had the proof that needs. `None`:
+/// there is one and the caller had not, or there are as many as there may be.
+pub(crate) async fn start_enrollment(
+    auth: &HekatekeyState,
+    (user_id, org_id): (Uuid, Uuid),
+    additional: bool,
+) -> Result<Option<Enrolling>, ApiError> {
+    let policy = otp_policy(auth, user_id, Some(org_id)).await?;
+    let started = auth
+        .hardening
+        .mfa
+        .enroll_totp(org_id, user_id, policy.enrollment(additional))
+        .await;
+    let enrollment = match started {
+        Ok(enrollment) => enrollment,
+        Err(e) if e.status_code() == 400 => return Ok(None),
+        Err(e) => return Err(mfa_error(auth, "starting MFA enrollment", e)),
+    };
+    let account = auth
+        .orgs
+        .get_user(user_id)
+        .await
+        .map_err(|e| internal_error("loading the user", e))?;
+    let label = super::sign_in_name::label(auth, org_id, &account).await?;
+    let issuer = auth.global_settings().await?.hardening.totp_issuer.clone();
+    let otpauth_url = enrollment.otpauth_url(&issuer, &label);
+    Ok(Some(Enrolling {
+        enrollment,
+        otpauth_url,
+    }))
+}
+
+/// Whether a sign-in with this `amr`, if it is recent, may add another
+/// authenticator app: one that proved a second factor.
+pub(crate) fn may_add_another(amr: &[String]) -> bool {
+    acr_for(amr) == ACR_TWO_FACTOR
+}
+
+/// Confirm enrollment with the first code the app shows. The first device turns
+/// MFA on and returns the first set of backup codes, shown only here; with
+/// another, those there are stay and none are returned.
 #[utoipa::path(
     post,
     path = "/auth/mfa/confirm",
@@ -970,7 +1066,8 @@ pub async fn enroll_mfa(
     request_body = MfaCodeRequest,
     responses(
         (status = 200, description = "MFA is on; the backup codes", body = BackupCodes),
-        (status = 400, description = "Wrong code", body = ErrorResponse),
+        (status = 400, description = "Wrong code, or a second device without a label", body = ErrorResponse),
+        (status = 409, description = "Another device has this label", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor, or with the code `sign_in_again` the sign-in has ended", body = ErrorResponse),
         (status = 404, description = "No enrollment in progress", body = ErrorResponse),
         (status = 429, description = "Too many tries", body = ErrorResponse),
@@ -994,7 +1091,7 @@ pub async fn confirm_mfa(
         SecondFactorCode::Backup(_) => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "enter the 6-digit code your app shows".to_string(),
+                "enter the code your app shows".to_string(),
             ))
         }
     };
@@ -1007,12 +1104,29 @@ pub async fn confirm_mfa(
         auth,
         &client,
         account,
-        code,
+        (code, &body.label),
         evidence.proof(),
     ))
     .await?
     {
-        Confirmed::Done => {}
+        Confirmed::First => {}
+        Confirmed::Another => {
+            enrolled(auth, &client, account, None).await;
+            let backup_codes = Vec::new();
+            return Ok(Json(BackupCodes { backup_codes }).into_response());
+        }
+        Confirmed::LabelMissing => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "give this device a name".to_string(),
+            ))
+        }
+        Confirmed::LabelTaken => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "another device has this name".to_string(),
+            ))
+        }
         Confirmed::Wrong => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -1029,7 +1143,7 @@ pub async fn confirm_mfa(
         Confirmed::TooManyTries => return Err(too_many_attempts()),
     }
     let backup_codes = fresh_backup_codes(auth, &user).await?;
-    enrolled(auth, &client, user.user_id, user.org_id, backup_codes.len()).await;
+    enrolled(auth, &client, account, Some(backup_codes.len())).await;
     Ok(Json(BackupCodes { backup_codes }).into_response())
 }
 
@@ -1039,7 +1153,14 @@ const ENROLLMENT_TRIES: u32 = 10;
 
 /// How a first code ended.
 pub(crate) enum Confirmed {
-    Done,
+    /// The account's first device: it had no second factor by app before.
+    First,
+    /// One beside others.
+    Another,
+    /// Another device needs a name.
+    LabelMissing,
+    /// Another device has the name.
+    LabelTaken,
     Wrong,
     /// There is nothing to confirm.
     NotStarted,
@@ -1048,14 +1169,14 @@ pub(crate) enum Confirmed {
     TooManyTries,
 }
 
-/// Turn on the authenticator app `user_id` is setting up in `org_id`, if
-/// `code` is its first one and `proof` still holds. The tries are counted for
+/// Turn on the authenticator app `user_id` is setting up in `org_id`, called
+/// `label`, if `code` is its first one and `proof` still holds. The tries are counted for
 /// the account: another sign-in or another address does not give more.
 pub(crate) async fn confirm_enrollment(
     auth: &HekatekeyState,
     client: &ClientContext,
     (user_id, org_id): (Uuid, Uuid),
-    code: &str,
+    (code, label): (&str, &str),
     proof: Proof,
 ) -> Result<Confirmed, ApiError> {
     let _turn = turn(auth, user_id).await;
@@ -1070,14 +1191,24 @@ pub(crate) async fn confirm_enrollment(
     {
         return Ok(Confirmed::TooManyTries);
     }
-    let confirmed = auth
-        .hardening
-        .mfa
-        .confirm_totp_enrollment_with_proof(org_id, user_id, code, proof)
+    let mfa = &auth.hardening.mfa;
+    let confirmed = mfa
+        .confirm_totp_enrollment_with_proof(org_id, user_id, (code, label), proof)
         .await;
     match confirmed {
-        Ok(true) => Ok(Confirmed::Done),
-        Ok(false) => Ok(Confirmed::SignInEnded),
+        Ok(Some(device)) => {
+            let devices = mfa.otp_devices(user_id).await;
+            let devices = devices.map_err(|e| internal_error("listing devices", e))?;
+            let others = devices.iter().any(|other| other.id != device);
+            Ok(if others {
+                Confirmed::Another
+            } else {
+                Confirmed::First
+            })
+        }
+        Ok(None) => Ok(Confirmed::SignInEnded),
+        Err(e) if e.status_code() == 400 => Ok(Confirmed::LabelMissing),
+        Err(e) if e.status_code() == 409 => Ok(Confirmed::LabelTaken),
         Err(e) if e.status_code() == 403 => Ok(Confirmed::Wrong),
         Err(e) if e.status_code() == 404 => Ok(Confirmed::NotStarted),
         Err(e) => Err(mfa_error(auth, "confirming MFA enrollment", e)),
@@ -1085,14 +1216,14 @@ pub(crate) async fn confirm_enrollment(
 }
 
 /// Tell the audit log and the event streams that `user_id` turned on an
-/// authenticator app.
+/// authenticator app, with so many `first_codes` if it is their first.
 pub(crate) async fn enrolled(
     auth: &HekatekeyState,
     client: &ClientContext,
-    user_id: Uuid,
-    org_id: Uuid,
-    backup_codes: usize,
+    (user_id, org_id): (Uuid, Uuid),
+    first_codes: Option<usize>,
 ) {
+    let backup_codes = first_codes.unwrap_or_default();
     record(
         auth,
         client
@@ -1111,7 +1242,49 @@ pub(crate) async fn enrolled(
         "An authenticator app was enrolled",
     )
     .await;
-    crate::ssf::events::assurance_changed(auth, user_id, 1, 2).await;
+    if first_codes.is_some() {
+        crate::ssf::events::assurance_changed(auth, user_id, 1, 2).await;
+    }
+}
+
+/// Remove `device` of the signed-in `user_id`, who proved what that needs.
+/// Whether it was still there.
+pub(crate) async fn remove_device(
+    auth: &HekatekeyState,
+    client: &ClientContext,
+    org_id: Uuid,
+    user_id: Uuid,
+    device: &OtpDevice,
+) -> Result<bool, ApiError> {
+    let mfa = &auth.hardening.mfa;
+    let removed = mfa.remove_otp_device(user_id, device.id).await;
+    if !removed.map_err(|e| internal_error("removing an authenticator app", e))? {
+        return Ok(false);
+    }
+    let left = mfa.is_totp_enabled(user_id).await;
+    let left = left.map_err(|e| internal_error("reading MFA status", e))?;
+    record(
+        auth,
+        client
+            .event(AuditEventType::MfaDisabled)
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(serde_json::json!({ "device": device.id, "others": left })),
+    )
+    .await;
+    crate::ssf::events::credential_changed(
+        auth,
+        user_id,
+        CredentialType::App,
+        CredentialChangeType::Delete,
+        InitiatingEntity::User,
+        "An authenticator app was removed",
+    )
+    .await;
+    if !left {
+        crate::ssf::events::assurance_changed(auth, user_id, 2, 1).await;
+    }
+    Ok(true)
 }
 
 /// Turn MFA off. When MFA is active, requires a current TOTP code or unused

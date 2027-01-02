@@ -267,7 +267,6 @@ async fn scopes_roles_service_accounts_and_orphans_respect_liveness_and_lineariz
         .unwrap();
     let dates = keycloak.credential_dates(ada).await.unwrap();
     assert!(dates.password.is_some());
-    assert!(dates.totp_confirmed_at.is_none());
 
     let group = groups.create_group(org, "ops", None).await.unwrap();
     keycloak

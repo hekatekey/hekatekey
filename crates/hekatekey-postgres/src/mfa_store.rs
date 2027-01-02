@@ -1,26 +1,51 @@
-//! [`PgMfaStore`] — implements [`hekatekey_identity::mfa::MfaStore`] against
-//! `hekatekey_mfa`/`hekatekey_mfa_backup_codes` (see
-//! `schema.rs`). Every RFC 6238 computation (secret generation, code
-//! checking) is delegated to `hekatekey_identity::mfa`'s pure functions —
-//! this file's own job is exactly the storage orchestration those
-//! functions don't do themselves: persisting the pending/confirmed secret,
-//! and enforcing replay prevention with a single atomic `UPDATE` per
-//! accepted code (see [`verify_totp_code`](PgMfaStore::verify_totp_code)'s
-//! doc comment for why that has to be one round trip, not a
-//! check-then-write pair).
+//! [`PgMfaStore`]: [`MfaStore`] over `hekatekey_mfa`, one row per user with
+//! their [`OtpAccount`], and `hekatekey_mfa_backup_codes`. What a code or a
+//! label may be is decided there; here the row is locked, read, changed and
+//! written in one transaction, so that two requests with one code do not both
+//! count.
+
+use std::collections::HashSet;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_second_factors::mfa_to_store;
 use hekatekey_identity::mfa::{
-    check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
-    verify_backup_code_hash, MfaStore, TotpEnrollment,
+    generate_backup_code_plaintext, hash_backup_code, verify_backup_code_hash, MfaStore,
+};
+use hekatekey_identity::otp::{
+    ImportedOtp, NewOtp, OtpAccount, OtpCheck, OtpDevice, OtpEnrollment,
 };
 use hekatekey_identity::session::Proof;
-use hekatekey_identity::totp_seed::TotpSeedKeeper;
-use sqlx::{PgConnection, PgPool, Row};
+use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+/// Each user's devices in one document, where there was one secret a row. An
+/// enrollment that waited for its first code starts again.
+pub(crate) const OTP_DEVICES_MIGRATION: &str = "\
+ALTER TABLE hekatekey_mfa
+    ADD COLUMN IF NOT EXISTS otp JSONB,
+    ADD COLUMN IF NOT EXISTS secret_base32 TEXT,
+    ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS last_accepted_counter BIGINT;
+UPDATE hekatekey_mfa SET otp = jsonb_build_object('pending', NULL, 'devices',
+    CASE WHEN confirmed_at IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object(
+        'id', gen_random_uuid(),
+        'label', '',
+        'parameters', jsonb_build_object('type', 'totp', 'algorithm', 'HmacSHA1',
+            'digits', 6, 'period', 30, 'initialCounter', 0),
+        'secret', secret_base32,
+        'nextCounter', GREATEST(COALESCE(last_accepted_counter + 1, 0), 0),
+        'createdAt', to_char(confirmed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+    )) END)
+WHERE otp IS NULL;
+ALTER TABLE hekatekey_mfa
+    ALTER COLUMN otp SET NOT NULL,
+    DROP COLUMN secret_base32,
+    DROP COLUMN confirmed_at,
+    DROP COLUMN last_accepted_counter,
+    DROP COLUMN IF EXISTS sign_ins_since;
+";
 
 pub struct PgMfaStore {
     pool: PgPool,
@@ -35,26 +60,139 @@ impl PgMfaStore {
         }
     }
 
-    /// Replace a seed `stored` as it came with a sealed one, unless it has
-    /// changed meanwhile.
-    async fn seal_stored(&self, user_id: Uuid, stored: &str) -> Result<u64, Error> {
-        let sealed = self.seeds.seal(user_id, stored)?;
-        sqlx::query(
-            "UPDATE hekatekey_mfa SET secret_base32 = $3 \
-             WHERE user_id = $1 AND secret_base32 = $2",
+    /// Finish the enrollment of `user_id`, whose account `tx` has locked.
+    async fn confirm(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: Uuid,
+        (code, label): (&str, &str),
+    ) -> Result<Uuid, Error> {
+        let since = sign_ins_since(tx, user_id).await?;
+        let mut own = load(tx, user_id)
+            .await?
+            .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
+        let open = |stored: &str| self.seeds.open(user_id, stored);
+        let device = own.confirm(code, label, since, Utc::now(), &open)?;
+        save(tx, user_id, &own).await?;
+        Ok(device)
+    }
+
+    /// Change what `user_id` has and save it if `change` says so.
+    async fn change<T>(
+        &self,
+        user_id: Uuid,
+        change: impl FnOnce(&mut OtpAccount) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let Some(mut own) = load(&mut tx, user_id).await? else {
+            return Ok(None);
+        };
+        let Some(done) = change(&mut own)? else {
+            return Ok(None);
+        };
+        save(&mut tx, user_id, &own).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(done))
+    }
+
+    /// What `user_id` has, to look at.
+    async fn current(&self, user_id: Uuid) -> Result<OtpAccount, Error> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT otp::text FROM hekatekey_mfa WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        stored.map_or_else(
+            || Ok(OtpAccount::default()),
+            |own| OtpAccount::from_json(&own),
         )
-        .bind(user_id)
-        .bind(stored)
-        .bind(sealed)
-        .execute(&self.pool)
-        .await
-        .map(|done| done.rows_affected())
-        .map_err(db_err)
     }
 }
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
+}
+
+/// What `user_id` has, its row locked until `conn`'s transaction ends.
+async fn load(conn: &mut PgConnection, user_id: Uuid) -> Result<Option<OtpAccount>, Error> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT otp::text FROM hekatekey_mfa WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(db_err)?;
+    stored.map(|own| OtpAccount::from_json(&own)).transpose()
+}
+
+/// Write what [`load`] read.
+async fn save(conn: &mut PgConnection, user_id: Uuid, own: &OtpAccount) -> Result<(), Error> {
+    sqlx::query("UPDATE hekatekey_mfa SET otp = $2::jsonb, updated_at = now() WHERE user_id = $1")
+        .bind(user_id)
+        .bind(own.to_json()?)
+        .execute(conn)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Delete the devices of `user_id` and, by their foreign key, the backup
+/// codes.
+async fn delete(conn: &mut PgConnection, user_id: Uuid) -> Result<(), Error> {
+    sqlx::query("DELETE FROM hekatekey_mfa WHERE user_id = $1")
+        .bind(user_id)
+        .execute(conn)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// When the account's sign-ins in progress were ended last. Locks the account
+/// so that an event that ends them is before `conn`'s transaction or after it.
+async fn sign_ins_since(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, Error> {
+    sqlx::query_scalar(
+        "SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1 FOR KEY SHARE",
+    )
+    .bind(user_id)
+    .fetch_optional(conn)
+    .await
+    .map(Option::flatten)
+    .map_err(db_err)
+}
+
+/// Seal the secrets in rows `org_id` has, or anyone, that are stored as they
+/// came. Returns how many rows had any.
+pub(crate) async fn seal_stored(
+    conn: &mut PgConnection,
+    org_id: Option<Uuid>,
+    seeds: &TotpSeedKeeper,
+) -> Result<u64, Error> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, otp::text FROM hekatekey_mfa \
+         WHERE ($1::uuid IS NULL OR org_id = $1) AND ( \
+             NOT starts_with(otp #>> '{pending,secret}', $2) \
+             OR EXISTS (SELECT 1 FROM jsonb_array_elements(otp -> 'devices') AS d \
+                        WHERE NOT starts_with(d ->> 'secret', $2))) \
+         ORDER BY user_id FOR NO KEY UPDATE",
+    )
+    .bind(org_id)
+    .bind(SEALED_PREFIX)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    let mut sealed = 0;
+    for (user_id, stored) in rows {
+        let mut own = OtpAccount::from_json(&stored)?;
+        let seal = |secret: &str| seeds.seal(user_id, secret);
+        if own.seal(TotpSeedKeeper::is_sealed, &seal)? {
+            save(conn, user_id, &own).await?;
+            sealed += 1;
+        }
+    }
+    Ok(sealed)
 }
 
 /// Add backup codes, given as hashes, to those of `user_id`.
@@ -87,28 +225,31 @@ pub(crate) async fn is_enrolled(
         .await
 }
 
-/// Store the second factor `user_id` had on another server, whose secret is
-/// `stored` as this one keeps it. Returns whether they had none here.
+/// Store the second factors `user_id` had on another server: `own`, as this
+/// one keeps it, and the hashes of backup codes. Returns whether they had none
+/// here.
 pub(crate) async fn insert_imported(
     conn: &mut PgConnection,
     (org_id, user_id): (Uuid, Uuid),
-    (stored, confirmed): (&str, bool),
+    own: &OtpAccount,
     backup_code_hashes: &[String],
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, Error> {
     let inserted = sqlx::query(
-        "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
-         VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END) ON CONFLICT (user_id) DO NOTHING",
+        "INSERT INTO hekatekey_mfa (user_id, org_id, otp) VALUES ($1, $2, $3::jsonb) \
+         ON CONFLICT (user_id) DO NOTHING",
     )
     .bind(user_id)
     .bind(org_id)
-    .bind(stored)
-    .bind(confirmed)
+    .bind(own.to_json()?)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(db_err)?;
     if inserted.rows_affected() == 0 {
         return Ok(false);
     }
-    insert_backup_codes(conn, user_id, backup_code_hashes).await?;
+    insert_backup_codes(conn, user_id, backup_code_hashes)
+        .await
+        .map_err(db_err)?;
     Ok(true)
 }
 
@@ -119,114 +260,69 @@ impl MfaStore for PgMfaStore {
     }
 
     async fn seal_stored_seeds(&self) -> Result<u64, Error> {
-        let rows: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT user_id, secret_base32 FROM hekatekey_mfa")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(db_err)?;
-        let mut sealed = 0;
-        for (user_id, stored) in rows {
-            if !TotpSeedKeeper::is_sealed(&stored) {
-                sealed += self.seal_stored(user_id, &stored).await?;
-            }
-        }
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let sealed = seal_stored(&mut tx, None, &self.seeds).await?;
+        tx.commit().await.map_err(db_err)?;
         Ok(sealed)
     }
 
-    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
-    async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
-        let enrollment = generate_totp_enrollment(&user_id.to_string())?;
+    #[tracing::instrument(skip(self, new), fields(%org_id, %user_id))]
+    async fn enroll_totp(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        new: NewOtp,
+    ) -> Result<OtpEnrollment, Error> {
+        let enrollment = OtpEnrollment::generate(new.parameters);
         let sealed = self.seeds.seal(user_id, &enrollment.secret_base32)?;
-
-        // ON CONFLICT DO UPDATE ... WHERE confirmed_at IS NULL: if a
-        // CONFIRMED enrollment already exists for this user, the WHERE
-        // guard makes the update a no-op (0 rows returned) instead of
-        // silently overwriting an active secret — see the trait doc
-        // comment on why re-enrolling over an active setup must go through
-        // disable_totp first.
-        let row = sqlx::query(
-            "INSERT INTO hekatekey_mfa \
-                (user_id, org_id, secret_base32, confirmed_at, last_accepted_counter, \
-                 sign_ins_since) \
-             VALUES ($1, $2, $3, NULL, NULL, \
-                     (SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1)) \
-             ON CONFLICT (user_id) DO UPDATE \
-                SET org_id = EXCLUDED.org_id, \
-                    secret_base32 = EXCLUDED.secret_base32, \
-                    confirmed_at = NULL, \
-                    last_accepted_counter = NULL, \
-                    sign_ins_since = EXCLUDED.sign_ins_since, \
-                    updated_at = now() \
-                WHERE hekatekey_mfa.confirmed_at IS NULL \
-             RETURNING user_id",
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let since = sign_ins_since(&mut tx, user_id).await?;
+        sqlx::query(
+            "INSERT INTO hekatekey_mfa (user_id, org_id, otp) VALUES ($1, $2, $3::jsonb) \
+             ON CONFLICT (user_id) DO NOTHING",
         )
         .bind(user_id)
         .bind(org_id)
-        .bind(sealed)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        if row.is_none() {
-            return Err(Error::Validation {
-                field: "mfa".to_string(),
-                message: "TOTP is already enabled for this user — disable it before re-enrolling"
-                    .to_string(),
-            });
-        }
-
-        Ok(enrollment)
-    }
-
-    #[tracing::instrument(skip(self, code), fields(%user_id))]
-    async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        // An event that ends sign-ins is before this or after it.
-        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR KEY SHARE")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        // Begun by a sign-in that has not ended since.
-        let row = sqlx::query(
-            "SELECT m.secret_base32 FROM hekatekey_mfa m \
-             JOIN hekatekey_users u ON u.user_id = m.user_id \
-                AND u.sign_ins_since IS NOT DISTINCT FROM m.sign_ins_since \
-             WHERE m.user_id = $1 AND m.confirmed_at IS NULL FOR UPDATE OF m",
-        )
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
-
-        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
-        let secret_base32 = self.seeds.open(user_id, &stored)?;
-
-        let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
-            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
-
-        sqlx::query(
-            "UPDATE hekatekey_mfa \
-             SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
-             WHERE user_id = $1 AND confirmed_at IS NULL",
-        )
-        .bind(user_id)
-        .bind(matched_counter as i64)
+        .bind(OtpAccount::default().to_json()?)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+        let mut own = load(&mut tx, user_id)
+            .await?
+            .ok_or_else(|| Error::Conflict("the second factor is being removed".to_string()))?;
+        own.enroll(new, sealed, since, Utc::now())?;
+        save(&mut tx, user_id, &own).await?;
+        sqlx::query("UPDATE hekatekey_mfa SET org_id = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(org_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(enrollment)
     }
 
-    #[tracing::instrument(skip(self, code, proof), fields(%org_id, %user_id))]
+    #[tracing::instrument(skip_all, fields(%user_id))]
+    async fn confirm_totp_enrollment(
+        &self,
+        user_id: Uuid,
+        code: &str,
+        label: &str,
+    ) -> Result<Uuid, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let device = self.confirm(&mut tx, user_id, (code, label)).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(device)
+    }
+
+    #[tracing::instrument(skip_all, fields(%org_id, %user_id))]
     async fn confirm_totp_enrollment_with_proof(
         &self,
         org_id: Uuid,
         user_id: Uuid,
-        code: &str,
+        first: (&str, &str),
         proof: Proof,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Uuid>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         // Same lock order as PgSessionStore::create_session, so any event
         // that ends sign-ins or changes the password is before this or after it.
@@ -243,7 +339,7 @@ impl MfaStore for PgMfaStore {
         .await
         .map_err(db_err)?;
         if orgs == 0 || users == 0 || members == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         // Another statement: it sees what was committed while this one waited.
         let access = crate::admin_store::access_state(&mut tx, Some(user_id), org_id).await?;
@@ -254,145 +350,117 @@ impl MfaStore for PgMfaStore {
                 .await
                 .map_err(db_err)?;
         if access.is_blocked() || !proof.holds(&access, password_set_at) {
-            return Ok(false);
+            return Ok(None);
         }
-        // Begun by a sign-in that has not ended since.
-        let row = sqlx::query(
-            "SELECT m.secret_base32 FROM hekatekey_mfa m \
-             JOIN hekatekey_users u ON u.user_id = m.user_id \
-                AND u.sign_ins_since IS NOT DISTINCT FROM m.sign_ins_since \
-             WHERE m.user_id = $1 AND m.confirmed_at IS NULL FOR UPDATE OF m",
-        )
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
-
-        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
-        let secret_base32 = self.seeds.open(user_id, &stored)?;
-
-        let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
-            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
-
-        sqlx::query(
-            "UPDATE hekatekey_mfa \
-             SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
-             WHERE user_id = $1 AND confirmed_at IS NULL",
-        )
-        .bind(user_id)
-        .bind(matched_counter as i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let device = self.confirm(&mut tx, user_id, first).await?;
         tx.commit().await.map_err(db_err)?;
-        Ok(true)
+        Ok(Some(device))
     }
 
-    #[tracing::instrument(skip(self, code), fields(%user_id))]
-    async fn verify_totp_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
-        let row = sqlx::query(
-            "SELECT secret_base32 FROM hekatekey_mfa \
-             WHERE user_id = $1 AND confirmed_at IS NOT NULL",
-        )
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        let Some(row) = row else {
-            // No active TOTP at all — see the trait doc comment: Ok(false),
-            // not an error.
-            return Ok(false);
-        };
-        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
-        let secret_base32 = self.seeds.open(user_id, &stored)?;
-
-        let Some(matched_counter) = check_totp_code(&secret_base32, code, Utc::now())? else {
-            return Ok(false);
-        };
-
-        // Single atomic UPDATE does both the replay check AND the write:
-        // the counter must be strictly newer than the last accepted one,
-        // so the row is NOT updated (rows_affected is 0) when this code's
-        // step was already accepted OR is older than one that was. Only
-        // "not the same counter" would let a used code be accepted again
-        // after an older code inside the skew window moved the counter
-        // back (RFC 6238 §5.2: a code is accepted once). The single
-        // statement also stops two concurrent requests replaying the same
-        // code from both returning `Ok(true)`.
-        let result = sqlx::query(
-            "UPDATE hekatekey_mfa \
-             SET last_accepted_counter = $2, updated_at = now() \
-             WHERE user_id = $1 \
-               AND confirmed_at IS NOT NULL \
-               AND secret_base32 = $3 \
-               AND (last_accepted_counter IS NULL OR last_accepted_counter < $2)",
-        )
-        .bind(user_id)
-        .bind(matched_counter as i64)
-        .bind(&stored)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        Ok(result.rows_affected() == 1)
+    #[tracing::instrument(skip_all, fields(%user_id))]
+    async fn verify_totp_code(
+        &self,
+        user_id: Uuid,
+        code: &str,
+        check: &OtpCheck,
+    ) -> Result<bool, Error> {
+        let open = |stored: &str| self.seeds.open(user_id, stored);
+        let verified = self.change(user_id, |own| own.verify(code, check, Utc::now(), &open));
+        Ok(verified.await?.is_some())
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
-        // Backup codes cascade via the FK in schema.rs (they reference
-        // hekatekey_mfa.user_id, not hekatekey_users) — one
-        // statement is enough.
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         // Before what refers to it, as whoever deletes the account does.
         let account = crate::session_store::SignInsOf::Account(user_id);
         account.lock(&mut tx).await.map_err(db_err)?;
-        sqlx::query("DELETE FROM hekatekey_mfa WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        delete(&mut tx, user_id).await?;
         crate::session_store::end_sign_ins(&mut tx, user_id)
             .await
             .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        // No-op if no row existed — see the trait doc comment.
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {
-        let row = sqlx::query("SELECT confirmed_at FROM hekatekey_mfa WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
+        Ok(self.current(user_id).await?.is_enabled())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn otp_devices(&self, user_id: Uuid) -> Result<Vec<OtpDevice>, Error> {
+        Ok(self.current(user_id).await?.devices())
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn with_otp_device(&self, user_ids: &[Uuid]) -> Result<HashSet<Uuid>, Error> {
+        let found: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM hekatekey_mfa \
+             WHERE user_id = ANY($1) AND otp @? '$.devices[0]'",
+        )
+        .bind(user_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(found.into_iter().collect())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id, %device))]
+    async fn remove_otp_device(&self, user_id: Uuid, device: Uuid) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
+        let Some(mut own) = load(&mut tx, user_id).await? else {
+            return Ok(false);
+        };
+        if !own.remove(device) {
+            return Ok(false);
+        }
+        if own.is_enabled() {
+            save(&mut tx, user_id, &own).await?;
+        } else {
+            delete(&mut tx, user_id).await?;
+        }
+        crate::session_store::end_sign_ins(&mut tx, user_id)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
 
-        match row {
-            None => Ok(false),
-            Some(row) => {
-                let confirmed_at: Option<chrono::DateTime<Utc>> =
-                    row.try_get("confirmed_at").map_err(db_err)?;
-                Ok(confirmed_at.is_some())
-            }
-        }
+    #[tracing::instrument(skip(self, label), fields(%user_id, %device))]
+    async fn rename_otp_device(
+        &self,
+        user_id: Uuid,
+        device: Uuid,
+        label: &str,
+    ) -> Result<bool, Error> {
+        let rename = |own: &mut OtpAccount| Ok(own.rename(device, label)?.then_some(()));
+        Ok(self.change(user_id, rename).await?.is_some())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id, %device))]
+    async fn move_otp_device(
+        &self,
+        user_id: Uuid,
+        device: Uuid,
+        after: Option<Uuid>,
+    ) -> Result<bool, Error> {
+        let reorder = |own: &mut OtpAccount| Ok(own.reorder(device, after).then_some(()));
+        Ok(self.change(user_id, reorder).await?.is_some())
     }
 
     #[tracing::instrument(skip(self), fields(%user_id, count))]
     async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
         let inactive = || Error::Validation {
             field: "mfa".to_string(),
-            message: "backup codes require an active TOTP enrollment".to_string(),
+            message: "backup codes require an authenticator app".to_string(),
         };
-        let active = "SELECT secret_base32 FROM hekatekey_mfa \
-                      WHERE user_id = $1 AND confirmed_at IS NOT NULL";
-        let asked_for: Option<String> = sqlx::query_scalar(active)
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
-        let asked_for = asked_for.ok_or_else(inactive)?;
+        let asked_for = self.current(user_id).await?;
+        if !asked_for.is_enabled() {
+            return Err(inactive());
+        }
 
         let plaintext_codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
@@ -414,13 +482,9 @@ impl MfaStore for PgMfaStore {
         // Before what refers to it, as whoever deletes the account does.
         let account = crate::session_store::SignInsOf::Account(user_id);
         account.lock(&mut tx).await.map_err(db_err)?;
-        // The enrollment they were asked for, not a later one.
-        let current: Option<String> = sqlx::query_scalar(&format!("{active} FOR UPDATE"))
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        if current != Some(asked_for) {
+        // Of the devices they were asked for with, not of later ones.
+        let current = load(&mut tx, user_id).await?;
+        if !current.is_some_and(|current| current.has_all_of(&asked_for)) {
             return Err(inactive());
         }
         // Regenerating REPLACES the whole set outright — see the trait doc
@@ -510,31 +574,25 @@ impl MfaStore for PgMfaStore {
         Ok(unused.clamp(0, u32::MAX as i64) as u32)
     }
 
-    #[tracing::instrument(skip(self, totp_secret_base32, backup_code_hashes), fields(%org_id, %user_id))]
+    #[tracing::instrument(skip_all, fields(%org_id, %user_id))]
     async fn import_second_factor(
         &self,
         org_id: Uuid,
         user_id: Uuid,
-        totp_secret_base32: Option<&str>,
+        devices: &[ImportedOtp],
         backup_code_hashes: &[String],
     ) -> Result<bool, Error> {
-        let own = mfa_to_store(totp_secret_base32, !backup_code_hashes.is_empty())?;
-        let Some(own) = own else {
+        if devices.is_empty() && backup_code_hashes.is_empty() {
             return Ok(false);
-        };
-        let sealed = self.seeds.seal(user_id, &own.secret_base32)?;
+        }
+        let seal = |secret: &str| self.seeds.seal(user_id, secret);
+        let own = OtpAccount::of_import(devices, Utc::now(), &seal)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         // Before what refers to it, as whoever deletes the account does.
         let account = crate::session_store::SignInsOf::Account(user_id);
         account.lock(&mut tx).await.map_err(db_err)?;
-        let imported = insert_imported(
-            &mut tx,
-            (org_id, user_id),
-            (&sealed, own.confirmed),
-            backup_code_hashes,
-        )
-        .await
-        .map_err(db_err)?;
+        let imported =
+            insert_imported(&mut tx, (org_id, user_id), &own, backup_code_hashes).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(imported)
     }

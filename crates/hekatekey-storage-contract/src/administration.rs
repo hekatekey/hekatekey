@@ -221,9 +221,13 @@ pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
         .await
         .unwrap();
 
-    let enrolled = stores.mfa.enroll_totp(here, user).await.unwrap();
+    let enrolled = stores
+        .mfa
+        .enroll_totp(here, user, Default::default())
+        .await
+        .unwrap();
     let code = generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap();
-    let confirmed = stores.mfa.confirm_totp_enrollment(user, &code).await;
+    let confirmed = stores.mfa.confirm_totp_enrollment(user, &code, "").await;
     confirmed.unwrap();
 
     // Whether a sign-in begun before `event` ends: here, there, and of
@@ -345,14 +349,17 @@ pub async fn a_second_factor_is_confirmed_by_the_sign_in_that_began_it(stores: &
     let user = member.user_id;
     let mfa = &stores.mfa;
     let begin = async || {
-        let enrolled = mfa.enroll_totp(org.org_id, user).await.unwrap();
+        let enrolled = mfa
+            .enroll_totp(org.org_id, user, Default::default())
+            .await
+            .unwrap();
         generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap()
     };
     for event in 0..2 {
         let code = begin().await;
         let ended = stores.sessions.end_sign_ins(user, None).await;
         ended.unwrap();
-        let refused = mfa.confirm_totp_enrollment(user, &code).await;
+        let refused = mfa.confirm_totp_enrollment(user, &code, "").await;
         assert!(refused.unwrap_err().is_not_found(), "{event}");
         assert!(!mfa.is_totp_enabled(user).await.unwrap(), "{event}");
     }
@@ -360,14 +367,14 @@ pub async fn a_second_factor_is_confirmed_by_the_sign_in_that_began_it(stores: &
     let code = begin().await;
     stores.sessions.end_sign_ins(user, None).await.unwrap();
     let proof = proof_now(stores, user).await;
-    let refused = mfa.confirm_totp_enrollment_with_proof(org.org_id, user, &code, proof);
+    let refused = mfa.confirm_totp_enrollment_with_proof(org.org_id, user, (&code, ""), proof);
     assert!(refused.await.unwrap_err().is_not_found());
     assert!(!mfa.is_totp_enabled(user).await.unwrap());
     // One begun after it counts, and what ends elsewhere leaves it alone.
     let code = begin().await;
     let ended = stores.sessions.end_sign_ins(user, Some(org.org_id)).await;
     ended.unwrap();
-    mfa.confirm_totp_enrollment(user, &code).await.unwrap();
+    mfa.confirm_totp_enrollment(user, &code, "").await.unwrap();
     assert!(mfa.is_totp_enabled(user).await.unwrap());
 }
 
@@ -379,7 +386,10 @@ pub async fn a_second_factor_is_not_confirmed_by_a_proof_that_ended(stores: &Sto
     let (other, _) = seeded_org(&stores.orgs, "Other").await;
     let mfa = &stores.mfa;
     let begin = async || {
-        let enrolled = mfa.enroll_totp(org, user).await.unwrap();
+        let enrolled = mfa
+            .enroll_totp(org, user, Default::default())
+            .await
+            .unwrap();
         generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap()
     };
     for event in ["signed out here", "suspended", "password changed"] {
@@ -399,8 +409,8 @@ pub async fn a_second_factor_is_not_confirmed_by_a_proof_that_ended(stores: &Sto
             }
         }
         let code = begin().await;
-        let confirmed = mfa.confirm_totp_enrollment_with_proof(org, user, &code, proof);
-        assert!(!confirmed.await.unwrap(), "{event}");
+        let confirmed = mfa.confirm_totp_enrollment_with_proof(org, user, (&code, ""), proof);
+        assert!(confirmed.await.unwrap().is_none(), "{event}");
         assert!(!mfa.is_totp_enabled(user).await.unwrap(), "{event}");
         if event == "suspended" {
             let restored = stores.admin.set_member_suspended(org, user, false);
@@ -410,12 +420,12 @@ pub async fn a_second_factor_is_not_confirmed_by_a_proof_that_ended(stores: &Sto
     let proof = proof_now(stores, user).await;
     let code = begin().await;
     // Not of an organization the account is no member of.
-    let elsewhere = mfa.confirm_totp_enrollment_with_proof(other.org_id, user, &code, proof);
-    assert!(!elsewhere.await.unwrap());
-    let wrong = mfa.confirm_totp_enrollment_with_proof(org, user, "000000", proof);
+    let elsewhere = mfa.confirm_totp_enrollment_with_proof(other.org_id, user, (&code, ""), proof);
+    assert!(elsewhere.await.unwrap().is_none());
+    let wrong = mfa.confirm_totp_enrollment_with_proof(org, user, ("000000", ""), proof);
     assert!(matches!(wrong.await, Err(Error::Forbidden(_))));
-    let confirmed = mfa.confirm_totp_enrollment_with_proof(org, user, &code, proof);
-    assert!(confirmed.await.unwrap());
+    let confirmed = mfa.confirm_totp_enrollment_with_proof(org, user, (&code, ""), proof);
+    assert!(confirmed.await.unwrap().is_some());
     assert!(mfa.is_totp_enabled(user).await.unwrap());
 }
 

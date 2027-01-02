@@ -29,11 +29,12 @@ use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::lockout::FailedFactor;
-use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
+use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, FirstFactor,
 };
 use hekatekey_identity::oidc::amr_for;
+use hekatekey_identity::otp::OtpChoice;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -242,6 +243,19 @@ pub(super) async fn handle(
         }
         "/signing-in/totp/confirm" => {
             post_confirm_totp(
+                state,
+                realm,
+                &session,
+                &client_ctx,
+                locale,
+                referrer.as_ref(),
+                &csrf,
+                &params,
+            )
+            .await
+        }
+        "/signing-in/totp/rename" => {
+            post_rename_totp(
                 state,
                 realm,
                 &session,
@@ -1126,6 +1140,7 @@ async fn render_console_with_extra(
         "setup_totp": with_referrer(format!("{base}/signing-in/totp/setup"), referrer),
         "confirm_totp": with_referrer(format!("{base}/signing-in/totp/confirm"), referrer),
         "disable_totp": with_referrer(format!("{base}/signing-in/totp/disable"), referrer),
+        "rename_totp": with_referrer(format!("{base}/signing-in/totp/rename"), referrer),
         "delete_passkey": with_referrer(format!("{base}/signing-in/passkeys/delete"), referrer),
         "sign_out_one": with_referrer(format!("{base}/device-activity/sign-out"), referrer),
         "sign_out_all": with_referrer(format!("{base}/device-activity/sign-out-all"), referrer),
@@ -1139,12 +1154,21 @@ async fn render_console_with_extra(
             .get_password_hash(session.user_id)
             .await
             .is_ok();
-        let totp_enabled = state
+        let devices: Vec<Value> = state
             .hardening
             .mfa
-            .is_totp_enabled(session.user_id)
+            .otp_devices(session.user_id)
             .await
-            .unwrap_or(false);
+            .unwrap_or_default()
+            .into_iter()
+            .map(|device| {
+                json!({
+                    "id": device.id,
+                    "label": device.label,
+                    "created_at": device.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                })
+            })
+            .collect();
         let passkeys: Vec<Value> = state
             .storage
             .webauthn
@@ -1163,11 +1187,14 @@ async fn render_console_with_extra(
             .collect();
         json!({
             "has_password": has_password,
-            "totp_enabled": totp_enabled,
+            "totp_enabled": !devices.is_empty(),
+            "otp_devices": devices,
             "passkeys": passkeys,
         })
     } else {
-        json!({ "has_password": false, "totp_enabled": false, "passkeys": [] })
+        json!({
+            "has_password": false, "totp_enabled": false, "otp_devices": [], "passkeys": [],
+        })
     };
 
     let sessions = if tab == "device-activity" {
@@ -1747,26 +1774,15 @@ async fn post_setup_totp(
         )
         .await;
     }
-    let already_enabled = match state.hardening.mfa.is_totp_enabled(session.user_id).await {
+    let another = match state.hardening.mfa.is_totp_enabled(session.user_id).await {
         Ok(enabled) => enabled,
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     };
-    if already_enabled {
-        return render_console(
-            state,
-            realm,
-            session,
-            locale,
-            "signing-in",
-            referrer,
-            csrf,
-            None,
-            None,
-            StatusCode::OK,
-        )
-        .await;
-    }
-    if !signed_in_within(session, RECENT_SIGN_IN_SECONDS) {
+    // Beside a device there is, one is only added by who proved a second
+    // factor too.
+    if !signed_in_within(session, RECENT_SIGN_IN_SECONDS)
+        || (another && !mfa_routes::may_add_another(&session.amr))
+    {
         return redirect_to_login(realm, "/signing-in", "");
     }
     match Evidence::by_session(
@@ -1781,29 +1797,28 @@ async fn post_setup_totp(
         Ok(None) => return redirect_to_login(realm, "/signing-in", ""),
         Err(e) => return e.into_response(),
     }
-    let enrollment = match state
-        .hardening
-        .mfa
-        .enroll_totp(realm.org_id, session.user_id)
-        .await
-    {
-        Ok(enrollment) => enrollment,
-        Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
-    };
-    let user = match state.orgs.get_user(session.user_id).await {
-        Ok(user) => user,
-        Err(e) => return crate::internal_error("loading user", e).into_response(),
-    };
-    let label = match sign_in_name::label(state, realm.org_id, &user).await {
-        Ok(label) => label,
+    let account = (session.user_id, realm.org_id);
+    let started = match mfa_routes::start_enrollment(state, account, another).await {
+        Ok(Some(started)) => started,
+        // As many as there may be, or one was added meanwhile.
+        Ok(None) => {
+            return render_console(
+                state,
+                realm,
+                session,
+                locale,
+                "signing-in",
+                referrer,
+                csrf,
+                None,
+                None,
+                StatusCode::OK,
+            )
+            .await
+        }
         Err(e) => return e.into_response(),
     };
-    let issuer = match state.global_settings().await {
-        Ok(settings) => settings.hardening.totp_issuer.clone(),
-        Err(e) => return e.into_response(),
-    };
-    let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &label).unwrap_or_default();
-    let qr = crate::ui::qr::encode_svg(&url);
+    let qr = crate::ui::qr::encode_svg(&started.otpauth_url);
     render_console_with_extra(
         state,
         realm,
@@ -1816,9 +1831,11 @@ async fn post_setup_totp(
         None,
         None,
         Some(json!({
-            "secret": enrollment.secret_base32,
-            "url": url,
+            "secret": started.enrollment.secret_base32,
+            "url": started.otpauth_url,
             "qr": qr,
+            "another": another,
+            "parameters": started.parameters(),
         })),
         StatusCode::OK,
     )
@@ -1907,16 +1924,27 @@ async fn post_confirm_totp(
         Err(e) => return e.into_response(),
     };
     let account = (session.user_id, realm.org_id);
+    let label = params.get("userLabel").ok().flatten().unwrap_or_default();
     let (error, status) = match Box::pin(confirm_enrollment(
         state,
         client_ctx,
         account,
-        code,
+        (code, label),
         evidence.proof(),
     ))
     .await
     {
-        Ok(Confirmed::Done) => (None, StatusCode::OK),
+        Ok(Confirmed::First) => {
+            mfa_routes::enrolled(state, client_ctx, account, Some(0)).await;
+            (None, StatusCode::OK)
+        }
+        Ok(Confirmed::Another) => {
+            mfa_routes::enrolled(state, client_ctx, account, None).await;
+            (None, StatusCode::OK)
+        }
+        Ok(Confirmed::LabelMissing | Confirmed::LabelTaken) => {
+            (Some("action.error.totp_label"), StatusCode::BAD_REQUEST)
+        }
         Ok(Confirmed::SignInEnded) => return redirect_to_login(realm, "/signing-in", ""),
         Ok(Confirmed::Wrong | Confirmed::NotStarted) => {
             (Some("mfa.error.code"), StatusCode::BAD_REQUEST)
@@ -1942,7 +1970,6 @@ async fn post_confirm_totp(
         )
         .await;
     }
-    crate::auth::mfa_routes::enrolled(state, client_ctx, session.user_id, realm.org_id, 0).await;
     render_console(
         state,
         realm,
@@ -1958,6 +1985,75 @@ async fn post_confirm_totp(
     .await
 }
 
+/// Give a device another name. That changes nothing of how the account signs
+/// in, so the session is enough.
+#[allow(clippy::too_many_arguments)]
+async fn post_rename_totp(
+    state: &HekatekeyState,
+    realm: &Realm,
+    session: &BrowserSession,
+    client_ctx: &ClientContext,
+    locale: Locale,
+    referrer: Option<&ValidReferrer>,
+    csrf: &str,
+    params: &Params,
+) -> Response {
+    let limited = login_hardening::enforce_rate_limit(state, "mfa", client_ctx).await;
+    let restricted = match is_restricted_session(state, session.session_id).await {
+        Ok(restricted) => restricted,
+        Err(e) => return e.into_response(),
+    };
+    let field = |name| params.get(name).ok().flatten().unwrap_or_default();
+    let (error, notice, status) = if limited.is_some() {
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        (Some("login.error.rate_limited"), None, status)
+    } else if restricted {
+        (Some("account.error.federated"), None, StatusCode::FORBIDDEN)
+    } else {
+        let device = Uuid::parse_str(field("credentialId")).unwrap_or_default();
+        let mfa = &state.hardening.mfa;
+        match mfa
+            .rename_otp_device(session.user_id, device, field("userLabel"))
+            .await
+        {
+            Ok(true) => {
+                login_hardening::record(
+                    state,
+                    client_ctx
+                        .event(AuditEventType::CredentialUpdated)
+                        .org(realm.org_id)
+                        .actor_user(session.user_id)
+                        .metadata(json!({
+                            "kind": "otp", "credentialId": device, "changed": "userLabel",
+                        })),
+                )
+                .await;
+                (None, Some("account.notice.totp_renamed"), StatusCode::OK)
+            }
+            Ok(false) => (None, None, StatusCode::NOT_FOUND),
+            Err(e) if matches!(e.status_code(), 400 | 409) => {
+                let status = StatusCode::BAD_REQUEST;
+                (Some("action.error.totp_label"), None, status)
+            }
+            Err(e) => return crate::internal_error("renaming a device", e).into_response(),
+        }
+    };
+    render_console(
+        state,
+        realm,
+        session,
+        locale,
+        "signing-in",
+        referrer,
+        csrf,
+        error,
+        notice,
+        status,
+    )
+    .await
+}
+
+/// Remove the device `credentialId` names.
 #[allow(clippy::too_many_arguments)]
 async fn post_disable_totp(
     state: &HekatekeyState,
@@ -2006,7 +2102,32 @@ async fn post_disable_totp(
         )
         .await;
     }
-    let must_keep = mfa_routes::must_keep_app(state, session.user_id, realm.org_id).await;
+    let devices = match state.hardening.mfa.otp_devices(session.user_id).await {
+        Ok(devices) => devices,
+        Err(e) => return crate::internal_error("listing devices", e).into_response(),
+    };
+    let wanted = params.get("credentialId").ok().flatten();
+    let wanted = wanted.and_then(|id| Uuid::parse_str(id).ok());
+    let Some(device) = devices.iter().find(|device| Some(device.id) == wanted) else {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            None,
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    };
+    let last = devices.len() == 1;
+    let must_keep = match last {
+        true => mfa_routes::must_keep_app(state, session.user_id, realm.org_id).await,
+        false => Ok(false),
+    };
     let must_keep = match must_keep {
         Ok(must_keep) => must_keep,
         Err(e) => return e.into_response(),
@@ -2051,12 +2172,13 @@ async fn post_disable_totp(
         Err(e) => return e.into_response(),
     }
     let code = params.get("code").ok().flatten().unwrap_or_default();
-    let verified =
-        match crate::auth::mfa_routes::check_second_factor(state, session.user_id, code).await {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(e) => return e.into_response(),
-        };
+    let account = (session.user_id, Some(realm.org_id));
+    let verified = match mfa_routes::check_second_factor(state, account, OtpChoice::Any, code).await
+    {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => return e.into_response(),
+    };
     if !verified {
         login_hardening::record_credential_failure(
             state,
@@ -2080,27 +2202,11 @@ async fn post_disable_totp(
         )
         .await;
     }
-    if let Err(e) = state.hardening.mfa.disable_totp(session.user_id).await {
-        return crate::internal_error("disabling TOTP", e).into_response();
+    if let Err(e) =
+        mfa_routes::remove_device(state, client_ctx, realm.org_id, session.user_id, device).await
+    {
+        return e.into_response();
     }
-    login_hardening::record(
-        state,
-        client_ctx
-            .event(AuditEventType::MfaDisabled)
-            .org(realm.org_id)
-            .actor_user(session.user_id),
-    )
-    .await;
-    crate::ssf::events::credential_changed(
-        state,
-        session.user_id,
-        CredentialType::App,
-        CredentialChangeType::Delete,
-        InitiatingEntity::User,
-        "The authenticator app was removed in the Account Console",
-    )
-    .await;
-    crate::ssf::events::assurance_changed(state, session.user_id, 2, 1).await;
     render_console(
         state,
         realm,

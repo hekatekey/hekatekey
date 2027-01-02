@@ -578,6 +578,9 @@ impl OrganizationSettings {
         for (field, message) in self.brute_force.iter().flat_map(|own| own.problems()) {
             errors.push(&format!("bruteForce.{field}"), message);
         }
+        for (field, message) in self.otp_policy.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("otpPolicy.{field}"), message);
+        }
         for (field, message) in self.security_headers.iter().flat_map(|own| own.problems()) {
             errors.push(&format!("securityHeaders.{field}"), message);
         }

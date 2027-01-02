@@ -127,12 +127,16 @@ impl TestBackend for Postgres {
     }
 
     async fn store_plain_totp_seed(&self, user_id: Uuid, seed: &str) -> bool {
-        let set = sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
-            .bind(user_id)
-            .bind(seed)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        let set = sqlx::query(
+            "UPDATE hekatekey_mfa \
+             SET otp = jsonb_set(otp, '{devices,0,secret}', to_jsonb($2::text)) \
+             WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .bind(seed)
+        .execute(&self.pool)
+        .await
+        .unwrap();
         assert_eq!(set.rows_affected(), 1);
         true
     }
