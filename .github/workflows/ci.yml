@@ -127,9 +127,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust
+        run: rustup toolchain install
 
       - name: Check JS syntax (Console & Docs)
         run: |
@@ -179,9 +178,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends mold
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-checks
@@ -255,7 +253,8 @@ jobs:
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
           tar -xzf cargo-nextest.tar.gz -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
           rm -f cargo-nextest.tar.gz
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-test-backends
@@ -335,7 +334,8 @@ jobs:
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
           tar -xzf cargo-nextest.tar.gz -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
           rm -f cargo-nextest.tar.gz
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-test-server
@@ -375,7 +375,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends mold
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: browser
@@ -409,7 +410,8 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories bans licenses sources
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install Rust
+        run: rustup toolchain install
       - name: cargo audit
         run: |
           cargo install cargo-audit --version 0.23.0 --locked
