@@ -58,8 +58,8 @@ pub fn storage(table: Table) -> Storage {
         ))),
         keycloak_importer: Some(Arc::new(DynamoKeycloakImporter::new(table.clone()))),
         installer: Arc::new(DynamoInstaller::new(table.clone())),
-        directories: None,
-        required_actions: None,
+        directories: Some(Arc::new(DynamoDirectoryStore::new(table.clone()))),
+        required_actions: Some(Arc::new(DynamoRequiredActionStore::new(table.clone()))),
         diagnostics: Arc::new(DynamoDiagnostics::new(table)),
         pruner: Arc::new(DynamoPruner::new()),
     }

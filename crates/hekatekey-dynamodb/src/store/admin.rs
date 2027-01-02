@@ -11,6 +11,7 @@ use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::AdminStorage;
 use uuid::Uuid;
 
+use super::directory;
 use super::org::{membership_from, user_from};
 use super::session::{list_active, next_event, revoke_all, same_mark, Scope};
 use super::{
@@ -194,11 +195,35 @@ impl UserAdminStore for DynamoAdminStore {
         user_id: Uuid,
         suspended: bool,
     ) -> Result<(), Error> {
-        let update = |member: &Item| block_update(member, "suspended_at", suspended);
-        let next = |now| MemberStanding { suspended, ..now };
-        owners::change_member(&self.table, (org_id, user_id), update, next)
-            .await
-            .map(|_| ())
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let change =
+                owners::check_change(&self.table, &mut tx, (org_id, user_id), None, |now| {
+                    Some(MemberStanding { suspended, ..now })
+                })
+                .await?;
+            let update = block_update(&change.member, "suspended_at", suspended)?;
+            tx.update(
+                &self.table,
+                member_key(org_id, user_id),
+                update,
+                Some(change.unchanged),
+            );
+            if let Some(dir_link_key) =
+                directory::member_dir_link_key(&self.table, org_id, user_id).await?
+            {
+                let link_upd = Expr::new("SET suspended_here = :s, v = v + :one")
+                    .value(":s", suspended)
+                    .value(":one", 1_i64);
+                tx.update(&self.table, dir_link_key, link_upd, Some(Expr::exists()));
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("change a member")),
+            }
+        }
+        Err(lost_race("membership"))
     }
 
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {

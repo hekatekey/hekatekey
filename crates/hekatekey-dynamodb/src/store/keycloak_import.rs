@@ -282,6 +282,9 @@ struct ImportUndo {
     linked_users: Vec<LinkedUserUndo>,
     created_webauthn: Vec<(Uuid, Uuid)>,
     created_mfa: Vec<Uuid>,
+    created_directories: Vec<String>,
+    required_actions_modified: bool,
+    prior_required_actions: Option<Item>,
     realm_doc_modified: bool,
     prior_realm_document: Option<Item>,
     replaced_items: Vec<Item>,
@@ -307,6 +310,9 @@ impl ImportUndo {
             linked_users: Vec::new(),
             created_webauthn: Vec::new(),
             created_mfa: Vec::new(),
+            created_directories: Vec::new(),
+            required_actions_modified: false,
+            prior_required_actions: None,
             realm_doc_modified: false,
             prior_realm_document: None,
             replaced_items: Vec::new(),
@@ -324,6 +330,7 @@ impl ImportUndo {
         let scim = DynamoScimStore::new(table.clone());
         let passkeys = DynamoWebAuthnStore::new(table.clone());
         let authz = DynamoAuthorizationStore::new(table.clone());
+        let directories = super::directory::DynamoDirectoryStore::new(table.clone());
 
         let mut first_error: Option<Error> = None;
         let mut record = |res: Result<(), Error>| {
@@ -492,6 +499,26 @@ impl ImportUndo {
         }
         for role_id in self.created_roles.into_iter().rev() {
             record(kc.delete_role(self.org_id, role_id).await.map(|_| ()));
+        }
+        for component_id in self.created_directories.into_iter().rev() {
+            use hekatekey_identity::ldap::store::DirectoryStore;
+            record(
+                directories
+                    .delete_component(self.org_id, &component_id)
+                    .await
+                    .map(|_| ()),
+            );
+        }
+        if !self.created_org && self.required_actions_modified {
+            let req_res = match self.prior_required_actions {
+                Some(item) => table.put(item, None).await.map(|_| ()),
+                None => {
+                    table
+                        .delete_many(&[super::required_actions::realm_actions_key(self.org_id)])
+                        .await
+                }
+            };
+            record(req_res);
         }
         for scope_id in self.created_scopes.into_iter().rev() {
             record(
@@ -1215,6 +1242,29 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                             return Err(scim_err(e));
                         }
                     }
+                }
+            }
+
+            if !plan.required_actions.is_empty() {
+                if !undo.created_org {
+                    undo.prior_required_actions = self
+                        .table
+                        .get(super::required_actions::realm_actions_key(org_id))
+                        .await?;
+                    undo.required_actions_modified = true;
+                }
+                super::required_actions::write_realm_actions(
+                    &self.table,
+                    org_id,
+                    &plan.required_actions,
+                )
+                .await?;
+            }
+            for directory in &plan.directories {
+                if super::directory::import_directory(&self.table, org_id, directory).await? {
+                    undo.created_directories
+                        .push(directory.component.id.clone());
+                    summary.directories_created += 1;
                 }
             }
 

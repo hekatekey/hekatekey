@@ -27,6 +27,7 @@ use super::org::{
     tie_to_member, tied_to_member, user_by_email, user_from, DynamoOrganizationStore,
 };
 use super::owners;
+use super::required_actions::{self, DynamoRequiredActionStore};
 use super::session::next_event;
 use super::{
     activity_key, from_json, live, lost_race, member_key, now, org_key, org_pk, query_org, to_json,
@@ -43,8 +44,18 @@ store! {
     DynamoScimStore
 }
 
-fn scim_user_key(org_id: Uuid, user_id: Uuid) -> Key {
+pub(crate) fn scim_user_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("SCIMUSER#{user_id}"))
+}
+
+pub(crate) fn doc_email_lower(document: &Map<String, Value>) -> Option<String> {
+    document
+        .get("emails")?
+        .as_array()?
+        .first()?
+        .get("value")?
+        .as_str()
+        .map(normalized)
 }
 
 fn scim_ext_key(org_id: Uuid, domain: &str, kind: &str, id: Uuid) -> Key {
@@ -62,7 +73,7 @@ fn scim_token_hash_key(token_hash: &str) -> Key {
     Key::meta(format!("SCIMTHASH#{token_hash}"))
 }
 
-fn scim_username_sentinel<'a>(parts: &'a [&'a str]) -> Unique<'a> {
+pub(crate) fn scim_username_sentinel<'a>(parts: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "SCIM_USER",
         value: parts,
@@ -358,6 +369,34 @@ impl ScimStore for DynamoScimStore {
                 }
             }
         }
+        if by_email {
+            let needle = normalized(key);
+            let scim_items = query_org(&self.table, org_id, "SCIMUSER#").await?;
+            let mut candidates = Vec::new();
+            for item in scim_items {
+                if item.opt_str("doc_email_lower")? == Some(needle.as_str()) {
+                    candidates.push(item.uuid("user_id")?);
+                }
+            }
+            if !candidates.is_empty() {
+                let keys: Vec<Key> = candidates
+                    .iter()
+                    .map(|&uid| member_key(org_id, uid))
+                    .collect();
+                let members = self.table.get_many(&keys).await?;
+                let mut active = Vec::new();
+                for (uid, member) in candidates.into_iter().zip(members) {
+                    if let Some(member) = member {
+                        if member.opt_time("suspended_at")?.is_none() {
+                            active.push(uid);
+                        }
+                    }
+                }
+                if active.len() == 1 {
+                    return Ok(Some(active[0]));
+                }
+            }
+        }
         Ok(None)
     }
 
@@ -432,12 +471,14 @@ impl ScimStore for DynamoScimStore {
                     &mut tx,
                     &uid.to_string(),
                 );
+                let doc_email = doc_email_lower(&write.document);
                 let mut scim = Item::new(scim_user_key(org_id, uid), "scim_user")
                     .with("org_id", org_id)
                     .with("user_id", uid)
                     .with("user_name", write.user_name.as_str())
                     .with("user_name_key", write.user_name_key.as_str())
                     .with("document", &to_json(&write.document)?)
+                    .with_opt("doc_email_lower", doc_email.as_deref())
                     .with("owns_account", false)
                     .with("scim_rev", 1_i64)
                     .with("created_at", ts)
@@ -492,82 +533,112 @@ impl ScimStore for DynamoScimStore {
                             .await?;
                     }
                 }
+                if !write.required_actions.is_empty() {
+                    use hekatekey_identity::required_actions::RequiredActionStore;
+                    DynamoRequiredActionStore::new(self.table.clone())
+                        .change_demanded(org_id, uid, &write.required_actions, &[])
+                        .await?;
+                }
                 (uid, false)
             }
             None => {
                 let uid = Uuid::now_v7();
-                let mut tx = Tx::new();
-                tx.check(&self.table, org_key(org_id), Expr::live());
-                let new_user = create_user(
-                    &self.table,
-                    &mut tx,
-                    uid,
-                    email,
-                    write.account_display_name.as_deref(),
-                    false,
-                )
-                .await?;
-                if let Some(hash) = &write.password_hash {
-                    tx.put(
+                let doc_email = doc_email_lower(&write.document);
+                let mut committed = false;
+                for attempt in 0..MAX_RACES {
+                    let mut tx = Tx::new();
+                    tx.check(&self.table, org_key(org_id), Expr::live());
+                    let new_user = create_user(
                         &self.table,
-                        super::credential::credential_item(uid, hash, None),
-                        None,
+                        &mut tx,
+                        uid,
+                        email,
+                        write.account_display_name.as_deref(),
+                        false,
+                    )
+                    .await?;
+                    if let Some(hash) = &write.password_hash {
+                        tx.put(
+                            &self.table,
+                            super::credential::credential_item(uid, hash, None),
+                            None,
+                        );
+                    }
+                    let claim = scim_username_sentinel(&[&org_str, &write.user_name_key]).claim(
+                        &self.table,
+                        &mut tx,
+                        &uid.to_string(),
                     );
-                }
-                let claim = scim_username_sentinel(&[&org_str, &write.user_name_key]).claim(
-                    &self.table,
-                    &mut tx,
-                    &uid.to_string(),
-                );
-                // Persist initial suspension atomically in the same transaction
-                // when `active: false` so the user is never momentarily active.
-                let initial_suspended = (write.active == Some(false)).then_some(ts);
-                create_member_with_suspension(
-                    &self.table,
-                    &mut tx,
-                    org_id,
-                    uid,
-                    role,
-                    MemberStatus::Active,
-                    initial_suspended,
-                )?;
-                let mut scim = Item::new(scim_user_key(org_id, uid), "scim_user")
-                    .with("org_id", org_id)
-                    .with("user_id", uid)
-                    .with("user_name", write.user_name.as_str())
-                    .with("user_name_key", write.user_name_key.as_str())
-                    .with("document", &to_json(&write.document)?)
-                    .with("owns_account", true)
-                    .with("scim_rev", 1_i64)
-                    .with("created_at", ts)
-                    .with("updated_at", ts);
-                if write.active == Some(false) {
-                    scim = scim.with("deactivated", true);
-                }
-                tx.put(&self.table, scim, Some(Expr::absent()));
-                if let Some(ext) = &write.external_id {
-                    let ext_item =
-                        Item::new(scim_ext_key(org_id, &write.domain, "USER", uid), "scim_ext")
-                            .with("target_id", uid)
-                            .with("external_id", ext.as_str());
-                    tx.put(&self.table, ext_item, None);
-                }
-                match self.table.commit(tx).await {
-                    Ok(()) => (uid, true),
-                    Err(e) if new_user.email_taken(&e) => {
-                        return Err(ScimStoreError::Uniqueness(
-                            "an account with this email already exists".to_string(),
-                        ));
+                    // Persist initial suspension atomically in the same transaction
+                    // when `active: false` so the user is never momentarily active.
+                    let initial_suspended = (write.active == Some(false)).then_some(ts);
+                    create_member_with_suspension(
+                        &self.table,
+                        &mut tx,
+                        org_id,
+                        uid,
+                        role,
+                        MemberStatus::Active,
+                        initial_suspended,
+                    )?;
+                    let mut scim = Item::new(scim_user_key(org_id, uid), "scim_user")
+                        .with("org_id", org_id)
+                        .with("user_id", uid)
+                        .with("user_name", write.user_name.as_str())
+                        .with("user_name_key", write.user_name_key.as_str())
+                        .with("document", &to_json(&write.document)?)
+                        .with_opt("doc_email_lower", doc_email.as_deref())
+                        .with("owns_account", true)
+                        .with("scim_rev", 1_i64)
+                        .with("created_at", ts)
+                        .with("updated_at", ts);
+                    if write.active == Some(false) {
+                        scim = scim.with("deactivated", true);
                     }
-                    Err(e) if e.failed_at(claim) => {
-                        return Err(ScimStoreError::Uniqueness(
-                            "userName is already taken in this organization".to_string(),
-                        ));
+                    tx.put(&self.table, scim, Some(Expr::absent()));
+                    if let Some(ext) = &write.external_id {
+                        let ext_item =
+                            Item::new(scim_ext_key(org_id, &write.domain, "USER", uid), "scim_ext")
+                                .with("target_id", uid)
+                                .with("external_id", ext.as_str());
+                        tx.put(&self.table, ext_item, None);
                     }
-                    Err(e) => {
-                        return Err(ScimStoreError::Storage(e.unexpected("create scim user")))
+                    let realm_check = required_actions::stage_new_member_actions(
+                        &self.table,
+                        &mut tx,
+                        org_id,
+                        uid,
+                        true,
+                        &write.required_actions,
+                    )
+                    .await?;
+                    match self.table.commit(tx).await {
+                        Ok(()) => {
+                            committed = true;
+                            break;
+                        }
+                        Err(e) if new_user.email_taken(&e) => {
+                            return Err(ScimStoreError::Uniqueness(
+                                "an account with this email already exists".to_string(),
+                            ));
+                        }
+                        Err(e) if e.failed_at(claim) => {
+                            return Err(ScimStoreError::Uniqueness(
+                                "userName is already taken in this organization".to_string(),
+                            ));
+                        }
+                        Err(e) if realm_check.is_some_and(|idx| e.failed_at(idx)) => {
+                            backoff(attempt).await;
+                        }
+                        Err(e) => {
+                            return Err(ScimStoreError::Storage(e.unexpected("create scim user")));
+                        }
                     }
                 }
+                if !committed {
+                    return Err(ScimStoreError::Storage(lost_race("create scim user")));
+                }
+                (uid, true)
             }
         };
 
@@ -825,12 +896,14 @@ impl ScimStore for DynamoScimStore {
             .await?;
         }
 
+        let doc_email = doc_email_lower(&write.document);
         let next_scim = Item::new(scim_user_key(org_id, user_id), "scim_user")
             .with("org_id", org_id)
             .with("user_id", user_id)
             .with("user_name", write.user_name.as_str())
             .with("user_name_key", write.user_name_key.as_str())
             .with("document", &to_json(&write.document)?)
+            .with_opt("doc_email_lower", doc_email.as_deref())
             .with("owns_account", owns_flag)
             .with("scim_rev", current_rev + 1)
             .with("created_at", created_at)

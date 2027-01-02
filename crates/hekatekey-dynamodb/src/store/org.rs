@@ -14,7 +14,7 @@ use super::{
     activity_key, get_array, live, lost_race, member_key, now, org_key, owners, query_org,
     user_key, user_org_key, user_pk, MAX_RACES,
 };
-use super::{federation, group, keycloak};
+use super::{directory, federation, group, keycloak, required_actions};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -273,6 +273,9 @@ pub(super) async fn tied_to_member(
     }
     tied.push((keycloak::user_attributes_key(org_id, user_id), None));
     tied.push((keycloak::user_not_before_key(org_id, user_id), None));
+    tied.push((required_actions::member_actions_key(org_id, user_id), None));
+    tied.push((required_actions::user_demand_key(user_id, org_id), None));
+    tied.extend(directory::tied_to_member_dir_link(table, org_id, user_id).await?);
     Ok(tied)
 }
 
@@ -547,14 +550,34 @@ impl OrganizationStore for DynamoOrganizationStore {
         role: Role,
         status: MemberStatus,
     ) -> Result<Membership, Error> {
-        let mut tx = Tx::new();
-        let (membership, _) = create_member(&self.table, &mut tx, org_id, user_id, role, status)?;
-        tx.check(&self.table, org_key(org_id), Expr::live());
-        check_join(&self.table, &mut tx, org_id, user_id).await?;
-        self.table.commit(tx).await.map_err(|e| {
-            e.unexpected("the organization or user does not exist, or is a member already")
-        })?;
-        Ok(membership)
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let (membership, _) =
+                create_member(&self.table, &mut tx, org_id, user_id, role, status)?;
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            check_join(&self.table, &mut tx, org_id, user_id).await?;
+            let realm_check = required_actions::stage_new_member_actions(
+                &self.table,
+                &mut tx,
+                org_id,
+                user_id,
+                true,
+                &[],
+            )
+            .await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(membership),
+                Err(e) if realm_check.is_some_and(|idx| e.failed_at(idx)) => {
+                    backoff(attempt).await;
+                }
+                Err(e) => {
+                    return Err(e.unexpected(
+                        "the organization or user does not exist, or is a member already",
+                    ));
+                }
+            }
+        }
+        Err(lost_race("membership"))
     }
 
     /// Atomic while the groups, links, role mappings and membership fit one

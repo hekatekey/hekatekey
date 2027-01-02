@@ -683,6 +683,28 @@ fn is_current(stored: i64) -> Result<bool, Error> {
     Ok(stored == VERSION)
 }
 
+/// Returns `true` when migrating an existing database (`stored > 0`) that may
+/// contain pre-upgrade documents needing backfill passes.
+///
+/// A brand-new empty database (`stored == 0`) has no pre-existing collections
+/// or documents to scan, avoiding ~160 sequential collection-listing RPCs on
+/// cold bootstrap.
+pub(crate) fn should_run_backfill(stored: i64) -> bool {
+    stored > 0
+}
+
+/// Returns the collections to scan during promoted-field backfill for a
+/// database currently at schema version `stored`.
+pub(crate) fn collections_to_backfill(stored: i64) -> Vec<&'static str> {
+    if !should_run_backfill(stored) {
+        return Vec::new();
+    }
+    all_collections()
+        .into_iter()
+        .filter(|&collection| collection != LEASES && collection != SCHEMA)
+        .collect()
+}
+
 async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
     // Another instance may have finished before this one had the lease.
     let stored = version(db).await?;
@@ -690,11 +712,13 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         return Ok(());
     }
     keep(lease).await?;
-    backfill_promoted_fields(db, lease).await?;
-    keep(lease).await?;
-    crate::store::ssf::index_existing_subject_keys(db).await?;
-    keep(lease).await?;
-    backfill_verified_phones(db, lease).await?;
+    if should_run_backfill(stored) {
+        backfill_promoted_fields(db, lease, stored).await?;
+        keep(lease).await?;
+        crate::store::ssf::index_existing_subject_keys(db).await?;
+        keep(lease).await?;
+        backfill_verified_phones(db, lease).await?;
+    }
     // Schema backfill, subject-key indexing, and verified-phone sentinel
     // backfill are idempotent, so an older database reaches the current
     // version cleanly.
@@ -706,7 +730,7 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         .upsert(true)
         .await
         .map_err(db_error)?;
-    tracing::info!(version = VERSION, "applied native Firestore schema");
+    tracing::info!(version = VERSION, stored, "applied native Firestore schema");
     Ok(())
 }
 
@@ -724,12 +748,9 @@ pub(crate) fn needs_backfill(raw: &FirestoreDocument) -> Result<Option<Bson>, Db
 /// Idempotently backfill promoted top-level Firestore fields (`ttl` as
 /// `TimestampValue`, scalar/UUID filter fields, and origin arrays) onto
 /// existing documents in bounded `< 400`-write transactions.
-async fn backfill_promoted_fields(db: &Db, lease: &Lease) -> Result<(), Error> {
+async fn backfill_promoted_fields(db: &Db, lease: &Lease, stored: i64) -> Result<(), Error> {
     let mut rewritten_total = 0_u64;
-    for collection in all_collections() {
-        if collection == LEASES || collection == SCHEMA {
-            continue;
-        }
+    for collection in collections_to_backfill(stored) {
         keep(lease).await?;
         let raw_docs = db.list_raw_native(collection).await.map_err(db_error)?;
         let mut stale_ids = Vec::new();
@@ -1145,12 +1166,37 @@ mod tests {
     use firestore::FirestoreDocument;
     use uuid::Uuid;
 
-    use super::{needs_backfill, VERSION};
+    use super::{collections_to_backfill, needs_backfill, should_run_backfill, VERSION};
     use crate::db::{decode_native_document, encode_document, encode_native_fields};
+    use crate::lease::LEASES;
+    use crate::store::USERS;
 
     #[test]
     fn schema_version_includes_promoted_field_backfill_step() {
         assert_eq!(VERSION, 28);
+    }
+
+    #[test]
+    fn cold_bootstrap_skips_empty_collection_backfill_while_upgrades_run_it() {
+        assert!(!should_run_backfill(0));
+        assert!(collections_to_backfill(0).is_empty());
+
+        for upgraded_from in [1_i64, 24, 27] {
+            assert!(should_run_backfill(upgraded_from));
+            let collections = collections_to_backfill(upgraded_from);
+            assert!(
+                collections.contains(&USERS),
+                "existing database upgrade from v{upgraded_from} must backfill user documents"
+            );
+            assert!(
+                !collections.contains(&LEASES) && !collections.contains(&super::SCHEMA),
+                "meta collections are excluded from document backfill"
+            );
+            assert!(
+                collections.len() > 50,
+                "expected all non-meta collections to be scheduled on upgrade"
+            );
+        }
     }
 
     #[test]
