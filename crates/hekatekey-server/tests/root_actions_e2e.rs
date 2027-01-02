@@ -5,8 +5,11 @@
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use hekatekey_identity::mfa::generate_current_totp_code;
+use hekatekey_server::testing::grants::CapturingMailer;
 use hekatekey_server::testing::oidc::*;
-use hekatekey_server::testing::{isolated_pool, spawn, App};
+use hekatekey_server::testing::realm::world_mailing;
+use hekatekey_server::testing::{isolated_pool, spawn, spawn_with_mailer, App};
+use reqwest::Method;
 use serde_json::{json, Value};
 
 const REDIRECT: &str = "https://app.example.test/callback";
@@ -180,4 +183,101 @@ async fn an_action_at_the_root_issuer_has_the_limits_of_a_realms() {
     assert!(landing.param("code").is_some());
     assert_eq!(landing.param("kc_action"), None);
     assert_eq!(landing.param("kc_action_status"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_is_verified_at_the_root_issuer() {
+    let Some((pool, _db)) = isolated_pool("root_email_actions").await else {
+        return;
+    };
+    let mailer = CapturingMailer::new();
+    let app = spawn_with_mailer(&pool, json!({}), mailer.clone()).await;
+    let user = signup(&app, "ada@example.com", "acme").await;
+    let (id, secret) = register(&app, &user, web_client(REDIRECT)).await;
+    let client = Client {
+        id,
+        secret: secret.unwrap(),
+    };
+    let last = |to: &str| {
+        let sent = mailer.sent.lock().unwrap();
+        let message = sent.iter().rfind(|message| message.to == to);
+        message.expect("a message").text_body.clone()
+    };
+
+    // The address the user has: a code sent to it.
+    let browser = Browser::new(&app);
+    let (login, request) = ask(&app, &browser, &client, "VERIFY_EMAIL", &[]).await;
+    let page = browser.login(&login.page(), &user.email, PASSWORD).await;
+    let page = page.page();
+    assert_eq!(at(&page).as_deref(), Some("VERIFY_EMAIL"));
+    let body = last(&user.email);
+    let is_code = |word: &&str| word.len() == 8 && *word == word.to_uppercase();
+    let code = body.split_whitespace().find(is_code).expect(&body);
+    let landing = browser.submit(&page, &[("code", code)], None).await;
+    let landing = to_client(&browser, landing).await;
+    let done = (Some("VERIFY_EMAIL"), "success");
+    told(&app, &client, &landing, &request, done).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_address_is_confirmed_by_a_link_of_the_root_issuer() {
+    let mailer = CapturingMailer::new();
+    let Some(world) = world_mailing("root_new_email", json!({}), Some(mailer.clone())).await else {
+        return;
+    };
+    let app = &world.app;
+    let created = world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "ada", "email": "ada@example.com", "enabled": true,
+                "emailVerified": true,
+                "credentials": [{ "type": "password", "value": PASSWORD }],
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let (client, _) = register(app, &world.owner, web_client(REDIRECT)).await;
+    let browser = Browser::new(app);
+    let request = Authorize::new(&client, REDIRECT)
+        .set("scope", "openid")
+        .set("kc_action", "UPDATE_EMAIL");
+    let login = browser.open(&request.url(&app.base)).await.page();
+    let page = browser.login(&login, "ada@example.com", PASSWORD).await;
+    let page = page.page();
+    assert_eq!(at(&page).as_deref(), Some("UPDATE_EMAIL"));
+    let fields = [("email", "new@example.com")];
+    let sent = browser.submit(&page, &fields, None).await;
+    assert_eq!(sent.param("code"), None);
+    let body = {
+        let sent = mailer.sent.lock().unwrap();
+        let message = sent.iter().rfind(|message| message.to == "new@example.com");
+        message.expect("a message").text_body.clone()
+    };
+    let is_link = |word: &&str| word.contains("/login/update-email?token=");
+    let link = body.split_whitespace().find(is_link).expect(&body);
+    assert!(link.starts_with(&app.url("/login/update-email?")), "{link}");
+
+    // Not with a changed signature: nothing says whose it is.
+    let (signed, signature) = link.rsplit_once('.').unwrap();
+    let forged = format!("{signed}.{}", signature.chars().rev().collect::<String>());
+    let refused = reqwest::get(&forged).await.unwrap();
+    assert_eq!(refused.status(), 404);
+
+    let page = browser.open(link).await.page();
+    assert!(page.has("#update-email-confirmation"), "{}", page.body);
+    let confirmed = browser.submit(&page, &[], None).await.page();
+    let approved = "#result[data-outcome=approved]";
+    assert!(confirmed.has(approved), "{}", confirmed.body);
+    let again = browser.submit(&page, &[], None).await.page();
+    assert!(again.has("#error"), "{}", again.body);
+
+    let browser = Browser::new(app);
+    let request = Authorize::new(&client, REDIRECT).set("scope", "openid");
+    let login = browser.open(&request.url(&app.base)).await.page();
+    let landing = browser.login(&login, "new@example.com", PASSWORD).await;
+    let landing = to_client(&browser, landing).await;
+    assert!(landing.param("code").is_some());
+    world.done().await;
 }

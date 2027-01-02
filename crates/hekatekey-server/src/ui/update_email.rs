@@ -155,13 +155,12 @@ fn parse_acting_as(raw: &str) -> Option<Role> {
     }
 }
 
-async fn verified_claims(
+/// The claims of `token`, if this server signed it for a confirmation.
+async fn signed_claims(
     state: &HekatekeyState,
     token: &str,
-    issuer: &str,
-    org_id: Uuid,
     pqc_only: bool,
-) -> Result<Option<Claims>, ApiError> {
+) -> Result<Option<Map<String, Value>>, ApiError> {
     if !hekatekey_identity::token::looks_like_jwt(token) {
         return Ok(None);
     }
@@ -181,7 +180,17 @@ async fn verified_claims(
     {
         return Ok(None);
     }
-    let Ok(claims) = serde_json::from_slice::<Map<String, Value>>(&verified.payload) else {
+    Ok(serde_json::from_slice(&verified.payload).ok())
+}
+
+async fn verified_claims(
+    state: &HekatekeyState,
+    token: &str,
+    issuer: &str,
+    org_id: Uuid,
+    pqc_only: bool,
+) -> Result<Option<Claims>, ApiError> {
+    let Some(claims) = signed_claims(state, token, pqc_only).await? else {
         return Ok(None);
     };
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
@@ -284,11 +293,27 @@ async fn invalid(state: &HekatekeyState, headers: &HeaderMap, org_id: Uuid) -> R
     .await
 }
 
-async fn realm(state: &HekatekeyState, headers: &HeaderMap) -> Result<Option<Uuid>, ApiError> {
+/// The organization a confirmation is for: the realm's or the host's. At the
+/// root issuer neither says it, and the signed link does.
+async fn realm(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    token: Option<&str>,
+) -> Result<Option<Uuid>, ApiError> {
     if let Some(org_id) = crate::keycloak::current().map(|realm| realm.org_id) {
         return Ok(Some(org_id));
     }
-    crate::oauth::authorize::host_org(state, headers).await
+    if let Some(org_id) = crate::oauth::authorize::host_org(state, headers).await? {
+        return Ok(Some(org_id));
+    }
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let claims = signed_claims(state, token, false).await?;
+    let org = claims.as_ref().and_then(|claims| claims.get("org"));
+    Ok(org
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok()))
 }
 
 #[utoipa::path(get, path = "/login/update-email", security(()), tag = "oauth",
@@ -300,7 +325,7 @@ pub async fn page(
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
 ) -> Response {
-    let org_id = match realm(&state, &headers).await {
+    let org_id = match realm(&state, &headers, Some(&query.token)).await {
         Ok(Some(org_id)) => org_id,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return e.into_response(),
@@ -337,7 +362,8 @@ pub async fn confirm(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let org_id = match realm(&state, &headers).await {
+    let token = token_body(&body);
+    let org_id = match realm(&state, &headers, token.as_deref()).await {
         Ok(Some(org_id)) => org_id,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return e.into_response(),
@@ -345,7 +371,7 @@ pub async fn confirm(
     if let Err(e) = crate::auth::routes::require_same_origin(&headers) {
         return e.into_response();
     }
-    let Some(token) = token_body(&body) else {
+    let Some(token) = token else {
         return invalid(&state, &headers, org_id).await;
     };
     match confirm_in(&state, &client, org_id, &token).await {
