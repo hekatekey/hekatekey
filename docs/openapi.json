@@ -3956,7 +3956,7 @@
             }
           },
           "403": {
-            "description": "Signed in through an identity provider, which does not decide the account's second factor",
+            "description": "Signed in through an identity provider, which does not decide the account's second factor, or with the code `sign_in_again` the sign-in has ended",
             "content": {
               "application/json": {
                 "schema": {
@@ -3967,6 +3967,16 @@
           },
           "404": {
             "description": "No enrollment in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many tries",
             "content": {
               "application/json": {
                 "schema": {

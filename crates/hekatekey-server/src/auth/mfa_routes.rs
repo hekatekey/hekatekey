@@ -862,7 +862,15 @@ pub async fn confirm_mfa(
         return Err(evidence::ended());
     };
     let account = (user.user_id, user.org_id);
-    match confirm_enrollment(auth, &client, account, code, evidence.proof()).await? {
+    match Box::pin(confirm_enrollment(
+        auth,
+        &client,
+        account,
+        code,
+        evidence.proof(),
+    ))
+    .await?
+    {
         Confirmed::Done => {}
         Confirmed::Wrong => {
             return Err(ApiError::new(

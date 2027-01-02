@@ -2000,19 +2000,26 @@ async fn post_confirm_totp(
         Err(e) => return e.into_response(),
     };
     let account = (session.user_id, realm.org_id);
-    let (error, status) =
-        match confirm_enrollment(state, client_ctx, account, code, evidence.proof()).await {
-            Ok(Confirmed::Done) => (None, StatusCode::OK),
-            Ok(Confirmed::SignInEnded) => return redirect_to_login(realm, "/signing-in", ""),
-            Ok(Confirmed::Wrong | Confirmed::NotStarted) => {
-                (Some("mfa.error.code"), StatusCode::BAD_REQUEST)
-            }
-            Ok(Confirmed::TooManyTries) => (
-                Some("login.error.rate_limited"),
-                StatusCode::TOO_MANY_REQUESTS,
-            ),
-            Err(e) => return e.into_response(),
-        };
+    let (error, status) = match Box::pin(confirm_enrollment(
+        state,
+        client_ctx,
+        account,
+        code,
+        evidence.proof(),
+    ))
+    .await
+    {
+        Ok(Confirmed::Done) => (None, StatusCode::OK),
+        Ok(Confirmed::SignInEnded) => return redirect_to_login(realm, "/signing-in", ""),
+        Ok(Confirmed::Wrong | Confirmed::NotStarted) => {
+            (Some("mfa.error.code"), StatusCode::BAD_REQUEST)
+        }
+        Ok(Confirmed::TooManyTries) => (
+            Some("login.error.rate_limited"),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        Err(e) => return e.into_response(),
+    };
     if error.is_some() {
         return render_console(
             state,

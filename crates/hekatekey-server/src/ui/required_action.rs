@@ -969,7 +969,15 @@ async fn configure_totp(
         return Ok(Done::Ended);
     };
     let account = (user_id, org_id);
-    match confirm_enrollment(state, client_ctx, account, code, evidence.proof()).await? {
+    match Box::pin(confirm_enrollment(
+        state,
+        client_ctx,
+        account,
+        code,
+        evidence.proof(),
+    ))
+    .await?
+    {
         Confirmed::Done => {}
         Confirmed::Wrong => return Ok(Done::Again("action.error.totp")),
         Confirmed::NotStarted => {
