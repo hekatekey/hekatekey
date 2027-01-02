@@ -2931,6 +2931,111 @@ async fn failed_reimport_rolls_back_saml_sp_when_idp_initiated_url_name_moves_to
     guard.cleanup().await;
 }
 
+#[tokio::test]
+async fn linked_member_rollback_restores_and_removes_required_actions() {
+    use hekatekey_dynamodb::store::DynamoRequiredActionStore;
+    use hekatekey_identity::required_actions::{RequiredAction, RequiredActionStore};
+
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let table = guard.0.clone();
+    let orgs = DynamoOrganizationStore::new(table.clone());
+    let oidc = DynamoOidcStore::new(table.clone());
+    let req_actions = DynamoRequiredActionStore::new(table.clone());
+    let policy = RegistrationPolicy::default();
+
+    let org = orgs
+        .create_organization("ReqActionRollback")
+        .await
+        .unwrap()
+        .org_id;
+    oidc.set_organization_slug(org, Some("req-action-rollback"))
+        .await
+        .unwrap();
+
+    // Member A has no prior required actions; Member B has VERIFY_EMAIL already demanded.
+    let user_a = Uuid::now_v7();
+    let user_b = Uuid::now_v7();
+    orgs.upsert_user(user_a, Some("a@rollback.test"), None)
+        .await
+        .unwrap();
+    orgs.upsert_user(user_b, Some("b@rollback.test"), None)
+        .await
+        .unwrap();
+    orgs.add_member(org, user_a, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    orgs.add_member(org, user_b, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    req_actions
+        .change_demanded(org, user_b, &[RequiredAction::VerifyEmail], &[])
+        .await
+        .unwrap();
+
+    // Import into the existing realm, linking both users with UPDATE_PASSWORD
+    // and failing on user B's invalid `notBefore = -1` to trigger rollback.
+    let failing_json = json!({
+        "realm": "req-action-rollback",
+        "enabled": true,
+        "users": [
+            {
+                "username": "member-a",
+                "email": "a@rollback.test",
+                "enabled": true,
+                "requiredActions": ["UPDATE_PASSWORD"]
+            },
+            {
+                "username": "member-b",
+                "email": "b@rollback.test",
+                "enabled": true,
+                "requiredActions": ["UPDATE_PASSWORD"],
+                "notBefore": 1_700_000_000
+            }
+        ]
+    });
+    let parsed = parse_realm_export(failing_json.to_string().as_bytes()).unwrap();
+    let mut plan = plan_import(&parsed, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    plan.users[1].not_before = Some(-1);
+    let err = stores
+        .importer
+        .import(&plan, &policy, &ImportRun::new(TotpSeeds::AsTheyCame))
+        .await
+        .expect_err("invalid notBefore must fail and roll back linked required actions");
+    assert!(err.to_string().contains("notBefore"), "unexpected: {err}");
+
+    // Member A must have zero required actions and zero user demand pointers.
+    assert!(req_actions
+        .demanded(org, &[user_a])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(req_actions
+        .demanded_by_someone(user_a)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Member B must still have ONLY their original VERIFY_EMAIL action.
+    assert_eq!(
+        req_actions
+            .demanded(org, &[user_b])
+            .await
+            .unwrap()
+            .get(&user_b),
+        Some(&vec![RequiredAction::VerifyEmail])
+    );
+    assert_eq!(
+        req_actions.demanded_by_someone(user_b).await.unwrap(),
+        vec![(org, RequiredAction::VerifyEmail)]
+    );
+
+    guard.cleanup().await;
+}
+
 contract_tests! { open;
     keycloak_import::second_factors_come_with_their_user,
 }

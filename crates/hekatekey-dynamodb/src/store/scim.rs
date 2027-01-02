@@ -30,8 +30,8 @@ use super::owners;
 use super::required_actions::{self, DynamoRequiredActionStore};
 use super::session::next_event;
 use super::{
-    activity_key, from_json, live, lost_race, member_key, now, org_key, org_pk, query_org, to_json,
-    user_key, user_org_key, user_pk, MAX_RACES,
+    activity_key, from_json, live, lost_race, member_key, now, org_is_live, org_key, org_pk,
+    query_org, to_json, user_key, user_org_key, user_pk, MAX_RACES,
 };
 use crate::item::Item;
 use crate::key::{hashed, Key};
@@ -350,6 +350,9 @@ impl ScimStore for DynamoScimStore {
         key: &str,
         by_email: bool,
     ) -> Result<Option<Uuid>, Error> {
+        if !org_is_live(&self.table, org_id).await? {
+            return Ok(None);
+        }
         let org_str = org_id.to_string();
         if by_email {
             if let Some(user_item) = user_by_email(&self.table, key).await? {
@@ -374,20 +377,31 @@ impl ScimStore for DynamoScimStore {
             let scim_items = query_org(&self.table, org_id, "SCIMUSER#").await?;
             let mut candidates = Vec::new();
             for item in scim_items {
-                if item.opt_str("doc_email_lower")? == Some(needle.as_str()) {
+                let doc_email = match item.opt_str("doc_email_lower")? {
+                    Some(lower) => Some(lower.to_string()),
+                    None => from_json::<Map<String, Value>>(&item, "document")
+                        .ok()
+                        .and_then(|doc| doc_email_lower(&doc)),
+                };
+                if doc_email.as_deref() == Some(needle.as_str()) {
                     candidates.push(item.uuid("user_id")?);
                 }
             }
             if !candidates.is_empty() {
-                let keys: Vec<Key> = candidates
-                    .iter()
-                    .map(|&uid| member_key(org_id, uid))
-                    .collect();
-                let members = self.table.get_many(&keys).await?;
+                let mut keys = Vec::with_capacity(candidates.len() * 2);
+                for &uid in &candidates {
+                    keys.push(member_key(org_id, uid));
+                    keys.push(user_key(uid));
+                }
+                let fetched = self.table.get_many(&keys).await?;
                 let mut active = Vec::new();
-                for (uid, member) in candidates.into_iter().zip(members) {
-                    if let Some(member) = member {
-                        if member.opt_time("suspended_at")?.is_none() {
+                for (i, uid) in candidates.into_iter().enumerate() {
+                    let member = &fetched[i * 2];
+                    let user = &fetched[i * 2 + 1];
+                    if let (Some(member), Some(user)) = (member, user) {
+                        if user.opt_str("email")?.is_none()
+                            && member.opt_time("suspended_at")?.is_none()
+                        {
                             active.push(uid);
                         }
                     }

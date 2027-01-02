@@ -336,9 +336,13 @@ pub(crate) async fn tied_to_member_dir_link(
     let entry_cond = Expr::new("attribute_not_exists(pk) OR #owner = :dir_owner")
         .name("#owner", "owner")
         .value(":dir_owner", owner);
+    let account_cond =
+        Expr::new("attribute_not_exists(pk) OR (org_id = :acct_org AND comp_hash = :acct_comp)")
+            .value(":acct_org", org_id)
+            .value(":acct_comp", comp_hash);
     Ok(vec![
         (dir_link_key_by_hash(org_id, comp_hash, user_id), None),
-        (dir_account_key(user_id), None),
+        (dir_account_key(user_id), Some(account_cond)),
         (entry_key, Some(entry_cond)),
     ])
 }
@@ -375,52 +379,67 @@ pub(crate) async fn import_directory(
     Ok(true)
 }
 
-/// Delete directory user links for `(org_id, comp_hash)` in bounded
-/// transactions, returning how many links were removed.
+/// Delete directory user links for `(org_id, comp_hash)` in bounded,
+/// idempotent transactions, returning how many links were removed.
+///
+/// Re-queries remaining links after every batch or condition retry so
+/// concurrent unlinks/removals or resumed retries never leave orphans or
+/// fail on already-deleted entries.
 async fn unlink_component_links(
     table: &Table,
     org_id: Uuid,
     comp_hash: &str,
 ) -> Result<u64, Error> {
     let prefix = format!("DIR_LINK#{comp_hash}#");
-    let items = table.query(&org_pk(org_id), &prefix).await?;
-    if items.is_empty() {
-        return Ok(0);
-    }
     let org_str = org_id.to_string();
     let mut removed = 0_u64;
     // Each link deletes up to 3 items (dir_link, dir_account, dir_entry sentinel).
     let per_tx = (MAX_ACTIONS / 3).max(1);
-    for chunk in items.chunks(per_tx) {
-        for attempt in 0..MAX_RACES {
-            let mut tx = Tx::new();
-            let mut present = 0_u64;
-            for item in chunk {
-                let user_id = item.uuid("user_id")?;
-                let component_id = item.str("component_id")?;
-                let external_id = item.str("external_id")?;
-                let owner = user_id.to_string();
-                let key = item.key()?;
-                tx.delete(table, key, None);
-                tx.delete(table, dir_account_key(user_id), None);
-                let entry_key = dir_entry_sentinel(&[&org_str, component_id, external_id]).key();
-                let entry_cond = Expr::new("attribute_not_exists(pk) OR #owner = :owner")
-                    .name("#owner", "owner")
-                    .value(":owner", owner);
-                tx.delete(table, entry_key, Some(entry_cond));
-                present += 1;
+    let mut races = 0_u32;
+
+    loop {
+        let items = table.query(&org_pk(org_id), &prefix).await?;
+        if items.is_empty() {
+            return Ok(removed);
+        }
+        let chunk = &items[..items.len().min(per_tx)];
+        let mut tx = Tx::new();
+        let mut present = 0_u64;
+        for item in chunk {
+            let user_id = item.uuid("user_id")?;
+            let component_id = item.str("component_id")?;
+            let external_id = item.str("external_id")?;
+            let owner = user_id.to_string();
+            let key = item.key()?;
+            tx.delete(table, key, None);
+            let account_cond = Expr::new(
+                "attribute_not_exists(pk) OR (org_id = :acct_org AND comp_hash = :acct_comp)",
+            )
+            .value(":acct_org", org_id)
+            .value(":acct_comp", comp_hash);
+            tx.delete(table, dir_account_key(user_id), Some(account_cond));
+            let entry_key = dir_entry_sentinel(&[&org_str, component_id, external_id]).key();
+            let entry_cond = Expr::new("attribute_not_exists(pk) OR #owner = :owner")
+                .name("#owner", "owner")
+                .value(":owner", owner);
+            tx.delete(table, entry_key, Some(entry_cond));
+            present += 1;
+        }
+        match table.commit(tx).await {
+            Ok(()) => {
+                removed += present;
+                races = 0;
             }
-            match table.commit(tx).await {
-                Ok(()) => {
-                    removed += present;
-                    break;
+            Err(TxError::Condition(_)) => {
+                races += 1;
+                if races >= MAX_RACES {
+                    return Err(lost_race("unlink directory members"));
                 }
-                Err(TxError::Condition(_)) => backoff(attempt).await,
-                Err(e) => return Err(e.unexpected("unlink directory members")),
+                backoff(races).await;
             }
+            Err(e) => return Err(e.unexpected("unlink directory members")),
         }
     }
-    Ok(removed)
 }
 
 #[async_trait]
@@ -632,75 +651,91 @@ impl DirectoryStore for DynamoDirectoryStore {
             return Ok(false);
         }
 
-        // Collect `component_id` and all descendant components (mappers).
-        let mut to_delete: Vec<StoredComponent> = Vec::new();
-        let mut target_ids: HashSet<String> = HashSet::from([component_id.to_string()]);
-        loop {
-            let before = target_ids.len();
-            for s in &connected {
-                if s.component
-                    .parent_id
-                    .as_ref()
-                    .is_some_and(|p| target_ids.contains(p))
-                {
-                    target_ids.insert(s.component.id.clone());
+        // Order `component_id` and its descendants bottom-up (deepest children
+        // first, target root last). Deleting dependents before the root keeps
+        // the root discoverable across transient mid-delete failures so a
+        // retry cleanly finishes removing every link, sentinel, group marker,
+        // and descendant component.
+        let mut by_id: HashMap<&str, &StoredComponent> = HashMap::new();
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in &connected {
+            by_id.insert(s.component.id.as_str(), s);
+            if let Some(parent) = s.component.parent_id.as_deref() {
+                children
+                    .entry(parent)
+                    .or_default()
+                    .push(s.component.id.as_str());
+            }
+        }
+        let mut bfs: Vec<&str> = vec![component_id];
+        let mut cursor = 0;
+        while cursor < bfs.len() {
+            let cur = bfs[cursor];
+            cursor += 1;
+            if let Some(kids) = children.get(cur) {
+                for &kid in kids {
+                    if !bfs.contains(&kid) {
+                        bfs.push(kid);
+                    }
                 }
             }
-            if target_ids.len() == before {
-                break;
-            }
         }
-        for s in connected {
-            if target_ids.contains(&s.component.id) {
-                to_delete.push(s);
-            }
-        }
+        let bottom_up: Vec<StoredComponent> = bfs
+            .into_iter()
+            .rev()
+            .filter_map(|id| by_id.get(id).copied().cloned())
+            .collect();
 
-        // Delete the root component item first with `Expr::exists()` so a
-        // concurrent deletion reports `false` to the second caller.
-        let root_hash = component_hash(component_id);
-        let root_deleted = {
-            let mut tx = Tx::new();
-            let org_check = tx.check(&self.table, org_key(org_id), Expr::live());
-            let root_del = tx.delete(
-                &self.table,
-                component_key_by_hash(org_id, &root_hash),
-                Some(Expr::exists()),
-            );
-            tx.delete(&self.table, sync_key_by_hash(org_id, &root_hash), None);
-            tx.delete(&self.table, directory_pointer_key(org_id, &root_hash), None);
-            match self.table.commit(tx).await {
-                Ok(()) => true,
-                Err(e) if e.failed_at(org_check) || e.failed_at(root_del) => false,
-                Err(e) => return Err(e.unexpected("delete directory component")),
-            }
-        };
-        if !root_deleted {
-            return Ok(false);
-        }
-
-        // Clean up links, mapper-created group markers, and descendant components.
-        let mut extra_deletes = Vec::new();
-        for s in &to_delete {
+        // 1. Clean up every descendant component (links, group markers, sync
+        //    state, global pointer, component record) bottom-up before
+        //    touching the target root.
+        for s in bottom_up.iter().filter(|s| s.component.id != component_id) {
             let comp_hash = component_hash(&s.component.id);
             unlink_component_links(&self.table, org_id, &comp_hash).await?;
-            let group_markers = self
+            let mut keys = Vec::new();
+            for marker in self
                 .table
                 .query(&org_pk(org_id), &format!("DIR_GROUP#{comp_hash}#"))
-                .await?;
-            for marker in group_markers {
-                extra_deletes.push(marker.key()?);
+                .await?
+            {
+                keys.push(marker.key()?);
             }
-            if s.component.id != component_id {
-                extra_deletes.push(component_key_by_hash(org_id, &comp_hash));
-                if s.component.provider_type == STORAGE_PROVIDER {
-                    extra_deletes.push(sync_key_by_hash(org_id, &comp_hash));
-                    extra_deletes.push(directory_pointer_key(org_id, &comp_hash));
-                }
+            keys.push(component_key_by_hash(org_id, &comp_hash));
+            if s.component.provider_type == STORAGE_PROVIDER {
+                keys.push(sync_key_by_hash(org_id, &comp_hash));
+                keys.push(directory_pointer_key(org_id, &comp_hash));
             }
+            self.table.delete_many(&keys).await?;
         }
-        self.table.delete_many(&extra_deletes).await?;
-        Ok(true)
+
+        // 2. Clean up the target root's own links and mapper group markers.
+        let root_hash = component_hash(component_id);
+        unlink_component_links(&self.table, org_id, &root_hash).await?;
+        let root_markers: Vec<Key> = self
+            .table
+            .query(&org_pk(org_id), &format!("DIR_GROUP#{root_hash}#"))
+            .await?
+            .into_iter()
+            .map(|m| m.key())
+            .collect::<Result<_, _>>()?;
+        self.table.delete_many(&root_markers).await?;
+
+        // 3. Finally delete the target root component atomically (conditioned
+        //    on `Expr::exists()` so a concurrent deletion returns `false`).
+        let mut tx = Tx::new();
+        let org_check = tx.check(&self.table, org_key(org_id), Expr::live());
+        let root_del = tx.delete(
+            &self.table,
+            component_key_by_hash(org_id, &root_hash),
+            Some(Expr::exists()),
+        );
+        tx.delete(&self.table, sync_key_by_hash(org_id, &root_hash), None);
+        tx.delete(&self.table, directory_pointer_key(org_id, &root_hash), None);
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.failed_at(org_check) || e.failed_at(root_del) => Ok(false),
+            Err(e) => Err(e.unexpected("delete directory component")),
+        }
     }
 
     async fn import_user(&self, link: &Link, user: &UserWrite) -> Result<Uuid, ImportError> {
@@ -844,6 +879,17 @@ impl DirectoryStore for DynamoDirectoryStore {
                 } else {
                     None
                 };
+            let email_uname_guard = account_email.and_then(|addr| {
+                user_name_key(addr)
+                    .filter(|k| k != &user.user_name_key)
+                    .map(|k| {
+                        tx.check(
+                            &self.table,
+                            scim_username_sentinel(&[&org_str, &k]).key(),
+                            Expr::absent(),
+                        )
+                    })
+            });
             let initial_suspended = (user.active == Some(false) || link.suspended).then_some(ts);
             create_member_with_suspension(
                 &self.table,
@@ -896,7 +942,11 @@ impl DirectoryStore for DynamoDirectoryStore {
                 {
                     return Err(ImportError::NameTaken);
                 }
-                Err(e) if new_user.email_taken(&e) && account_email.is_some() => {
+                Err(e)
+                    if (new_user.email_taken(&e)
+                        || email_uname_guard.is_some_and(|idx| e.failed_at(idx)))
+                        && account_email.is_some() =>
+                {
                     drop_email = true;
                     backoff(attempt).await;
                 }

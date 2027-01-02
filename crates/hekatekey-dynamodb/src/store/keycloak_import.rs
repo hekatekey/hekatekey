@@ -135,6 +135,9 @@ struct LinkedUserUndo {
     user_name_key: String,
     prior_role: Role,
     prior_suspended_at: Option<DateTime<Utc>>,
+    required_actions_modified: bool,
+    prior_member_actions: Option<Item>,
+    prior_user_demand: Option<Item>,
     attributes_modified: bool,
     prior_attributes: Option<Item>,
     not_before_modified: bool,
@@ -413,6 +416,32 @@ impl ImportUndo {
                     }
                 };
                 record(attr_res);
+            }
+            if linked.required_actions_modified {
+                let actions_res = match linked.prior_member_actions {
+                    Some(prior_item) => table.put(prior_item, None).await.map(|_| ()),
+                    None => {
+                        table
+                            .delete_many(&[super::required_actions::member_actions_key(
+                                self.org_id,
+                                linked.user_id,
+                            )])
+                            .await
+                    }
+                };
+                record(actions_res);
+                let demand_res = match linked.prior_user_demand {
+                    Some(prior_item) => table.put(prior_item, None).await.map(|_| ()),
+                    None => {
+                        table
+                            .delete_many(&[super::required_actions::user_demand_key(
+                                linked.user_id,
+                                self.org_id,
+                            )])
+                            .await
+                    }
+                };
+                record(demand_res);
             }
             if linked.not_before_modified {
                 let nb_res = match linked.prior_not_before {
@@ -1895,11 +1924,35 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                 .get(member_key(org_id, existing.user_id))
                                 .await?
                             {
-                                Some(item) => Some((
-                                    existing.user_id,
-                                    membership_from(&item)?.role,
-                                    item.opt_time("suspended_at")?,
-                                )),
+                                Some(item) => {
+                                    let (prior_member_actions, prior_user_demand) =
+                                        if !user.required_actions.is_empty() {
+                                            let [actions, demand] = get_array(
+                                                &self.table,
+                                                [
+                                                    super::required_actions::member_actions_key(
+                                                        org_id,
+                                                        existing.user_id,
+                                                    ),
+                                                    super::required_actions::user_demand_key(
+                                                        existing.user_id,
+                                                        org_id,
+                                                    ),
+                                                ],
+                                            )
+                                            .await?;
+                                            (actions, demand)
+                                        } else {
+                                            (None, None)
+                                        };
+                                    Some((
+                                        existing.user_id,
+                                        membership_from(&item)?.role,
+                                        item.opt_time("suspended_at")?,
+                                        prior_member_actions,
+                                        prior_user_demand,
+                                    ))
+                                }
                                 None => None,
                             },
                             Err(e) if e.is_not_found() => None,
@@ -1913,7 +1966,14 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 let created = match scim.create_user(org_id, &write).await {
                     Ok(created) => created,
                     Err(e) => {
-                        if let Some((uid, prior_role, prior_suspended_at)) = prior_member {
+                        if let Some((
+                            uid,
+                            prior_role,
+                            prior_suspended_at,
+                            prior_member_actions,
+                            prior_user_demand,
+                        )) = prior_member
+                        {
                             if scim
                                 .get_user(org_id, "default", uid)
                                 .await?
@@ -1924,6 +1984,9 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     user_name_key: key,
                                     prior_role,
                                     prior_suspended_at,
+                                    required_actions_modified: !user.required_actions.is_empty(),
+                                    prior_member_actions,
+                                    prior_user_demand,
                                     attributes_modified: false,
                                     prior_attributes: None,
                                     not_before_modified: false,
@@ -1955,9 +2018,16 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     }
                     None
                 } else {
-                    let (prior_role, prior_suspended_at) = match prior_member {
-                        Some((uid, role, suspended_at)) if uid == created.user_id => {
-                            (role, suspended_at)
+                    let (
+                        prior_role,
+                        prior_suspended_at,
+                        prior_member_actions,
+                        prior_user_demand,
+                    ) = match prior_member {
+                        Some((uid, role, suspended_at, actions, demand))
+                            if uid == created.user_id =>
+                        {
+                            (role, suspended_at, actions, demand)
                         }
                         _ => {
                             return Err(Error::Database(
@@ -1972,6 +2042,9 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         user_name_key: key,
                         prior_role,
                         prior_suspended_at,
+                        required_actions_modified: !user.required_actions.is_empty(),
+                        prior_member_actions,
+                        prior_user_demand,
                         attributes_modified: false,
                         prior_attributes: None,
                         not_before_modified: false,
