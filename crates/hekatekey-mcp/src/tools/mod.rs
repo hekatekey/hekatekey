@@ -348,6 +348,7 @@ mod tests {
             "hekatekey_update_client",
             "hekatekey_assign_user_realm_roles",
             "hekatekey_update_pqc_settings",
+            "hekatekey_update_identity_provider",
         ] {
             let tool = full.find(name).expect("tool exists");
             assert!(

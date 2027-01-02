@@ -965,7 +965,7 @@ pub(super) fn build_catalog() -> Vec<ToolDefinition> {
                 }),
                 &["realm", "alias"],
             ),
-            annotations: ToolAnnotations::mutating(true),
+            annotations: ToolAnnotations::destructive(true),
         },
         ToolDefinition {
             name: "hekatekey_create_idp_mapper",

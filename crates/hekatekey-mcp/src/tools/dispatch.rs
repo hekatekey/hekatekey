@@ -1270,16 +1270,22 @@ fn is_sensitive_idp_key(key: &str) -> bool {
             | "private_key"
             | "decryptionkey"
             | "decryption_key"
+            | "encryptionkey"
+            | "encryption_key"
+            | "passphrase"
             | "secret"
             | "password"
     ) || lower.ends_with("secret")
         || lower.ends_with("password")
+        || lower.ends_with("passphrase")
         || lower.ends_with("privatekey")
         || lower.ends_with("private_key")
         || lower.ends_with("signingkey")
         || lower.ends_with("signing_key")
         || lower.ends_with("decryptionkey")
         || lower.ends_with("decryption_key")
+        || lower.ends_with("encryptionkey")
+        || lower.ends_with("encryption_key")
 }
 
 fn is_sensitive_credential_key(key: &str) -> bool {

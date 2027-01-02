@@ -216,7 +216,7 @@ Any MCP-compliant host can spawn `hekatekey mcp` directly with `HEKATEKEY_URL` a
 | `hekatekey_create_organization` | `mutating` | Create an Organization with optional verified email domains. |
 | `hekatekey_list_identity_providers` | `read-only` | List configured external OIDC, SAML, and social identity providers. |
 | `hekatekey_create_identity_provider` | `mutating` | Create an OIDC, SAML, or social identity provider preset. |
-| `hekatekey_update_identity_provider` | `mutating` | Update an existing OIDC, SAML, or social identity provider (client secrets are scrubbed from errors and outputs). |
+| `hekatekey_update_identity_provider` | `destructive` | Update an existing OIDC, SAML, or social identity provider (client secrets are scrubbed from errors and outputs). |
 | `hekatekey_delete_identity_provider` | `destructive` | Permanently delete an OIDC or SAML identity provider and its mappers. |
 | `hekatekey_list_idp_mappers` | `read-only` | List attribute/claim/role mappers attached to an identity provider. |
 | `hekatekey_create_idp_mapper` | `mutating` | Create an attribute, claim, or role mapper on an identity provider. |
