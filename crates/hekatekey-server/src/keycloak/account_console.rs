@@ -47,7 +47,7 @@ use crate::auth::argon2_pool;
 use crate::auth::evidence::Evidence;
 use crate::auth::federated::{is_impersonated_session, is_restricted_session};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::mfa_routes::{self, amr_after, confirm_enrollment, Confirmed};
+use crate::auth::mfa_routes::{self, confirm_enrollment, Completed, Confirmed, SecondStep};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::routes::{require_same_origin, try_start_session, SignedIn};
 use crate::auth::sign_in_name;
@@ -693,138 +693,46 @@ async fn login_submit(
             )
             .await;
         }
-        let hash = hash_challenge_token(challenge_token);
-        let challenge = match state
-            .hardening
-            .challenges
-            .find_open_challenge(&hash, Utc::now())
-            .await
-        {
-            Ok(Some(c)) if c.org_id == realm.org_id => c,
-            Ok(_) => {
-                return login_page(
-                    state,
-                    realm,
-                    headers,
-                    locale,
-                    &return_query,
-                    Some("mfa.error.expired"),
-                    None,
-                )
-                .await;
-            }
-            Err(e) => return crate::internal_error("reading MFA challenge", e).into_response(),
-        };
-        let _turn = login_hardening::turn(state, challenge.user_id).await;
-        if login_hardening::is_account_locked(state, challenge.user_id, Some(realm.org_id))
-            .await
-            .unwrap_or(true)
-        {
-            let _ = state
-                .hardening
-                .challenges
-                .consume_challenge(challenge.challenge_id, Utc::now())
-                .await;
-            return login_page(
-                state,
-                realm,
-                headers,
-                locale,
-                &return_query,
-                Some("login.error.rate_limited"),
-                None,
-            )
-            .await;
-        }
         let code = params.get("code").ok().flatten().unwrap_or_default();
-        let checked = match crate::auth::mfa_routes::check_second_factor(
+        let completed = mfa_routes::complete_challenge(
             state,
-            challenge.user_id,
-            code,
-        )
-        .await
-        {
-            Ok(found) => found,
-            Err(e) => return e.into_response(),
-        };
-        let Some(method) = checked else {
-            let _ = state
-                .hardening
-                .challenges
-                .record_failed_attempt(challenge.challenge_id)
-                .await;
-            login_hardening::record_credential_failure(
-                state,
-                challenge.user_id,
-                Some(realm.org_id),
-                FailedFactor::Second,
-                client_ctx,
-            )
-            .await;
-            return login_page(
-                state,
-                realm,
-                headers,
-                locale,
-                &return_query,
-                Some("mfa.error.code"),
-                Some(challenge_token.to_string()),
-            )
-            .await;
-        };
-        let consumed = match state
-            .hardening
-            .challenges
-            .consume_challenge(challenge.challenge_id, Utc::now())
-            .await
-        {
-            Ok(ok) => ok,
-            Err(e) => return crate::internal_error("consuming MFA challenge", e).into_response(),
-        };
-        if !consumed {
-            return login_page(
-                state,
-                realm,
-                headers,
-                locale,
-                &return_query,
-                Some("mfa.error.expired"),
-                None,
-            )
-            .await;
-        }
-        let proof = match crate::auth::evidence::Held::by_challenge(state, &challenge).await {
-            Ok(Some(proof)) => proof,
-            Ok(None) => {
-                return login_page(
+            client_ctx,
+            challenge_token,
+            Some(realm.org_id),
+            SecondStep::Code(code),
+        );
+        let (error, again) = match Box::pin(completed).await {
+            Ok(Completed::Done(_turn, done)) => {
+                return finish_account_login(
                     state,
                     realm,
+                    done.user_id,
+                    client_ctx,
+                    &done.signed_in,
+                    done.method,
+                    &return_to,
                     headers,
                     locale,
                     &return_query,
-                    Some("mfa.error.expired"),
-                    None,
                 )
                 .await;
             }
-            Err(e) => return e.into_response(),
+            Ok(Completed::Wrong) => ("mfa.error.code", Some(challenge_token.to_string())),
+            Ok(Completed::Expired) => ("mfa.error.expired", None),
+            Ok(Completed::TooManyTries) => ("login.error.rate_limited", None),
+            Ok(Completed::Refused(e)) if e.status() == StatusCode::FORBIDDEN => {
+                ("login.error.account", None)
+            }
+            Ok(Completed::Refused(e)) | Err(e) => return e.into_response(),
         };
-        let signed_in = SignedIn {
-            auth_time: Utc::now(),
-            amr: amr_after(challenge.first_factor, method),
-            remember_me: false,
-            proof,
-        };
-        return finish_account_login(
+        return login_page(
             state,
             realm,
-            challenge.user_id,
-            client_ctx,
-            &signed_in,
-            &return_to,
             headers,
             locale,
             &return_query,
+            Some(error),
+            again,
         )
         .await;
     }
@@ -1063,6 +971,7 @@ async fn login_submit(
         user.user_id,
         client_ctx,
         &signed_in,
+        "password",
         &return_to,
         headers,
         locale,
@@ -1078,6 +987,7 @@ async fn finish_account_login(
     user_id: Uuid,
     client_ctx: &ClientContext,
     signed_in: &SignedIn,
+    method: &'static str,
     return_to: &str,
     headers: &HeaderMap,
     locale: Locale,
@@ -1128,6 +1038,16 @@ async fn finish_account_login(
         }
         Err(e) => return e.into_response(),
     };
+    login_hardening::record_sign_in(state, user_id, realm.org_id, client_ctx, method).await;
+    crate::ssf::events::session_established_with_amr(
+        state,
+        user_id,
+        realm.org_id,
+        started.session_id,
+        signed_in.amr.clone(),
+        Some(hekatekey_identity::oidc::acr_for(&signed_in.amr).to_string()),
+    )
+    .await;
     let settings = match state.org_settings(realm.org_id).await {
         Ok(s) => s,
         Err(e) => return e.into_response(),

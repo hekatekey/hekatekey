@@ -615,45 +615,54 @@ async fn check_webauthn_second_factor(
     Ok(updated.then_some("webauthn"))
 }
 
-/// Complete a sign-in with a second factor and start the session.
-#[utoipa::path(
-    post,
-    path = "/auth/mfa/verify",
-    security(()),
-    tag = "auth",
-    request_body = MfaVerifyRequest,
-    responses(
-        (status = 200, description = "Signed in", body = super::routes::MeResponse),
-        (status = 401, description = "Wrong code, or the challenge is unknown, used or expired", body = ErrorResponse),
-        (status = 403, description = "Cross-site, or the account no longer belongs to any organization; with the code `sign_in_again` the sign-in has ended", body = ErrorResponse),
-        (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
-        (status = 503, description = "The rate limiter is unavailable, or the server is sealed; nothing was checked", body = ErrorResponse),
-    )
-)]
-pub async fn verify_mfa(
-    State(state): State<HekatekeyState>,
-    client: ClientContext,
-    headers: HeaderMap,
-    Json(body): Json<MfaVerifyRequest>,
-) -> Result<Response, ApiError> {
-    let auth = &state;
-    require_same_origin(&headers)?;
-    if let Some(refused) = enforce_rate_limit(auth, "mfa", &client).await {
-        return Ok(refused);
-    }
+/// What is given as the second step of a sign-in.
+pub(crate) enum SecondStep<'a> {
+    Code(&'a str),
+    Passkey(&'a WebAuthnMfaAssertion),
+}
+
+/// How the second step of a sign-in ended.
+pub(crate) enum Completed<'a> {
+    /// With the account's turn, until its session has started.
+    Done(tokio::sync::MutexGuard<'a, ()>, Box<SecondStepDone>),
+    Wrong,
+    /// Unknown, used or expired, or the sign-in has ended.
+    Expired,
+    TooManyTries,
+    /// Right, but the account cannot sign in there.
+    Refused(ApiError),
+}
+
+pub(crate) struct SecondStepDone {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub method: &'static str,
+    pub signed_in: SignedIn,
+}
+
+/// Redeem the challenge `token` names, in the organization `only` if that is
+/// given, for a sign-in both steps of which were right. The caller limits the
+/// requests per address, starts the session and then calls [`record_sign_in`].
+pub(crate) async fn complete_challenge<'a>(
+    auth: &'a HekatekeyState,
+    client: &ClientContext,
+    token: &str,
+    only: Option<Uuid>,
+    given: SecondStep<'_>,
+) -> Result<Completed<'a>, ApiError> {
     let challenges = &auth.hardening.challenges;
-    let invalid = || unauthorized("this sign-in has expired; sign in again");
-    let token_hash = hash_challenge_token(&body.challenge_token);
+    let token_hash = hash_challenge_token(token);
     let Some(challenge) = challenges
         .find_open_challenge(&token_hash, Utc::now())
         .await
         .map_err(|e| internal_error("reading an MFA challenge", e))?
+        .filter(|open| only.is_none_or(|org_id| open.org_id == org_id))
     else {
-        return Err(invalid());
+        return Ok(Completed::Expired);
     };
     let user_id = challenge.user_id;
 
-    let _turn = turn(auth, user_id).await;
+    let held_turn = turn(auth, user_id).await;
     // Re-read under the per-user lock so concurrent requests cannot race past
     // MAX_MFA_CHALLENGE_ATTEMPTS or a completed challenge.
     let Some(challenge) = challenges
@@ -662,11 +671,11 @@ pub async fn verify_mfa(
         .map_err(|e| internal_error("reading an MFA challenge", e))?
         .filter(|open| open.user_id == user_id)
     else {
-        return Err(invalid());
+        return Ok(Completed::Expired);
     };
     let Some(held) = Held::by_challenge(auth, &challenge).await? else {
-        evidence::record_ended(auth, &client, user_id, Some(challenge.org_id)).await;
-        return Err(invalid());
+        evidence::record_ended(auth, client, user_id, Some(challenge.org_id)).await;
+        return Ok(Completed::Expired);
     };
     if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {
         // Burn it: a locked account's pending sign-in must not survive
@@ -674,13 +683,15 @@ pub async fn verify_mfa(
         let _ = challenges
             .consume_challenge(challenge.challenge_id, Utc::now())
             .await;
-        return Err(too_many_attempts());
+        return Ok(Completed::TooManyTries);
     }
 
-    let checked = match &body.webauthn {
-        Some(_) if !challenge.first_factor.allows_passkey_next() => None,
-        Some(assertion) => check_webauthn_second_factor(auth, &challenge, assertion).await?,
-        None => check_second_factor(auth, user_id, &body.code).await?,
+    let checked = match &given {
+        SecondStep::Passkey(_) if !challenge.first_factor.allows_passkey_next() => None,
+        SecondStep::Passkey(assertion) => {
+            check_webauthn_second_factor(auth, &challenge, assertion).await?
+        }
+        SecondStep::Code(code) => check_second_factor(auth, user_id, code).await?,
     };
     let Some(method) = checked else {
         if let Err(e) = challenges
@@ -694,13 +705,12 @@ pub async fn verify_mfa(
             user_id,
             Some(challenge.org_id),
             FailedFactor::Second,
-            &client,
+            client,
         )
         .await;
-        let failed_method = if body.webauthn.is_some() {
-            "webauthn"
-        } else {
-            SecondFactorCode::classify(&body.code).method()
+        let failed_method = match &given {
+            SecondStep::Passkey(_) => "webauthn",
+            SecondStep::Code(code) => SecondFactorCode::classify(code).method(),
         };
         record(
             auth,
@@ -711,7 +721,7 @@ pub async fn verify_mfa(
                 .metadata(serde_json::json!({ "method": failed_method })),
         )
         .await;
-        return Err(unauthorized("wrong second factor"));
+        return Ok(Completed::Wrong);
     };
 
     // Where the password was accepted, and nowhere else: whoever is no longer
@@ -738,7 +748,7 @@ pub async fn verify_mfa(
         let _ = challenges
             .consume_challenge(challenge.challenge_id, Utc::now())
             .await;
-        return Err(err);
+        return Ok(Completed::Refused(err));
     }
 
     // The code was right; the challenge still has to be ours to use. The
@@ -748,7 +758,7 @@ pub async fn verify_mfa(
         .await
         .map_err(|e| internal_error("completing an MFA challenge", e))?
     {
-        return Err(invalid());
+        return Ok(Completed::Expired);
     }
 
     let mut verified_meta = serde_json::json!({ "method": method });
@@ -781,14 +791,69 @@ pub async fn verify_mfa(
             .metadata(verified_meta),
     )
     .await;
-    let amr = amr_after(challenge.first_factor, method);
-    let acr = acr_for(&amr).to_string();
     let signed_in = SignedIn {
         auth_time: Utc::now(),
-        amr: amr.clone(),
+        amr: amr_after(challenge.first_factor, method),
         remember_me: false,
         proof: held,
     };
+    let done = SecondStepDone {
+        user_id,
+        org_id,
+        method,
+        signed_in,
+    };
+    Ok(Completed::Done(held_turn, Box::new(done)))
+}
+
+/// Complete a sign-in with a second factor and start the session.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/verify",
+    security(()),
+    tag = "auth",
+    request_body = MfaVerifyRequest,
+    responses(
+        (status = 200, description = "Signed in", body = super::routes::MeResponse),
+        (status = 401, description = "Wrong code, or the challenge is unknown, used or expired", body = ErrorResponse),
+        (status = 403, description = "Cross-site, or the account no longer belongs to any organization; with the code `sign_in_again` the sign-in has ended", body = ErrorResponse),
+        (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable, or the server is sealed; nothing was checked", body = ErrorResponse),
+    )
+)]
+pub async fn verify_mfa(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<MfaVerifyRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_same_origin(&headers)?;
+    if let Some(refused) = enforce_rate_limit(auth, "mfa", &client).await {
+        return Ok(refused);
+    }
+    let given = match &body.webauthn {
+        Some(assertion) => SecondStep::Passkey(assertion),
+        None => SecondStep::Code(&body.code),
+    };
+    let (_turn, completed) =
+        match complete_challenge(auth, &client, &body.challenge_token, None, given).await? {
+            Completed::Done(turn, completed) => (turn, completed),
+            Completed::Expired => {
+                return Err(unauthorized("this sign-in has expired; sign in again"))
+            }
+            Completed::TooManyTries => return Err(too_many_attempts()),
+            Completed::Wrong => return Err(unauthorized("wrong second factor")),
+            Completed::Refused(refused) => return Err(refused),
+        };
+    let SecondStepDone {
+        user_id,
+        org_id,
+        method,
+        signed_in,
+    } = *completed;
+    let amr = signed_in.amr.clone();
+    let acr = acr_for(&amr).to_string();
     let session = start_session(auth, user_id, org_id, &client, &signed_in).await?;
     record_sign_in(auth, user_id, org_id, &client, method).await;
     crate::ssf::events::session_established_with_amr(

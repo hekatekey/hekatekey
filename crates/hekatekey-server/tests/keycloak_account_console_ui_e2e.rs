@@ -287,11 +287,11 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
         "UPDATE hekatekey_sessions SET auth_time = auth_time - interval '2 hours' \
          WHERE user_id = (SELECT user_id FROM hekatekey_users WHERE email = 'grace@example.com')",
     )
-    .execute(world.db.pool())
+    .execute(&world.db.pool())
     .await
     .unwrap();
     let then: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(signed_in_at)
-        .fetch_one(world.db.pool())
+        .fetch_one(&world.db.pool())
         .await
         .unwrap();
 
@@ -354,7 +354,7 @@ async fn account_console_signing_in_changes_password_and_guards_totp_disable() {
 
     // The password is one factor: it does not make the sign-in a new one.
     let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(signed_in_at)
-        .fetch_one(world.db.pool())
+        .fetch_one(&world.db.pool())
         .await
         .unwrap();
     assert_eq!(now, then);
@@ -1184,5 +1184,76 @@ async fn a_realm_that_requires_a_second_factor_keeps_the_only_one() {
     set_browser_execution_requirement(&world, &token, "auth-otp-form", "ALTERNATIVE").await;
     let (status, _) = post("/auth/mfa/disable", json!({ "code": codes[0] })).await;
     assert_eq!(status, 204);
+    world.done().await;
+}
+
+/// The second step of the console's own sign-in is audited, and ends the count
+/// of wrong codes, as everywhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_consoles_second_step_is_audited_and_ends_the_count_of_wrong_codes() {
+    let Some(world) = world("kc_account_second_step").await else {
+        return;
+    };
+    let ada = create_member(&world, "ada", "ada@example.com", "Ada", "Lovelace", true).await;
+    let ada: Uuid = ada.parse().unwrap();
+    let org: Uuid = world.owner.org.parse().unwrap();
+    let mfa = world.app.state.storage().mfa.clone();
+    let enrolled = mfa.enroll_totp(org, ada).await.unwrap();
+    let now = chrono::Utc::now();
+    let code = generate_current_totp_code(&enrolled.secret_base32, now).unwrap();
+    mfa.confirm_totp_enrollment(ada, &code).await.unwrap();
+
+    let login = "/realms/acme/account/login";
+    let browser = Browser::new(&world.app);
+    let page = browser.get(login).await;
+    let csrf = page.attr("input[name=csrf]", "value").unwrap();
+    let typed = [
+        ("csrf".into(), csrf.clone()),
+        ("email".into(), "ada@example.com".into()),
+        ("password".into(), PASSWORD.into()),
+    ];
+    let waiting = browser.post_form(login, &typed).await;
+    let challenge = waiting
+        .attr("input[name=mfa_challenge]", "value")
+        .expect(&waiting.body);
+    let second = async |code: &str| {
+        let typed = [
+            ("csrf".into(), csrf.clone()),
+            ("mfa_challenge".into(), challenge.clone()),
+            ("code".into(), code.to_string()),
+        ];
+        browser.post_form(login, &typed).await.status
+    };
+    let failures = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(sum(second_factor_failures), 0)::bigint FROM hekatekey_login_lockouts \
+             WHERE user_id = $1",
+        )
+        .bind(ada)
+        .fetch_one(&world.db.pool())
+        .await
+        .unwrap()
+    };
+    let audited = async |kind: &str| -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM hekatekey_audit_events \
+             WHERE event_type = $1 AND $2 IN (actor_user_id, target_user_id)",
+        )
+        .bind(kind)
+        .bind(ada)
+        .fetch_one(&world.db.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(second("000000").await, 400);
+    assert!(failures().await > 0);
+    assert_eq!(audited("mfa_failed").await, 1);
+
+    let next = now + chrono::Duration::seconds(30);
+    let next = generate_current_totp_code(&enrolled.secret_base32, next).unwrap();
+    assert_eq!(second(&next).await, 303);
+    assert_eq!(failures().await, 0);
+    assert_eq!(audited("mfa_verified").await, 1);
+    assert_eq!(audited("login_succeeded").await, 1);
     world.done().await;
 }
