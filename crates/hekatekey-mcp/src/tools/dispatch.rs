@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use crate::client::AdminClient;
 use crate::error::McpError;
-use crate::security::{redact_secrets, validate_path_segment};
+use crate::security::validate_path_segment;
 
 use super::offline;
 use super::{
@@ -425,37 +425,16 @@ pub(super) async fn execute(
         }
         "hekatekey_list_identity_providers" => {
             let realm = req_segment(args, "realm")?;
-            client
+            let mut value = client
                 .get_json(
                     &format!("/admin/realms/{realm}/identity-provider/instances"),
                     &[],
                 )
-                .await
+                .await?;
+            redact_idp_secrets(&mut value, 0);
+            Ok(value)
         }
-        "hekatekey_create_identity_provider" => {
-            let realm = req_segment(args, "realm")?;
-            let alias = req_str(args, "alias")?;
-            let _ = validate_path_segment("alias", alias)?;
-            let provider_id = req_str(args, "providerId")?;
-            let mut body = merged_extra(args)?;
-            body.insert("alias".into(), Value::String(alias.into()));
-            body.insert("providerId".into(), Value::String(provider_id.into()));
-            if !body.contains_key("enabled") {
-                body.insert("enabled".into(), Value::Bool(true));
-            }
-            copy_opt_str(args, &mut body, "displayName")?;
-            copy_opt_bool(args, &mut body, "enabled")?;
-            if let Some(config) = opt_object(args, "config")? {
-                body.insert("config".into(), Value::Object(config.clone()));
-            }
-            client
-                .post_json(
-                    &format!("/admin/realms/{realm}/identity-provider/instances"),
-                    &[],
-                    Some(Value::Object(body)),
-                )
-                .await
-        }
+        "hekatekey_create_identity_provider" => create_identity_provider(client, args).await,
         "hekatekey_list_idp_mappers" => {
             let realm = req_segment(args, "realm")?;
             let alias = req_segment(args, "alias")?;
@@ -803,7 +782,7 @@ pub(super) async fn execute(
                     &[],
                 )
                 .await?;
-            redact_credential_secrets(&mut value);
+            redact_credential_secrets(&mut value, 0);
             Ok(value)
         }
         "hekatekey_delete_user_credential" => {
@@ -1150,6 +1129,52 @@ async fn remove_user_realm_roles(
         .await
 }
 
+async fn create_identity_provider(
+    client: &AdminClient,
+    args: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let realm = req_segment(args, "realm")?;
+    let raw_alias = req_str(args, "alias")?;
+    let _ = validate_path_segment("alias", raw_alias)?;
+    let provider_id = req_str(args, "providerId")?;
+
+    let mut body = merged_extra(args)?;
+    body.insert("alias".into(), Value::String(raw_alias.into()));
+    body.insert("providerId".into(), Value::String(provider_id.into()));
+    if !body.contains_key("enabled") {
+        body.insert("enabled".into(), Value::Bool(true));
+    }
+    copy_opt_str(args, &mut body, "displayName")?;
+    copy_opt_bool(args, &mut body, "enabled")?;
+    if let Some(config) = opt_object(args, "config")? {
+        body.insert("config".into(), Value::Object(config.clone()));
+    }
+
+    match client
+        .post_json(
+            &format!("/admin/realms/{realm}/identity-provider/instances"),
+            &[],
+            Some(Value::Object(body)),
+        )
+        .await
+    {
+        Ok(mut val) => {
+            redact_idp_secrets(&mut val, 0);
+            Ok(val)
+        }
+        Err(err) => Err(match err {
+            McpError::Api { status, .. } => McpError::Api {
+                status,
+                message: format!("Identity provider creation failed (HTTP {status})"),
+            },
+            McpError::Transport(_) => {
+                McpError::Transport("Identity provider creation transport error".into())
+            }
+            other => other,
+        }),
+    }
+}
+
 async fn update_identity_provider(
     client: &AdminClient,
     args: &Map<String, Value>,
@@ -1167,55 +1192,33 @@ async fn update_identity_provider(
         body.insert("config".into(), Value::Object(config.clone()));
     }
 
-    // Collect any clientSecret supplied in config so it is scrubbed from errors/outputs.
-    let secret_to_scrub: Option<String> = body
-        .get("config")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("clientSecret"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && *s != "**********")
-        .map(str::to_string);
-
-    let result = client
+    match client
         .put_json(
             &format!("/admin/realms/{realm}/identity-provider/instances/{alias}"),
             &[],
             Some(Value::Object(body)),
         )
-        .await;
-
-    match result {
+        .await
+    {
         Ok(mut val) => {
-            if let Some(cfg) = val.get_mut("config").and_then(Value::as_object_mut) {
-                if cfg
-                    .get("clientSecret")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty() && s != "**********")
-                {
-                    cfg.insert("clientSecret".into(), Value::String("[REDACTED]".into()));
-                }
-            }
+            redact_idp_secrets(&mut val, 0);
             Ok(val)
         }
-        Err(err) => {
-            if let Some(ref secret) = secret_to_scrub {
-                let scrubbed = redact_secrets(&err.to_string(), &[secret.as_str()]);
-                Err(match err {
-                    McpError::Api { status, .. } => McpError::Api {
-                        status,
-                        message: scrubbed,
-                    },
-                    McpError::Transport(_) => McpError::Transport(scrubbed),
-                    other => other,
-                })
-            } else {
-                Err(err)
+        Err(err) => Err(match err {
+            McpError::Api { status, .. } => McpError::Api {
+                status,
+                message: format!("Identity provider update failed (HTTP {status})"),
+            },
+            McpError::Transport(_) => {
+                McpError::Transport("Identity provider update transport error".into())
             }
-        }
+            other => other,
+        }),
     }
 }
 
 const MAX_EXECUTE_ACTIONS_LIFESPAN_SECS: i64 = 2_592_000;
+const MAX_REDACT_DEPTH: usize = 32;
 
 async fn send_execute_actions_email(
     client: &AdminClient,
@@ -1255,17 +1258,83 @@ async fn send_execute_actions_email(
         .await
 }
 
-/// Defensively strip any secret-bearing fields from credential representations.
-fn redact_credential_secrets(value: &mut Value) {
+fn is_sensitive_idp_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "clientsecret"
+            | "client_secret"
+            | "signingkey"
+            | "signing_key"
+            | "privatekey"
+            | "private_key"
+            | "decryptionkey"
+            | "decryption_key"
+            | "secret"
+            | "password"
+    ) || lower.ends_with("secret")
+        || lower.ends_with("password")
+        || lower.ends_with("privatekey")
+        || lower.ends_with("private_key")
+        || lower.ends_with("signingkey")
+        || lower.ends_with("signing_key")
+        || lower.ends_with("decryptionkey")
+        || lower.ends_with("decryption_key")
+}
+
+fn is_sensitive_credential_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "secretdata"
+            | "secret_data"
+            | "value"
+            | "hashedsaltedvalue"
+            | "hashed_salted_value"
+            | "salt"
+    ) || is_sensitive_idp_key(key)
+}
+
+/// Recursively strip secret-bearing fields from identity provider responses,
+/// failing closed by replacing subtrees deeper than [`MAX_REDACT_DEPTH`] with `null`.
+fn redact_idp_secrets(value: &mut Value, depth: usize) {
+    if depth > MAX_REDACT_DEPTH {
+        *value = Value::Null;
+        return;
+    }
     match value {
         Value::Array(items) => {
             for item in items {
-                redact_credential_secrets(item);
+                redact_idp_secrets(item, depth + 1);
             }
         }
         Value::Object(map) => {
-            for secret_key in ["secretData", "value", "hashedSaltedValue", "salt"] {
-                map.remove(secret_key);
+            map.retain(|k, _| !is_sensitive_idp_key(k));
+            for v in map.values_mut() {
+                redact_idp_secrets(v, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively strip secret-bearing fields from user credential responses,
+/// failing closed by replacing subtrees deeper than [`MAX_REDACT_DEPTH`] with `null`.
+fn redact_credential_secrets(value: &mut Value, depth: usize) {
+    if depth > MAX_REDACT_DEPTH {
+        *value = Value::Null;
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                redact_credential_secrets(item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            map.retain(|k, _| !is_sensitive_credential_key(k));
+            for v in map.values_mut() {
+                redact_credential_secrets(v, depth + 1);
             }
         }
         _ => {}

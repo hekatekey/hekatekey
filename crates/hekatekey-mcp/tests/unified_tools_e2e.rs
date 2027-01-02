@@ -240,6 +240,12 @@ async fn start_mock_server() -> (String, Arc<Captured>) {
                                 Json(json!({ "error": format!("invalid idp config for secret {sec}") })),
                             );
                         }
+                        if alias == "fail-stored-idp" {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": "upstream reflected stored-idp-secret-991" })),
+                            );
+                        }
                         (StatusCode::OK, Json(body))
                     }
                 }
@@ -393,12 +399,29 @@ async fn start_mock_server() -> (String, Arc<Captured>) {
         .route(
             "/admin/realms/{realm}/users/{uid}/credentials",
             get(|| async {
+                let mut deep = json!({ "secretData": "DEEP_OVER_32_CRED_SECRET" });
+                for _ in 0..40 {
+                    deep = json!([deep]);
+                }
                 Json(json!([{
                     "id": "cred-1",
                     "type": "password",
+                    "userLabel": "Primary password",
                     "createdDate": 1700000000000i64,
                     "secretData": "MUST_BE_STRIPPED",
-                    "value": "MUST_ALSO_BE_STRIPPED"
+                    "value": "MUST_ALSO_BE_STRIPPED",
+                    "credentialData": {
+                        "algorithm": "argon2id",
+                        "nested": {
+                            "hashedSaltedValue": "NESTED_HASH_SECRET",
+                            "salt": "NESTED_SALT_SECRET",
+                            "entries": [
+                                { "secretData": "NESTED_ARR_SECRET_DATA", "value": "NESTED_ARR_VALUE" }
+                            ]
+                        },
+                        "privateKey": "NESTED_PRIV_KEY",
+                        "deep": deep
+                    }
                 }]))
             }),
         )
@@ -869,16 +892,30 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
                 "realm": "acme",
                 "alias": "okta-idp",
                 "displayName": "Okta Updated",
-                "config": { "clientId": "c1", "clientSecret": idp_secret }
+                "config": {
+                    "clientId": "c1",
+                    "authorizationUrl": "https://idp.example.test/authorize",
+                    "clientSecret": idp_secret,
+                    "signingKey": "idp-signing-key-888",
+                    "nested": { "webhookSecret": "idp-nested-secret-999" }
+                }
             }),
         )
         .await,
     );
     assert_eq!(updated_idp["displayName"], "Okta Updated");
-    assert!(
-        !updated_idp.to_string().contains(idp_secret),
-        "clientSecret must be redacted in response: {updated_idp}"
+    assert_eq!(updated_idp["config"]["clientId"], "c1");
+    assert_eq!(
+        updated_idp["config"]["authorizationUrl"],
+        "https://idp.example.test/authorize"
     );
+    let updated_idp_str = updated_idp.to_string();
+    for secret in [idp_secret, "idp-signing-key-888", "idp-nested-secret-999"] {
+        assert!(
+            !updated_idp_str.contains(secret),
+            "IdP secret `{secret}` leaked in response: {updated_idp_str}"
+        );
+    }
 
     let failed_idp = call_tool(
         &server,
@@ -893,11 +930,32 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
     assert_eq!(failed_idp["result"]["isError"], true);
     assert!(
         !failed_idp.to_string().contains(idp_secret),
-        "clientSecret must be scrubbed from error: {failed_idp}"
+        "clientSecret must never appear in error: {failed_idp}"
+    );
+    assert!(failed_idp.to_string().contains("HTTP 400"), "{failed_idp}");
+
+    // Even when `clientSecret` is omitted (keeping stored secret), raw upstream
+    // error bodies reflecting a stored secret must never appear in output.
+    let failed_stored_idp = call_tool(
+        &server,
+        "hekatekey_update_identity_provider",
+        json!({
+            "realm": "acme",
+            "alias": "fail-stored-idp",
+            "displayName": "Okta"
+        }),
+    )
+    .await;
+    assert_eq!(failed_stored_idp["result"]["isError"], true);
+    assert!(
+        !failed_stored_idp
+            .to_string()
+            .contains("stored-idp-secret-991"),
+        "stored IdP secret leaked in error: {failed_stored_idp}"
     );
     assert!(
-        failed_idp.to_string().contains("[REDACTED]"),
-        "{failed_idp}"
+        failed_stored_idp.to_string().contains("HTTP 500"),
+        "{failed_stored_idp}"
     );
 
     // IdP mapper create & delete
@@ -968,7 +1026,7 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
         );
     }
 
-    // List user credentials (defensively strips secretData/value) + delete credential
+    // List user credentials (recursively strips nested secret fields and fails closed above depth 32)
     let creds = parsed_result(
         &call_tool(
             &server,
@@ -978,8 +1036,26 @@ async fn unified_agent_discovery_and_v090_admin_tools_end_to_end() {
         .await,
     );
     assert_eq!(creds[0]["id"], "cred-1");
-    assert!(!creds.to_string().contains("MUST_BE_STRIPPED"));
-    assert!(!creds.to_string().contains("MUST_ALSO_BE_STRIPPED"));
+    assert_eq!(creds[0]["type"], "password");
+    assert_eq!(creds[0]["userLabel"], "Primary password");
+    assert_eq!(creds[0]["createdDate"], 1700000000000i64);
+    assert_eq!(creds[0]["credentialData"]["algorithm"], "argon2id");
+    let creds_str = creds.to_string();
+    for secret in [
+        "MUST_BE_STRIPPED",
+        "MUST_ALSO_BE_STRIPPED",
+        "NESTED_HASH_SECRET",
+        "NESTED_SALT_SECRET",
+        "NESTED_ARR_SECRET_DATA",
+        "NESTED_ARR_VALUE",
+        "NESTED_PRIV_KEY",
+        "DEEP_OVER_32_CRED_SECRET",
+    ] {
+        assert!(
+            !creds_str.contains(secret),
+            "credential secret `{secret}` leaked: {creds_str}"
+        );
+    }
 
     let _ = parsed_result(
         &call_tool(
