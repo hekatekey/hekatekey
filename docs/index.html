@@ -9,14 +9,14 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
 <meta property="og:title" content="HekateKey — Auth, Delegation &amp; Kill Switch for AI Agents">
-<meta property="og:description" content="Stop giving AI agents God-mode API keys. Sponsor-bound cryptographic agent identities, RFC 8693 nested delegation chains, blast-radius ceilings, human RAR approvals, instant kill switch, 0.34s cold start, 882 OIDF conformance runs with 0 failures, and NIST post-quantum crypto in one Rust binary.">
+<meta property="og:description" content="Stop giving AI agents God-mode API keys. Sponsor-bound cryptographic agent identities, RFC 8693 nested delegation chains, blast-radius ceilings, human RAR approvals, instant kill switch, 0.59s AWS Graviton3 cold start, 882 OIDF conformance runs with 0 failures, and NIST post-quantum crypto in one Rust binary.">
 <meta property="og:url" content="https://hekatekey.dev/">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="HekateKey — Auth, Delegation &amp; Kill Switch for AI Agents">
-<meta name="twitter:description" content="Cryptographic identities for AI agents &amp; MCP servers: human sponsor accountability, RFC 8693 act chains, scope ceilings, CIBA/RAR approvals, instant kill switch, 0.34s cold start, and NIST PQC in one Rust binary.">
+<meta name="twitter:description" content="Cryptographic identities for AI agents &amp; MCP servers: human sponsor accountability, RFC 8693 act chains, scope ceilings, CIBA/RAR approvals, instant kill switch, 0.59s AWS Graviton3 cold start, and NIST PQC in one Rust binary.">
 <meta name="twitter:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
 <link rel="alternate" type="text/plain" href="llms.txt" title="HekateKey LLM-friendly documentation">
@@ -1262,19 +1262,151 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
   <section class="section bench-section" id="benchmark">
     <div class="container">
       <div class="section-hd">
-        <span class="eyebrow" data-i18n="bench.eyebrow">Measured benchmarks · AWS Lambda MicroVMs, Lambda Web Functions, Aurora Serverless v2 &amp; Docker</span>
-        <h2 data-i18n="bench.title">Sub-second serverless cold start, 12–15× less RAM, and post-quantum ML-DSA-65 faster than Keycloak ES256.</h2>
-        <p data-i18n="bench.sub">Measured head-to-head on AWS us-east-1 (ARM64 Graviton Lambda MicroVMs + private Aurora Serverless v2 PostgreSQL 17.12, plus scale-to-zero AWS Lambda Web Functions) and local 2-vCPU Docker. Every raw k6 scenario — including where Keycloak is faster — is published verbatim.</p>
+        <span class="eyebrow" data-i18n="bench.eyebrow">Measured benchmarks · AWS EC2 Graviton3 (v0.9.1), Lambda MicroVMs, Lambda Web Functions &amp; Docker</span>
+        <h2 data-i18n="bench.title">0.59 s AWS cold start, 12.8× less RAM, and 1.6×–2.5× lower p99 latency — with post-quantum ML-DSA-65 within 1–3% of ES256.</h2>
+        <p data-i18n="bench.sub">Measured head-to-head on AWS us-east-1 (v0.9.1 on dedicated ARM64 Graviton3 c7g.xlarge + PostgreSQL 17, plus historical Lambda MicroVMs + Aurora Serverless v2, Lambda Web Functions, and local 2-vCPU Docker). Every raw k6 scenario — including where Keycloak has higher mean req/s — is published verbatim.</p>
       </div>
 
       <div class="bench-tabs" role="tablist" aria-label="Benchmark environments">
-        <button type="button" class="bench-tab" role="tab" data-bench-tab="aws-mvm" aria-selected="true" data-i18n="bench.tab.mvm">AWS Lambda MicroVMs + Aurora v2</button>
+        <button type="button" class="bench-tab" role="tab" data-bench-tab="aws-v091" aria-selected="true" data-i18n="bench.tab.v091">AWS EC2 Graviton3 · v0.9.1 (Latest)</button>
+        <button type="button" class="bench-tab" role="tab" data-bench-tab="aws-mvm" aria-selected="false" data-i18n="bench.tab.mvm">AWS Lambda MicroVMs + Aurora v2</button>
         <button type="button" class="bench-tab" role="tab" data-bench-tab="aws-webfn" aria-selected="false" data-i18n="bench.tab.webfn">AWS Lambda Web Functions (Scale-to-Zero)</button>
         <button type="button" class="bench-tab" role="tab" data-bench-tab="docker" aria-selected="false" data-i18n="bench.tab.docker">Docker Local · 2 vCPUs + PostgreSQL 17</button>
       </div>
 
+      <!-- Panel 0: Official v0.9.1 AWS EC2 Graviton3 (c7g.xlarge, 2027-01-02) -->
+      <div class="bench-panel" data-bench-panel="aws-v091">
+        <div class="bench-grid">
+          <div class="bench-card">
+            <div class="bench-k" data-i18n="bench.v091.k1">Cold start · c7g.xlarge</div>
+            <div class="bench-num ok" data-i18n="bench.v091.g1">46.8× faster</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey v0.9.1</span><span>0.59 s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8.4</span><span>27.62 s</span></span>
+            </div>
+          </div>
+          <div class="bench-card">
+            <div class="bench-k" data-i18n="bench.v091.k2">Post-load RSS · 64 VUs</div>
+            <div class="bench-num ok" data-i18n="bench.v091.g2">12.8× less RAM</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey v0.9.1</span><span>79.3 MiB</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8.4</span><span>1,018 MiB</span></span>
+            </div>
+          </div>
+          <div class="bench-card">
+            <div class="bench-k" data-i18n="bench.v091.k3">JWKS · 64 VUs</div>
+            <div class="bench-num ok" data-i18n="bench.v091.g3">2.2× faster</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey v0.9.1</span><span>13,247 /s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8.4</span><span>5,980 /s</span></span>
+            </div>
+          </div>
+          <div class="bench-card">
+            <div class="bench-k" data-i18n="bench.v091.k4">Post-Quantum ML-DSA-65</div>
+            <div class="bench-num gold" data-i18n="bench.v091.g4">1–3% vs ES256</div>
+            <div class="bench-cmp">
+              <span class="bc-pill pqc"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey PQC</span><span>12,867 /s JWKS</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8.4</span><span>Not supported</span></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-charts" aria-label="Official v0.9.1 AWS EC2 Graviton3 c7g.xlarge comparison charts">
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Startup, Memory &amp; JWKS (v0.9.1 · c7g.xlarge)</h3>
+              <span class="bchart-sub">Same host · 2 vCPU / 2 GiB each</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot hk"></i>HekateKey ES256</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>HekateKey ML-DSA-65</span>
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>Keycloak 26.8.4</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Cold start to 200 OK (median of 5 · lower is better)</span><span class="bchart-gbadge">46.8× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey v0.9.1</span><div class="bchart-track"><div class="bchart-fill hk" style="width:2.1%"></div></div><span class="bchart-val">0.59 s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">27.62 s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Post-load RSS after 66 k6 runs (lower is better)</span><span class="bchart-gbadge">12.8× less RAM</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:7.8%"></div></div><span class="bchart-val">79.3 MiB</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:8.1%"></div></div><span class="bchart-val">82.2 MiB</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">1,018 MiB</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span><code>jwks</code> @ 64 VUs (higher is better · req/s)</span><span class="bchart-gbadge">2.2× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:100%"></div></div><span class="bchart-val">13,247 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:97.1%"></div></div><span class="bchart-val">12,867 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:45.1%"></div></div><span class="bchart-val muted">5,980 /s</span></div>
+            </div>
+          </div>
+
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>p99 Tail Latency @ 64 VUs (v0.9.1 · VPC)</h3>
+              <span class="bchart-sub">Lower is better · milliseconds</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot hk"></i>HekateKey ES256</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>HekateKey ML-DSA-65</span>
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>Keycloak 26.8.4</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>discovery</code><span class="bchart-gbadge">1.6× lower p99</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:64.1%"></div></div><span class="bchart-val">15.75 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">24.57 ms</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>client_credentials</code><span class="bchart-gbadge">2.1× lower p99</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:47.1%"></div></div><span class="bchart-val">53.60 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:49.0%"></div></div><span class="bchart-val">55.82 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">113.81 ms</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>introspection</code><span class="bchart-gbadge">2.2× lower p99</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:44.9%"></div></div><span class="bchart-val">79.99 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:45.1%"></div></div><span class="bchart-val">80.36 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">178.31 ms</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>userinfo</code><span class="bchart-gbadge">2.5× lower p99</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:40.1%"></div></div><span class="bchart-val">60.63 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:40.3%"></div></div><span class="bchart-val">61.03 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">151.36 ms</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>refresh</code><span class="bchart-gbadge">1.7× lower p99</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:57.5%"></div></div><span class="bchart-val">119.07 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:58.6%"></div></div><span class="bchart-val">121.28 ms</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8.4</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">206.93 ms</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-callout">
+          <div class="bench-callout-hd">
+            <span data-i18n="bench.v091.setup_hd">v0.9.1 Reproducible Setup &amp; Honest Trade-offs</span>
+            <span>run 20270102T042209Z-8716dc5e · us-east-1</span>
+          </div>
+          <div class="bench-pills">
+            <span class="bench-pill ok">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <strong>66/66 k6 runs</strong><span class="bp-sep">·</span><span>0 errors · 0 OOMs · 0 restarts (<code>c7g.xlarge</code> + <code>c7g.large</code> over VPC)</span>
+            </span>
+            <span class="bench-pill brand">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              <strong>Live Serverless <code>v0.9.1</code></strong><span class="bp-sep">·</span><span>AWS Lambda ARM64 15.88 MiB zip (0.026 ms warm <code>/healthz</code>, 90/91 Java client) · Firestore Native 245/245 PASS</span>
+            </span>
+            <span class="bench-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <strong>Where Keycloak leads</strong><span class="bp-sep">·</span><span>15–35% higher mean req/s on DB-backed endpoints via Infinispan cache; <code>bad_secret</code> plaintext (6,766/s) vs Argon2id (54/s)</span>
+            </span>
+          </div>
+        </div>
+      </div>
+
       <!-- Panel 1: AWS Lambda MicroVMs + Aurora Serverless v2 -->
-      <div class="bench-panel" data-bench-panel="aws-mvm">
+      <div class="bench-panel" data-bench-panel="aws-mvm" hidden>
         <div class="bench-grid">
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.aws.k1">Cold start · Aurora v2</div>
@@ -1956,7 +2088,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           </a>
           <a class="spec-link-row" href="performance.md" target="_blank" rel="noopener">
             <span class="spec-path">Benchmarks vs Keycloak 26.8.4</span>
-            <span class="spec-desc">0.34s start · raw k6 methodology</span>
+            <span class="spec-desc">v0.9.1 AWS Graviton3 · 0.59s start · raw k6</span>
           </a>
           <a class="spec-link-row" href="brand.html">
             <span class="spec-path">Brand &amp; Press Kit (hekatekey.dev)</span>
