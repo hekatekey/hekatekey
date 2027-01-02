@@ -140,7 +140,25 @@ fn cors(mut response: Response, origin: Option<HeaderValue>) -> Response {
 }
 
 /// The state of an interaction, as the application renders it.
-async fn describe(
+fn describe<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    client_ctx: &'a ClientContext,
+    interaction: Interaction,
+    client: &'a OAuthClient,
+    message: Option<&'a str>,
+) -> crate::Boxed<'a, Response> {
+    Box::pin(describe_future(
+        state,
+        headers,
+        client_ctx,
+        interaction,
+        client,
+        message,
+    ))
+}
+
+async fn describe_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,

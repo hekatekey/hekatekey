@@ -620,7 +620,27 @@ async fn take_flash(state: &HekatekeyState, interaction: &mut Interaction) -> Op
     flash
 }
 
-pub(crate) async fn render_step_page(
+pub(crate) fn render_step_page<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    interaction: Interaction,
+    page: Page,
+    path: &'a str,
+    extra: impl FnOnce(&Interaction) -> Value + Send + 'a,
+    status: StatusCode,
+) -> crate::Boxed<'a, Response> {
+    Box::pin(render_step_page_future(
+        state,
+        headers,
+        interaction,
+        page,
+        path,
+        extra,
+        status,
+    ))
+}
+
+async fn render_step_page_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     mut interaction: Interaction,
@@ -2966,7 +2986,16 @@ pub async fn mfa_submit(
 }
 
 /// Run the flow to learn the current step without an answer being sent.
-pub(crate) async fn current_step(
+pub(crate) fn current_step<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    client_ctx: &'a ClientContext,
+    interaction: Interaction,
+) -> crate::Boxed<'a, Result<(authorize::Flow, Step), Response>> {
+    Box::pin(current_step_future(state, headers, client_ctx, interaction))
+}
+
+async fn current_step_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,

@@ -321,7 +321,21 @@ pub(crate) async fn continue_in_browser(
 
 /// Advance a loaded interaction in the browser and answer with the next
 /// page's redirect, the client response, or an error.
-pub(crate) async fn run_interaction(
+pub(crate) fn run_interaction<'a>(
+    state: &'a HekatekeyState,
+    headers: &'a HeaderMap,
+    client_ctx: &'a ClientContext,
+    interaction: Interaction,
+) -> crate::Boxed<'a, Response> {
+    Box::pin(run_interaction_future(
+        state,
+        headers,
+        client_ctx,
+        interaction,
+    ))
+}
+
+async fn run_interaction_future(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,

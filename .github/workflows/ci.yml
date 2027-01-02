@@ -344,6 +344,9 @@ jobs:
       - name: Test server (shard ${{ matrix.shard }}/4)
         env:
           HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
+          # Threads have 2 MiB by default. Less here, so that a handler that
+          # outgrows its stack fails while there is still room.
+          RUST_MIN_STACK: "1572864"
         run: cargo nextest run --profile ci -p hekatekey-server --partition "count:${{ matrix.shard }}/4"
 
   browser:
